@@ -7,6 +7,7 @@
   <a href="https://github.com/TulipFarm/keep/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/TulipFarm/keep/ci.yml?branch=main&label=CI&style=flat-square"></a>
   <a href="https://github.com/TulipFarm/keep/actions/workflows/image.yml"><img alt="Image" src="https://img.shields.io/github/actions/workflow/status/TulipFarm/keep/image.yml?branch=main&label=image&style=flat-square"></a>
   <a href="https://github.com/TulipFarm/keep/pkgs/container/keep"><img alt="Container image: ghcr.io/tulipfarm/keep" src="https://img.shields.io/badge/ghcr.io-tulipfarm%2Fkeep-0a0a0a?style=flat-square&logo=docker&logoColor=white"></a>
+  <a href="https://crates.io/crates/keep-rs"><img alt="Crates.io: keep-rs" src="https://img.shields.io/crates/v/keep-rs?label=keep-rs&style=flat-square&logo=rust"></a>
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-0a0a0a?style=flat-square"></a>
   <img alt="Written in Rust" src="https://img.shields.io/badge/written%20in-Rust-dea584?style=flat-square&logo=rust&logoColor=white">
   <img alt="MCP server" src="https://img.shields.io/badge/MCP-server-0a0a0a?style=flat-square">
@@ -84,6 +85,7 @@ What exists today:
 | `keep-knowledge` | The Knowledge primitive: bi-temporal facts with evidence, hybrid search, a permission-safe book index and forgetting. See [docs/knowledge.md](docs/knowledge.md) |
 | `keep-bench` | The benchmark harness library and `keep-bench` CLI |
 | `keep-server` | The `keep` binary: Memory and Knowledge for coding agents over MCP (stdio) and HTTP. See [docs/server.md](docs/server.md) |
+| `keep-rs` | Standalone Rust HTTP client SDK (`keep-rs` on crates.io) for `keep serve`: typed Memory, Knowledge, scoped clients and error handling. See [crates/keep-rs/README.md](crates/keep-rs/README.md) |
 
 Every Keep ablation arm runs in the harness: Memory only (`keep-m*`),
 Knowledge only (K0, K1) and both together (Mk0, Mk1). See
@@ -194,6 +196,39 @@ security and copy-paste client configuration.
 See [docs/benchmarks/methodology.md](docs/benchmarks/methodology.md) for how
 runs are designed, what the numbers mean and what they cannot tell you.
 
+## Rust SDK
+
+Applications that talk to `keep serve` over HTTP can use the standalone
+[`keep-rs`](crates/keep-rs/README.md) crate:
+
+```sh
+cargo add keep-rs
+```
+
+```rust
+use keep_rs::{
+    KeepClient, KeepConfig, KnowledgeIngestRequest, KnowledgeSearchRequest,
+    MemoryReadRequest, MemoryWriteRequest, Scope,
+};
+
+let client = KeepClient::new(KeepConfig::new("http://127.0.0.1:7357")?.token("..."))?;
+let scoped = client.scope(Scope::project("alex", "billing-api"));
+
+scoped.memory().write(MemoryWriteRequest::text("/topics/notes.md", "# Notes\n")).await?;
+let file = scoped.memory().read(MemoryReadRequest::path("/topics/notes.md")).await?;
+
+scoped.knowledge().ingest(
+    KnowledgeIngestRequest::document("Keep stores cited facts and passages.")
+        .source_id("doc-1")
+        .collection("docs")
+        .replace(true),
+).await?;
+let hits = scoped.knowledge().search(KnowledgeSearchRequest::new("cited facts").limit(5)).await?;
+```
+
+See [crates/keep-rs/README.md](crates/keep-rs/README.md) for full usage and
+environment configuration (`KEEP_ENDPOINT`, `KEEP_TOKEN`, `KEEP_TOKEN_FILE`).
+
 ## Releases
 
 Maintainers release from their own machine; the build runs on GitHub
@@ -218,6 +253,19 @@ version, and asks before it starts the
    the GitHub release.
 
 The script then watches the run until it finishes.
+
+### Rust SDK (`keep-rs`)
+
+`keep-rs` shares Keep's workspace version for compatibility, and is published
+separately from a maintainer's machine (logged in via `cargo login`):
+
+```sh
+scripts/release-sdk.sh
+```
+
+It verifies `main` passed CI, dry-runs `cargo publish -p keep-rs --locked`,
+publishes `keep-rs` to crates.io, pushes the annotated `keep-rs-vX.Y.Z` tag,
+and creates the corresponding GitHub release.
 
 ## Links
 
