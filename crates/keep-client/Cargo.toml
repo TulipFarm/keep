@@ -1,0 +1,28 @@
+[package]
+name = "keep-client"
+description = "Rust HTTP client SDK for Keep Memory and Knowledge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = true
+
+[dependencies]
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+keep-knowledge.workspace = true
+keep-memory.workspace = true
+keep-providers.workspace = true
+keep-server = { path = "../keep-server" }
+tempfile.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
