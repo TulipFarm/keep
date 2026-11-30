@@ -1567,6 +1567,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "keep-rs"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "keep-knowledge",
+ "keep-memory",
+ "keep-providers",
+ "keep-server",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "keep-server"
 version = "0.2.0"
 dependencies = [
