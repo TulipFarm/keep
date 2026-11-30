@@ -61,8 +61,8 @@ Release with `scripts/release.sh [auto|patch|minor|major|X.Y.Z]`; see
   retrieval, book index, forgetting, in-memory and Postgres ledgers
   (migrations prefixed `knowledge_`). See `docs/knowledge.md`.
 - `crates/keep-bench` — harness library (`src/`) and CLI (`src/main.rs`).
-- `crates/keep-client` — standalone Rust HTTP client SDK for `keep serve`
-  (Memory, Knowledge, health, tools, scoped clients, and typed errors).
+- `crates/keep-rs` — standalone Rust HTTP client SDK (`keep-rs` on crates.io)
+  for `keep serve` (Memory, Knowledge, health, tools, scoped clients, and typed errors).
 - `crates/keep-server` — the `keep` binary: a `Backend` trait (`backend.rs`)
   implemented by `KeepService` (local storage) and `HttpBackend` (forwarding
   to `keep serve`), behind an MCP stdio adapter (`mcp.rs`) and an HTTP

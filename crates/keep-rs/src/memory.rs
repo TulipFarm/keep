@@ -5,6 +5,7 @@ use crate::KeepClient;
 use crate::error::{Head, KeepError, Result};
 use crate::scope::Scope;
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryTarget {
     Path(String),
@@ -32,6 +33,7 @@ impl MemoryTarget {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum MemoryEdit {
@@ -47,6 +49,7 @@ pub enum MemoryEdit {
     },
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Default)]
 pub struct MemoryContextRequest {
     pub budget_tokens: Option<usize>,
@@ -87,6 +90,7 @@ impl MemoryContextRequest {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryContext {
     pub text: String,
@@ -96,6 +100,7 @@ pub struct MemoryContext {
     pub notes: Vec<String>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Default)]
 pub struct MemoryListRequest {
     pub category: Option<String>,
@@ -130,6 +135,7 @@ impl MemoryListRequest {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListedFile {
@@ -151,6 +157,7 @@ pub struct ListedFile {
     pub updated_at: Option<String>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryList {
@@ -167,6 +174,7 @@ pub struct MemoryList {
     pub files: Vec<ListedFile>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct MemoryReadRequest {
     pub target: MemoryTarget,
@@ -210,6 +218,7 @@ impl MemoryReadRequest {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryEntry {
@@ -217,6 +226,7 @@ pub struct MemoryEntry {
     pub text: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryFile {
@@ -238,6 +248,7 @@ pub struct MemoryFile {
     pub entries: Vec<MemoryEntry>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct MemoryWriteRequest {
     pub path: String,
@@ -295,6 +306,7 @@ impl MemoryWriteRequest {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WriteOutcome {
@@ -310,6 +322,7 @@ pub struct WriteOutcome {
     pub path: Option<String>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct MemoryUpdateMetadataRequest {
     pub target: MemoryTarget,
@@ -339,6 +352,7 @@ impl MemoryUpdateMetadataRequest {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MetadataOutcome {
@@ -353,6 +367,7 @@ pub struct MetadataOutcome {
     pub description: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryRevision {
@@ -365,6 +380,7 @@ pub struct MemoryRevision {
     pub is_head: bool,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryHistory {
@@ -373,6 +389,7 @@ pub struct MemoryHistory {
     pub revisions: Vec<MemoryRevision>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct MemoryUndoRequest {
     pub target: MemoryTarget,
@@ -395,6 +412,7 @@ impl MemoryUndoRequest {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct MemoryDeleteRequest {
     pub target: MemoryTarget,
@@ -410,6 +428,7 @@ impl MemoryDeleteRequest {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Default)]
 pub struct MemoryForgetRequest {
     pub target: Option<MemoryTarget>,
@@ -448,6 +467,7 @@ impl MemoryForgetRequest {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForgetReceipt {
@@ -457,12 +477,14 @@ pub struct ForgetReceipt {
     pub revisions_purged: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryForgetResponse {
     pub scope: String,
     pub receipt: ForgetReceipt,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InstructionFilesPolicy {
@@ -481,6 +503,7 @@ impl InstructionFilesPolicy {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Default)]
 pub struct MemoryExportRequest {
     pub instruction_files: Option<InstructionFilesPolicy>,
@@ -497,12 +520,14 @@ impl MemoryExportRequest {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportedFile {
     pub path: String,
     pub text: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryExport {

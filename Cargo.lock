@@ -1458,23 +1458,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "keep-client"
-version = "0.2.0"
-dependencies = [
- "axum",
- "keep-knowledge",
- "keep-memory",
- "keep-providers",
- "keep-server",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
-]
-
-[[package]]
 name = "keep-core"
 version = "0.2.0"
 dependencies = [
@@ -1580,6 +1563,23 @@ dependencies = [
  "reqwest",
  "serde_json",
  "sha2",
+ "tokio",
+]
+
+[[package]]
+name = "keep-rs"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "keep-knowledge",
+ "keep-memory",
+ "keep-providers",
+ "keep-server",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
  "tokio",
 ]
 

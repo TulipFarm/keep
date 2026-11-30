@@ -10,6 +10,7 @@ use crate::scope::Scope;
 pub const FORGET_SOURCES_LIMIT: usize = 1000;
 pub const SOURCE_ALLOWLIST_LIMIT: usize = 1000;
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Episode {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -47,6 +48,7 @@ impl Episode {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Default)]
 pub struct KnowledgeIngestRequest {
     pub source_id: Option<String>,
@@ -111,6 +113,7 @@ impl KnowledgeIngestRequest {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IngestReport {
     #[serde(default)]
@@ -121,6 +124,7 @@ pub struct IngestReport {
     pub replaced: bool,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KnowledgeIngestResult {
@@ -139,6 +143,7 @@ pub struct KnowledgeIngestResult {
     pub enrichment: Value,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct KnowledgeSearchRequest {
     pub query: String,
@@ -194,12 +199,14 @@ impl KnowledgeSearchRequest {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemRef {
     pub kind: String,
     pub id: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Citation {
     #[serde(default)]
@@ -223,6 +230,7 @@ pub struct Citation {
     pub source_metadata: BTreeMap<String, String>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {
     pub item: ItemRef,
@@ -240,12 +248,14 @@ pub struct SearchHit {
     pub citation: Citation,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Allowance {
     pub limit: usize,
     pub used: usize,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KnowledgeSearchResult {
     pub scope: String,
@@ -263,6 +273,7 @@ pub struct KnowledgeSearchResult {
     pub allowance: Option<Allowance>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct KnowledgeFetchRequest {
     pub id: String,
@@ -311,6 +322,7 @@ impl KnowledgeFetchRequest {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct KnowledgeCiteRequest {
     pub id: String,
@@ -338,6 +350,7 @@ impl KnowledgeCiteRequest {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnowledgeCitations {
     pub scope: String,
@@ -346,6 +359,7 @@ pub struct KnowledgeCitations {
     pub citations: Vec<Citation>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Default)]
 pub struct KnowledgeIndexRequest {
     pub level: u8,
@@ -396,6 +410,7 @@ impl KnowledgeIndexRequest {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct KnowledgeTraverseRequest {
     pub start: String,
@@ -451,6 +466,7 @@ impl KnowledgeTraverseRequest {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Default)]
 pub struct KnowledgeSummarizeRequest {
     pub source_id: Option<String>,
@@ -493,6 +509,7 @@ impl KnowledgeSummarizeRequest {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenUsage {
@@ -500,6 +517,7 @@ pub struct TokenUsage {
     pub output_tokens: u64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnowledgeSummary {
     pub scope: String,
@@ -508,18 +526,21 @@ pub struct KnowledgeSummary {
     pub usage: TokenUsage,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KnowledgeStatus {
     pub scope: String,
     pub enrichment: Value,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForgetSourceReceipt {
     pub episodes: i64,
     pub chunks: i64,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForgottenSource {
@@ -527,6 +548,7 @@ pub struct ForgottenSource {
     pub receipt: ForgetSourceReceipt,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KnowledgeForgetSourceResult {
@@ -535,6 +557,7 @@ pub struct KnowledgeForgetSourceResult {
     pub receipt: ForgetSourceReceipt,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnowledgeForgetSourcesResult {
     pub scope: String,
@@ -542,6 +565,7 @@ pub struct KnowledgeForgetSourcesResult {
     pub missing: Vec<String>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KnowledgeRebuildResult {
     pub scope: String,

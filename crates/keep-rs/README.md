@@ -1,11 +1,17 @@
-# keep-client
+# keep-rs
 
 Rust HTTP client SDK for [Keep](https://github.com/TulipFarm/keep) Memory and Knowledge.
+
+## Install
+
+```sh
+cargo add keep-rs
+```
 
 ## Quickstart
 
 ```rust
-use keep_client::{
+use keep_rs::{
     KeepClient, KeepConfig, KnowledgeIngestRequest, KnowledgeSearchRequest,
     MemoryReadRequest, MemoryWriteRequest, Scope,
 };

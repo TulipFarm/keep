@@ -10,7 +10,7 @@ members = [
     "crates/keep-ledger",
     "crates/keep-knowledge",
     "crates/keep-server",
-    "crates/keep-client",
+    "crates/keep-rs",
 ]
 resolver = "3"
 

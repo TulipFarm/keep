@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use keep_client::{
+use keep_rs::{
     Episode, ErrorCode, InstructionFilesPolicy, KeepClient, KeepConfig, KnowledgeCiteRequest,
     KnowledgeFetchRequest, KnowledgeIndexRequest, KnowledgeIngestRequest, KnowledgeSearchRequest,
     MemoryContextRequest, MemoryDeleteRequest, MemoryEdit, MemoryExportRequest,

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
@@ -14,6 +15,7 @@ pub enum ErrorCode {
     BudgetExceeded,
     Unavailable,
     Internal,
+    Unknown,
 }
 
 impl ErrorCode {
@@ -29,22 +31,23 @@ impl ErrorCode {
             Self::BudgetExceeded => "budget_exceeded",
             Self::Unavailable => "unavailable",
             Self::Internal => "internal",
+            Self::Unknown => "unknown",
         }
     }
 
-    pub fn parse(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Self {
         match s {
-            "invalid" => Some(Self::Invalid),
-            "unauthorized" => Some(Self::Unauthorized),
-            "permission_denied" => Some(Self::PermissionDenied),
-            "not_found" => Some(Self::NotFound),
-            "conflict" => Some(Self::Conflict),
-            "payload_too_large" => Some(Self::PayloadTooLarge),
-            "limit_exceeded" => Some(Self::LimitExceeded),
-            "budget_exceeded" => Some(Self::BudgetExceeded),
-            "unavailable" => Some(Self::Unavailable),
-            "internal" => Some(Self::Internal),
-            _ => None,
+            "invalid" => Self::Invalid,
+            "unauthorized" => Self::Unauthorized,
+            "permission_denied" => Self::PermissionDenied,
+            "not_found" => Self::NotFound,
+            "conflict" => Self::Conflict,
+            "payload_too_large" => Self::PayloadTooLarge,
+            "limit_exceeded" => Self::LimitExceeded,
+            "budget_exceeded" => Self::BudgetExceeded,
+            "unavailable" => Self::Unavailable,
+            "internal" => Self::Internal,
+            _ => Self::Unknown,
         }
     }
 
@@ -53,6 +56,7 @@ impl ErrorCode {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnavailableReason {
@@ -62,6 +66,7 @@ pub enum UnavailableReason {
     InvalidResponse,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Head {
@@ -69,6 +74,7 @@ pub struct Head {
     pub version: String,
 }
 
+#[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("endpoint must be an HTTP(S) origin without credentials, query, fragment, or path")]
@@ -76,9 +82,10 @@ pub enum ConfigError {
     #[error("failed to read token file: {0}")]
     TokenFile(#[from] std::io::Error),
     #[error("failed to build HTTP client: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(String),
 }
 
+#[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum KeepError {
     #[error("keep api error ({code:?}): {message}")]
@@ -142,12 +149,12 @@ impl KeepError {
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Api { code, .. } => code.is_retryable(),
-            Self::Unavailable { reason, .. } => matches!(
-                reason,
-                UnavailableReason::Timeout
-                    | UnavailableReason::Unreachable
-                    | UnavailableReason::NotReady
-            ),
+            Self::Unavailable { reason, .. } => {
+                matches!(
+                    reason,
+                    UnavailableReason::Unreachable | UnavailableReason::NotReady
+                )
+            }
         }
     }
 

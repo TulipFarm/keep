@@ -1,6 +1,9 @@
 [package]
-name = "keep-client"
+name = "keep-rs"
 description = "Rust HTTP client SDK for Keep Memory and Knowledge"
+readme = "README.md"
+keywords = ["keep", "memory", "knowledge", "rag", "sdk"]
+categories = ["api-bindings", "asynchronous"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

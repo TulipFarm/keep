@@ -3,6 +3,7 @@ pub mod knowledge;
 pub mod memory;
 pub mod scope;
 
+use std::fmt;
 use std::time::Duration;
 
 use reqwest::Url;
@@ -28,13 +29,26 @@ pub use memory::{
 };
 pub use scope::Scope;
 
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct KeepConfig {
-    pub endpoint: Url,
-    pub token: Option<String>,
-    pub timeout: Duration,
+    endpoint: Url,
+    token: Option<String>,
+    connect_timeout: Duration,
+    timeout: Duration,
+}
+
+impl fmt::Debug for KeepConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeepConfig")
+            .field("endpoint", &self.endpoint.as_str())
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("connect_timeout", &self.connect_timeout)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl KeepConfig {
@@ -43,6 +57,7 @@ impl KeepConfig {
         Ok(Self {
             endpoint,
             token: None,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             timeout: DEFAULT_TIMEOUT,
         })
     }
@@ -71,13 +86,23 @@ impl KeepConfig {
         Ok(Some(Self {
             endpoint,
             token,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             timeout: DEFAULT_TIMEOUT,
         }))
+    }
+
+    pub fn endpoint(&self) -> &str {
+        self.endpoint.as_str()
     }
 
     pub fn token(mut self, token: impl Into<String>) -> Self {
         let t = token.into();
         self.token = if t.trim().is_empty() { None } else { Some(t) };
+        self
+    }
+
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
         self
     }
 
@@ -101,6 +126,7 @@ fn parse_origin(raw: &str) -> std::result::Result<Url, ConfigError> {
     Ok(url)
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HealthInfo {
     pub status: String,
@@ -110,6 +136,7 @@ pub struct HealthInfo {
     pub extra: serde_json::Map<String, Value>,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolDescriptor {
@@ -143,19 +170,30 @@ struct WireError {
     details: Option<Value>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct KeepClient {
     http: reqwest::Client,
     endpoint: Url,
     token: Option<String>,
 }
 
+impl fmt::Debug for KeepClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeepClient")
+            .field("endpoint", &self.endpoint.as_str())
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
 impl KeepClient {
     pub fn new(config: KeepConfig) -> std::result::Result<Self, ConfigError> {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(config.connect_timeout)
             .timeout(config.timeout)
-            .build()?;
+            .build()
+            .map_err(|e| ConfigError::Http(e.to_string()))?;
         Ok(Self {
             http,
             endpoint: config.endpoint,
@@ -167,8 +205,8 @@ impl KeepClient {
         KeepConfig::from_env()?.map(Self::new).transpose()
     }
 
-    pub fn endpoint(&self) -> &Url {
-        &self.endpoint
+    pub fn endpoint(&self) -> &str {
+        self.endpoint.as_str()
     }
 
     pub fn scope(&self, scope: Scope) -> ScopedClient<'_> {
@@ -249,7 +287,7 @@ impl KeepClient {
             });
         }
         if let Ok(wire) = serde_json::from_slice::<WireErrorBody>(&bytes) {
-            let code = ErrorCode::parse(&wire.error.code).unwrap_or(ErrorCode::Internal);
+            let code = ErrorCode::parse(&wire.error.code);
             return Err(KeepError::Api {
                 status: status.as_u16(),
                 code,
@@ -300,5 +338,43 @@ fn map_transport_err(err: reqwest::Error) -> KeepError {
         reason,
         status: err.status().map(|s| s.as_u16()),
         message: err.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_bearer_token() {
+        let secret = "super-secret-token-value";
+        let config = KeepConfig::new("http://127.0.0.1:7357")
+            .unwrap()
+            .token(secret);
+        let client = KeepClient::new(config.clone()).unwrap();
+
+        let config_dbg = format!("{config:?}");
+        let client_dbg = format!("{client:?}");
+        assert!(!config_dbg.contains(secret));
+        assert!(!client_dbg.contains(secret));
+        assert!(config_dbg.contains("[REDACTED]"));
+        assert!(client_dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn unknown_error_code_and_timeout_retryability() {
+        assert_eq!(ErrorCode::parse("future_error"), ErrorCode::Unknown);
+        let timeout = KeepError::Unavailable {
+            reason: UnavailableReason::Timeout,
+            status: None,
+            message: "timed out".into(),
+        };
+        assert!(!timeout.is_retryable());
+        let unreachable = KeepError::Unavailable {
+            reason: UnavailableReason::Unreachable,
+            status: None,
+            message: "connection refused".into(),
+        };
+        assert!(unreachable.is_retryable());
     }
 }
