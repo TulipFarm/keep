@@ -195,6 +195,8 @@ impl KeepService {
             temporal_boost: true,
             graph_expand: true,
             semantic_entity_resolution: args.embedder_kind() != EmbedderKind::Hash,
+            query_decompose: true,
+            verbatim_first: true,
             ..KnowledgeConfig::default()
         };
 
@@ -320,18 +322,26 @@ impl KeepService {
             .run_due_jobs(WORKER_CORPORA, WORKER_ROUNDS)
             .await?;
         if self.auto_curate && self.profile_writes {
-            self.drain_pending_curations().await;
+            let drained = self.drain_pending_curations().await;
+            if drained == 0 && run.succeeded > 0 {
+                let _ = self.reconcile_learned_facts(&self.defaults).await;
+            }
         }
         Ok(run)
     }
 
-    async fn drain_pending_curations(&self) {
+    async fn drain_pending_curations(&self) -> usize {
         let entries: Vec<((String, String), Scope)> = {
             let guard = self.pending_curations.lock().await;
             guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
         };
+        let count = entries.len();
+        let mut reconciled_scopes = BTreeSet::new();
         for ((corpus, source_id), scope) in entries {
-            let _ = self.curate_source_facts(&scope, &source_id).await;
+            let scope_key = (corpus.clone(), scope.partition());
+            if reconciled_scopes.insert(scope_key) {
+                let _ = self.reconcile_learned_facts(&scope).await;
+            }
             let done = match self.knowledge.job_counts(&corpus, &scope.partition()).await {
                 Ok(c) => c.pending == 0,
                 Err(_) => false,
@@ -343,6 +353,7 @@ impl KeepService {
                     .remove(&(corpus, source_id));
             }
         }
+        count
     }
 
     pub fn spawn_worker(
@@ -907,7 +918,7 @@ impl KeepService {
                 auto_curate_pending = true;
             }
             if jobs_error.is_none() {
-                match self.curate_source_facts(&scope, &source_id).await {
+                match self.reconcile_learned_facts(&scope).await {
                     Ok(n) => Some(n),
                     Err(e) => {
                         eprintln!("keep: auto-curate skipped for {source_id}: {}", e.message);
@@ -940,8 +951,9 @@ impl KeepService {
         Ok(out)
     }
 
-    async fn curate_source_facts(&self, scope: &Scope, source_id: &str) -> Result<usize, ApiError> {
+    async fn reconcile_learned_facts(&self, scope: &Scope) -> Result<usize, ApiError> {
         const LEARNED_PATH: &str = "/you/learned.md";
+        const LEARNED_MAX_BYTES: usize = 7_500;
         const MAX_CAS_RETRIES: usize = 4;
         const DURABLE_PREDICATES: &[&str] = &[
             "prefers", "dislikes", "uses", "works_at", "lives_in", "role", "leads", "owns",
@@ -949,20 +961,19 @@ impl KeepService {
         ];
         let corpus = scope.corpus();
         let partition = scope.partition();
-        let src_slice = [source_id.to_owned()];
         let inputs = self
             .knowledge
             .ledger()
-            .index_inputs(&corpus, &partition, Some(&src_slice))
+            .index_inputs(&corpus, &partition, None)
             .await?;
         let part_slice = [partition.clone()];
         let mut seen_facts = BTreeSet::new();
-        let mut lines = Vec::new();
+        let mut active: Vec<(DateTime<Utc>, String)> = Vec::new();
         for ent in &inputs.entities {
             let facts = self
                 .knowledge
                 .ledger()
-                .facts_about(&corpus, &part_slice, &ent.id, 32, Some(&src_slice))
+                .facts_about(&corpus, &part_slice, &ent.id, 64, None)
                 .await?;
             for fact in facts {
                 if !seen_facts.insert(fact.id.clone()) {
@@ -974,22 +985,65 @@ impl KeepService {
                 if !durable {
                     continue;
                 }
-                let is_current = fact
-                    .versions
-                    .iter()
-                    .rev()
-                    .any(|v| v.status == FactStatus::Active && v.invalidated_at.is_none());
-                if !is_current {
+                let Some(current) = fact.versions.last() else {
+                    continue;
+                };
+                if current.status != FactStatus::Active || current.invalidated_at.is_some() {
                     continue;
                 }
-                lines.push(format!("- {} (source: {})", fact.text.trim(), source_id));
+                let src = fact
+                    .evidence
+                    .first()
+                    .map(|e| e.source_id.as_str())
+                    .unwrap_or("unknown");
+                active.push((
+                    current.recorded_at,
+                    format!("- {} (source: {})", fact.text.trim(), src),
+                ));
             }
         }
-        if lines.is_empty() {
-            return Ok(0);
+        active.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut active_lines: Vec<String> = Vec::with_capacity(active.len());
+        let mut seen_lines = BTreeSet::new();
+        for (_, line) in active {
+            if seen_lines.insert(line.clone()) {
+                active_lines.push(line);
+            }
         }
-        lines.sort();
-        lines.dedup();
+
+        let is_managed = |line: &str| {
+            (line.starts_with("- ") && line.contains(" (source: ") && line.ends_with(')'))
+                || (line.starts_with("- ... (") && line.ends_with(" older facts omitted)"))
+        };
+
+        let render_learned = |manual_header: &str, facts: &[String]| -> String {
+            let mut out = String::new();
+            let base = if manual_header.trim().is_empty() {
+                "# Learned Facts\n\n"
+            } else {
+                manual_header
+            };
+            out.push_str(base);
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            let reserve = 64;
+            let mut omitted = 0usize;
+            for (idx, line) in facts.iter().enumerate() {
+                let needed = line.len() + 1;
+                if out.len() + needed + reserve > LEARNED_MAX_BYTES {
+                    omitted = facts.len() - idx;
+                    break;
+                }
+                out.push_str(line);
+                out.push('\n');
+            }
+            if omitted > 0 {
+                out.push_str(&format!("- ... ({omitted} older facts omitted)\n"));
+            }
+            out
+        };
+
         let tree = self.tree(scope).await?;
         let mut ctx = self.ctx(scope, None);
         ctx.actor.harness = Some("keep-auto-curate".into());
@@ -997,23 +1051,24 @@ impl KeepService {
             let res = match self.memory.view_by_path(&tree, LEARNED_PATH).await {
                 Ok(view) => {
                     let existing_text = view.text();
-                    let new_lines: Vec<String> = lines
-                        .iter()
-                        .filter(|l| !existing_text.contains(l.as_str()))
-                        .cloned()
-                        .collect();
-                    if new_lines.is_empty() {
+                    let mut manual = String::new();
+                    let mut prev_managed = BTreeSet::new();
+                    for line in existing_text.lines() {
+                        if is_managed(line) {
+                            prev_managed.insert(line.to_owned());
+                        } else {
+                            manual.push_str(line);
+                            manual.push('\n');
+                        }
+                    }
+                    let updated = render_learned(&manual, &active_lines);
+                    if updated == existing_text {
                         return Ok(0);
                     }
-                    let count = new_lines.len();
-                    let mut updated = existing_text.to_owned();
-                    if !updated.ends_with('\n') {
-                        updated.push('\n');
-                    }
-                    for l in &new_lines {
-                        updated.push_str(l);
-                        updated.push('\n');
-                    }
+                    let added = active_lines
+                        .iter()
+                        .filter(|l| !prev_managed.contains(l.as_str()))
+                        .count();
                     let head = view.head();
                     self.memory
                         .edit(
@@ -1024,15 +1079,14 @@ impl KeepService {
                             &Edit::Write { text: updated },
                         )
                         .await
-                        .map(|_| count)
+                        .map(|_| added)
                 }
                 Err(MemoryError::NotFound { .. }) => {
-                    let count = lines.len();
-                    let mut text = String::from("# Learned Facts\n\n");
-                    for l in &lines {
-                        text.push_str(l);
-                        text.push('\n');
+                    if active_lines.is_empty() {
+                        return Ok(0);
                     }
+                    let text = render_learned("", &active_lines);
+                    let count = active_lines.len();
                     let create = CreateFile::new(LEARNED_PATH, text)
                         .describe("Durable facts auto-curated from Knowledge ingests (reviewable)");
                     self.memory
@@ -1290,6 +1344,9 @@ impl KeepService {
             .forget_source(&corpus, &req.source_id)
             .await?
             .ok_or_else(not_found)?;
+        if self.auto_curate && self.profile_writes {
+            let _ = self.reconcile_learned_facts(&scope).await;
+        }
         Ok(json!({
             "scope": scope.label(),
             "sourceId": req.source_id,
@@ -1312,6 +1369,9 @@ impl KeepService {
             .knowledge
             .forget_sources(&scope.corpus(), Some(&scope.partition()), &req.source_ids)
             .await?;
+        if !forgotten.is_empty() && self.auto_curate && self.profile_writes {
+            let _ = self.reconcile_learned_facts(&scope).await;
+        }
         let done: BTreeSet<&str> = forgotten.iter().map(|(id, _)| id.as_str()).collect();
         let mut seen = BTreeSet::new();
         let missing: Vec<&String> = req

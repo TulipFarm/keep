@@ -1018,6 +1018,81 @@ async fn auto_curate_writes_reviewable_learned_facts_and_respects_no_profile_wri
     assert!(learned3["text"].as_str().unwrap().contains("Lisbon"));
 }
 
+#[tokio::test]
+async fn auto_curate_reconciles_superseded_and_forgotten_facts_while_preserving_manual_notes() {
+    let mut opts = ServiceOptions::new(Scope::new("alex", None).unwrap());
+    opts.auto_curate = true;
+    let svc = KeepService::in_memory(opts);
+    ok(
+        &svc,
+        "knowledge_ingest",
+        json!({
+            "source_id": "s1",
+            "episodes": [{
+                "speaker": "Priya",
+                "occurred_at": "2026-01-10T00:00:00Z",
+                "text": "Priya lives in Lisbon."
+            }]
+        }),
+    )
+    .await;
+    let learned = ok(&svc, "memory_read", json!({ "path": "/you/learned.md" })).await;
+    let rev = learned["revisionId"].as_str().unwrap().to_owned();
+    let with_note = format!(
+        "{}Manual note: keep this line.\n",
+        learned["text"].as_str().unwrap()
+    );
+    ok(
+        &svc,
+        "memory_write",
+        json!({
+            "path": "/you/learned.md",
+            "expected_revision_id": rev,
+            "text": with_note
+        }),
+    )
+    .await;
+
+    ok(
+        &svc,
+        "knowledge_ingest",
+        json!({
+            "source_id": "s2",
+            "episodes": [{
+                "speaker": "Priya",
+                "occurred_at": "2026-05-10T00:00:00Z",
+                "text": "Priya moved to Berlin."
+            }]
+        }),
+    )
+    .await;
+    let after_supersede = ok(&svc, "memory_read", json!({ "path": "/you/learned.md" })).await;
+    let text = after_supersede["text"].as_str().unwrap();
+    assert!(text.contains("Berlin"), "expected Berlin in {text}");
+    assert!(
+        !text.contains("Lisbon"),
+        "superseded Lisbon should be pruned from {text}"
+    );
+    assert!(
+        text.contains("Manual note: keep this line."),
+        "manual note lost in {text}"
+    );
+
+    ok(
+        &svc,
+        "knowledge_forget_source",
+        json!({ "source_id": "s2" }),
+    )
+    .await;
+    let after_forget = ok(&svc, "memory_read", json!({ "path": "/you/learned.md" })).await;
+    let text2 = after_forget["text"].as_str().unwrap();
+    assert!(
+        !text2.contains("Berlin"),
+        "forgotten Berlin should be pruned from {text2}"
+    );
+    assert!(text2.contains("Manual note: keep this line."));
+}
+
 #[test]
 fn openai_embedder_record_validates_required_args() {
     let mut a = args(StorageProfile::InMemory, "", None, "test");
