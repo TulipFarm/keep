@@ -1,3 +1,7 @@
+//! The Knowledge engine: ingestion, background jobs and the read tools
+//! (`search`, `fetch`, `traverse`, `cite`, `index`) on top of a [`Ledger`]
+//! and an optional vector projection.
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -26,12 +30,14 @@ use crate::model::{
     digest_id,
 };
 use crate::resolve::{Incoming, Rival, plan};
-use crate::session_extract::{SessionExtractor, claims_for, episode_sessions};
+use crate::session_extract::{SessionExtractor, claims_for, episode_sessions_with_context};
 use crate::snapshot::{Snapshot, Snapshots};
 use crate::temporal::{AsOf, ValidMatch, chunk_visible, fact_as_of};
 
+/// A job's result: an error message and whether it may be retried.
 type JobOutcome = std::result::Result<(), (String, bool)>;
 
+/// Source of "now" for system time. Tests and replays use [`ManualClock`].
 pub trait Clock: Send + Sync {
     fn now(&self) -> Time;
 }
@@ -66,20 +72,42 @@ impl Clock for ManualClock {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct KnowledgeConfig {
+    /// Vector collection that holds every corpus's points.
     pub collection: String,
     pub chunk_chars: usize,
     pub rrf_k: f32,
+    /// Candidates taken from each retriever before fusion.
     pub candidate_pool: usize,
     pub max_traverse_nodes: usize,
+    /// Where lexical candidates come from. Absent means
+    /// [`LexicalMode::Ledger`], so older configs read and write unchanged.
     #[serde(default, skip_serializing_if = "LexicalMode::is_ledger")]
     pub lexical: LexicalMode,
+    /// Boost items whose dates fall inside a time window parsed from the
+    /// query (in [`LexicalMode::Bm25`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub temporal_boost: bool,
+    /// Expand top fused facts by 1-hop entity connections as an extra RRF
+    /// list (in [`LexicalMode::Bm25`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub graph_expand: bool,
+    /// Link new entity names to existing same-kind entities when embedding
+    /// cosine similarity meets the semantic merge threshold.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub semantic_entity_resolution: bool,
 }
 
+/// The lexical retriever behind [`Knowledge::search`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LexicalMode {
+    /// The ledger's own lexical search over readable partitions; time
+    /// filtering happens after the candidate pools are cut.
     #[default]
     Ledger,
+    /// In-process BM25 over exactly the items the reader can see at the
+    /// requested time. Both retrievers drop invisible items before their
+    /// pools are cut, and an optional reranker reorders the fused head.
     Bm25(Bm25Params),
 }
 
@@ -98,6 +126,9 @@ impl Default for KnowledgeConfig {
             candidate_pool: 50,
             max_traverse_nodes: 100,
             lexical: LexicalMode::Ledger,
+            temporal_boost: false,
+            graph_expand: false,
+            semantic_entity_resolution: false,
         }
     }
 }
@@ -105,18 +136,25 @@ impl Default for KnowledgeConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SourceInput {
     pub id: String,
+    /// Visibility label inherited by everything derived from the source.
     pub partition: String,
     pub collection: String,
     pub title: String,
     pub kind: SourceKind,
+    /// Small host-defined string map returned with citations, such as a
+    /// document URL or id. See [`MAX_METADATA_KEYS`] and related limits.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
 }
 
+/// Most keys a source's metadata may have.
 pub const MAX_METADATA_KEYS: usize = 16;
+/// Longest metadata key, in bytes.
 pub const MAX_METADATA_KEY_BYTES: usize = 64;
+/// Longest metadata value, in bytes.
 pub const MAX_METADATA_VALUE_BYTES: usize = 1024;
 
+/// Check a source's metadata against the size limits.
 pub fn validate_metadata(m: &BTreeMap<String, String>) -> Result<()> {
     if m.len() > MAX_METADATA_KEYS {
         return Err(KnowledgeError::Invalid(format!(
@@ -146,8 +184,10 @@ pub struct EpisodeInput {
     pub text: String,
 }
 
+/// A pointer to an exact span of an episode.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Citation {
+    /// Stable reference, `keep:<evidence or chunk id>`.
     pub reference: String,
     pub source_id: String,
     pub source_title: String,
@@ -157,6 +197,7 @@ pub struct Citation {
     pub char_start: i32,
     pub char_end: i32,
     pub quote: String,
+    /// The source's host-defined metadata, such as a document URL.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub source_metadata: BTreeMap<String, String>,
 }
@@ -197,7 +238,9 @@ pub struct SearchRequest {
 pub struct SearchResult {
     pub hits: Vec<Hit>,
     pub used_tokens: usize,
+    /// Results that matched but did not fit the evidence allowance.
     pub omitted: usize,
+    /// Why results may be weaker than usual, e.g. `vector_unavailable`.
     pub degraded: Vec<String>,
     pub method: String,
 }
@@ -221,6 +264,7 @@ pub struct FetchResult {
     pub item: Fetched,
     pub text: String,
     pub tokens: usize,
+    /// Some evidence was left out to stay within the allowance.
     pub truncated: bool,
 }
 
@@ -246,12 +290,19 @@ pub struct JobRun {
     pub succeeded: usize,
     pub retried: usize,
     pub failed: usize,
+    /// Claimed but handed back unstarted at a deadline; still pending.
     #[serde(default)]
     pub deferred: usize,
+    /// Finished jobs deleted because their retention had passed.
     #[serde(default)]
     pub pruned: usize,
 }
 
+/// How long finished jobs are kept before [`Knowledge::run_due_jobs`]
+/// deletes them. `None` keeps them forever. Nothing reads a succeeded job
+/// once it is done, except `succeeded` in [`Knowledge::job_counts`]; failed
+/// jobs are kept longer, as they make a partition's enrichment `failed` and
+/// carry the last error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JobRetention {
     pub succeeded: Option<chrono::Duration>,
@@ -267,11 +318,19 @@ impl Default for JobRetention {
     }
 }
 
+/// Finished jobs one prune statement deletes. Small, so no statement holds
+/// the ledger connection or row locks for long.
 pub const PRUNE_JOB_BATCH: usize = 1000;
+/// Prune statements per state per [`Knowledge::run_due_jobs`], so a long
+/// backlog drains over several runs instead of stalling one.
 pub const PRUNE_JOB_ROUNDS: usize = 20;
 
+/// Jobs one claim takes for [`Knowledge::run_source_jobs`].
 pub const SOURCE_JOB_BATCH: usize = 16;
+/// Jobs one claim takes for [`Knowledge::run_due_jobs`].
 pub const BACKGROUND_JOB_BATCH: usize = 16;
+/// Projections embedded and written together. Small, so a deadline is
+/// checked often and one caller never holds the embedder for long.
 pub const PROJECT_GROUP: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,6 +340,7 @@ pub struct ForgetReport {
     pub facts_deleted: i64,
     pub facts_kept: i64,
     pub vectors_deleted: usize,
+    /// Vector deletion failed and was queued for retry.
     pub vectors_deferred: usize,
 }
 
@@ -289,28 +349,43 @@ pub struct Knowledge {
     vectors: Option<(Arc<dyn VectorIndex>, String)>,
     embedder: Arc<dyn Embedder>,
     extractor: Arc<dyn FactExtractor>,
+    /// When set, extraction jobs read each episode through this model-backed
+    /// session extractor instead of `extractor`.
     session_extractor: Option<Arc<SessionExtractor>>,
+    /// Extraction jobs run at once within one batch.
     extract_concurrency: usize,
     tokenizer: Arc<dyn Tokenizer>,
     clock: Arc<dyn Clock>,
     config: KnowledgeConfig,
     collection_ready: tokio::sync::OnceCell<()>,
+    /// A cross-encoder and how many fused candidates it reorders.
     reranker: Option<(Arc<dyn Reranker>, usize)>,
     snapshots: Arc<Snapshots>,
+    /// Sleep between background job batches; see [`Self::with_job_pause`].
     job_pause: Duration,
     job_retention: JobRetention,
 }
 
+/// Vector namespace for one partition of one corpus. Opaque so labels never
+/// reach the index backend.
+/// A claim extracted outside the per-episode job queue (for example by a
+/// model reading a whole session), with the turns that state it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExternalClaim {
     pub claim: Claim,
+    /// Fact text to show and index; defaults to "subject predicate object".
     pub text: Option<String>,
+    /// Whether a new value for the same (subject, predicate) replaces the
+    /// current one.
     pub single_valued: bool,
+    /// Episodes (whole turns) cited as evidence, the anchor first.
     pub episodes: Vec<String>,
 }
 
+/// One evidence span to record for a planned claim.
 struct Span {
     episode_id: String,
+    /// Content hash of the episode when it was read.
     content_hash: String,
     source_id: String,
     start: i32,
@@ -318,6 +393,7 @@ struct Span {
     quote: String,
 }
 
+/// A claim ready to plan.
 struct Planned<'a> {
     claim: &'a Claim,
     spans: Vec<Span>,
@@ -330,8 +406,11 @@ pub fn namespace(corpus: &str, partition: &str) -> String {
     digest_hex(&["ns", corpus, partition])[..32].to_string()
 }
 
+/// A source's title and metadata, as citations show them.
 type Label = (String, BTreeMap<String, String>);
 
+/// What one read may see: readable partitions and, when the caller passed
+/// an allowlist, the sources records must derive from.
 struct ReadScope {
     parts: Vec<String>,
     sources: Option<BTreeSet<String>>,
@@ -340,6 +419,7 @@ struct ReadScope {
 }
 
 impl ReadScope {
+    /// Nothing can match: no readable partition, or an empty allowlist.
     fn is_empty(&self) -> bool {
         self.parts.is_empty() || self.sources.as_ref().is_some_and(BTreeSet::is_empty)
     }
@@ -348,6 +428,7 @@ impl ReadScope {
         self.sources.as_ref().is_none_or(|s| s.contains(id))
     }
 
+    /// The fact with only allowed evidence, or `None` if none is allowed.
     fn restrict<'a>(&self, f: &'a Fact) -> Option<std::borrow::Cow<'a, Fact>> {
         let Some(allowed) = &self.sources else {
             return Some(std::borrow::Cow::Borrowed(f));
@@ -361,6 +442,8 @@ impl ReadScope {
     }
 }
 
+/// The opaque vector tag for a source, so a vector search can be restricted
+/// to items derived from given sources without storing their ids.
 pub fn source_tag(corpus: &str, source_id: &str) -> String {
     digest_hex(&["src", corpus, source_id])[..32].to_string()
 }
@@ -396,6 +479,7 @@ pub(crate) fn render_chunk(c: &Chunk) -> String {
     format!("[{}] {}: {}", render_date(c.occurred_at), c.speaker, c.text)
 }
 
+/// The text a reranker judges: exactly what a hit would show.
 fn rerank_text(snap: &Snapshot, i: u32, as_of: AsOf) -> String {
     match snap.chunks.get(i as usize) {
         Some(c) => render_chunk(c),
@@ -422,6 +506,8 @@ fn charge(out: &mut SearchResult, allowance: &mut EvidenceAllowance, hit: Hit) {
 }
 
 impl Knowledge {
+    /// Engine with the offline defaults: rule extractor, 256-d hash
+    /// embedder, approximate tokenizer and the system clock.
     pub fn new(ledger: Arc<dyn Ledger>, vectors: Option<(Arc<dyn VectorIndex>, String)>) -> Self {
         Self {
             ledger,
@@ -452,6 +538,11 @@ impl Knowledge {
         self.extractor = extractor;
         self
     }
+    /// Extract facts with a model: every episode is read through
+    /// `extractor` (see [`episode_sessions`]) and its open-vocabulary facts
+    /// cite the whole episode. Up to `concurrency` episodes are read at
+    /// once. A model failure fails the job like any other, so it is retried
+    /// or recorded as failed, never skipped.
     pub fn with_session_extractor(
         mut self,
         extractor: Arc<SessionExtractor>,
@@ -469,21 +560,30 @@ impl Knowledge {
         self.config = config;
         self
     }
+    /// Reorder the first `top_n` fused candidates by `reranker`'s score.
+    /// Only [`LexicalMode::Bm25`] search uses it.
     pub fn with_reranker(mut self, reranker: Arc<dyn Reranker>, top_n: usize) -> Self {
         self.reranker = Some((reranker, top_n));
         self
     }
 
+    /// Sleep `pause` after each group of projections and each batch that
+    /// [`Self::run_due_jobs`] runs, so background work yields CPU to
+    /// requests. Requests' own jobs never pause.
     pub fn with_job_pause(mut self, pause: Duration) -> Self {
         self.job_pause = pause;
         self
     }
 
+    /// Keep finished jobs as long as `retention` says; see [`JobRetention`].
     pub fn with_job_retention(mut self, retention: JobRetention) -> Self {
         self.job_retention = retention;
         self
     }
 
+    /// Another engine over the same ledger, vectors, embedder, extractor,
+    /// tokenizer and config, with its own clock, so independent corpora can
+    /// be ingested concurrently.
     pub fn sharing_storage(&self, clock: Arc<dyn Clock>) -> Self {
         Self {
             ledger: self.ledger.clone(),
@@ -516,6 +616,7 @@ impl Knowledge {
         self.clock.now()
     }
 
+    /// Short description of the retrieval stack, for run artifacts.
     pub fn method(&self) -> String {
         let vec = match &self.vectors {
             Some((_, backend)) => format!("{backend}:{}", self.embedder.descriptor().model),
@@ -547,6 +648,12 @@ impl Knowledge {
         }
     }
 
+    // ----- ingestion -------------------------------------------------------
+
+    /// Add episodes to a source, creating it if needed. Later batches of
+    /// the same source append; re-sending stored episodes is a no-op.
+    /// Different metadata, or different content under a stored episode id,
+    /// is a [`KnowledgeError::Conflict`].
     pub async fn ingest(
         &self,
         corpus: &str,
@@ -556,6 +663,14 @@ impl Knowledge {
         self.ingest_inner(corpus, source, episodes, false).await
     }
 
+    /// Ingest a new revision of a source. Episodes whose id and content are
+    /// unchanged are kept with their chunks, vectors and facts; episodes
+    /// missing from or changed in this batch are purged with everything
+    /// derived only from them, and new ones inserted, in the same ledger
+    /// transaction, so reads never see both revisions. Metadata is updated
+    /// in place. Sending the current revision again is a no-op, and text
+    /// that comes back within [`VECTOR_GRACE_SECONDS`] reuses its stored
+    /// vector instead of being embedded again.
     pub async fn ingest_revision(
         &self,
         corpus: &str,
@@ -662,6 +777,9 @@ impl Knowledge {
         Ok(report)
     }
 
+    /// After a purge: drop stale vector points (deferred to jobs if the
+    /// index is down) and re-project facts that lost a supporting source.
+    /// Returns (deleted, deferred) point counts.
     async fn clean_projection(
         &self,
         corpus: &str,
@@ -707,11 +825,14 @@ impl Knowledge {
         Ok(counts)
     }
 
+    /// Run due jobs until none are left (or `max_rounds` batches ran).
     pub async fn run_jobs(&self, corpus: &str, max_rounds: usize) -> Result<JobRun> {
         self.run_jobs_with_budget(corpus, max_rounds, 64, None)
             .await
     }
 
+    /// Run due jobs in batches of up to `batch_size`, stopping between rounds
+    /// once `budget` has elapsed. The first round always runs.
     pub async fn run_jobs_with_budget(
         &self,
         corpus: &str,
@@ -752,6 +873,13 @@ impl Knowledge {
         Ok(run)
     }
 
+    /// Run due jobs derived from one source (see
+    /// [`Ledger::claim_source_jobs`]) until `deadline`, for a caller that
+    /// must answer in time. Other sources' jobs are left to the background
+    /// worker. The deadline is checked before each job, and before each
+    /// group of [`PROJECT_GROUP`] projections, so the overrun is at most one
+    /// job or group; claimed jobs not started by then are handed back
+    /// unstarted and counted as [`JobRun::deferred`].
     pub async fn run_source_jobs(
         &self,
         corpus: &str,
@@ -775,6 +903,9 @@ impl Knowledge {
         Ok(run)
     }
 
+    /// Run claimed jobs, recording their outcomes. Jobs not started before
+    /// `deadline` are released. `pause` sleeps after each projection group,
+    /// so a background caller leaves CPU for requests.
     async fn run_batch(
         &self,
         corpus: &str,
@@ -858,22 +989,28 @@ impl Knowledge {
         Ok(())
     }
 
+    /// Background jobs of one partition by state. See [`Ledger::job_counts`].
     pub async fn job_counts(&self, corpus: &str, partition: &str) -> Result<JobCounts> {
         self.ledger
             .job_counts(corpus, partition, &namespace(corpus, partition), true)
             .await
     }
 
+    /// Like [`Self::job_counts`] without finished jobs, whose `succeeded` is 0.
+    /// Cheap enough for every write, however large the corpus has grown.
     pub async fn unfinished_job_counts(&self, corpus: &str, partition: &str) -> Result<JobCounts> {
         self.ledger
             .job_counts(corpus, partition, &namespace(corpus, partition), false)
             .await
     }
 
+    /// Check the ledger answers. For a readiness probe.
     pub async fn probe_ledger(&self) -> Result<()> {
         self.ledger.probe(self.clock.now()).await
     }
 
+    /// Check the vector store answers and holds the collection with the
+    /// embedder's dimensions. `None` without a vector store.
     pub async fn probe_vectors(&self) -> Option<Result<()>> {
         let (index, _) = self.vectors.as_ref()?;
         Some(
@@ -884,6 +1021,14 @@ impl Knowledge {
         )
     }
 
+    /// Run due jobs of every corpus that has some, up to `max_corpora`
+    /// corpora and `max_rounds` batches of [`BACKGROUND_JOB_BATCH`] each,
+    /// pausing as set by [`Self::with_job_pause`]. For a background worker,
+    /// so retries, deferred vector deletions and work an ingest left behind
+    /// finish without a new request. Also sweeps stored vectors whose grace
+    /// period has passed and prunes finished jobs past their
+    /// [`JobRetention`], at most [`PRUNE_JOB_ROUNDS`] batches of
+    /// [`PRUNE_JOB_BATCH`] per state.
     pub async fn run_due_jobs(&self, max_corpora: usize, max_rounds: usize) -> Result<JobRun> {
         let now = self.clock.now();
         self.ledger
@@ -980,6 +1125,9 @@ impl Knowledge {
                 let _t = timing::span("knowledge.vector_upsert").items(points.len());
                 index.upsert(&self.config.collection, ns, points).await?;
             }
+            // A purge may have run while we embedded; never leave its
+            // vectors. A replacement may have changed an item's text or
+            // sources; embed it again so a stale vector never wins.
             let _t = timing::span("knowledge.projection_recheck").items(items.len());
             let ids: Vec<String> = items.iter().map(|(id, _)| id.clone()).collect();
             let still = self.ledger.projections(corpus, &ids).await?;
@@ -1009,6 +1157,8 @@ impl Knowledge {
         ))
     }
 
+    /// What a stored vector of `text` is keyed by: the embedder and the
+    /// exact text, so another model or changed text never reuses it.
     fn vector_digest(&self, text: &str) -> String {
         let d = self.embedder.descriptor();
         digest_hex(&[
@@ -1021,6 +1171,9 @@ impl Knowledge {
         ])
     }
 
+    /// Vectors for items to project. Chunks whose text the ledger already
+    /// holds a vector for reuse it; the rest are embedded, each distinct
+    /// text once, and chunks' new vectors are stored for next time.
     async fn vectors_for(
         &self,
         corpus: &str,
@@ -1096,13 +1249,24 @@ impl Knowledge {
         };
         if let Some(sx) = &self.session_extractor {
             let _t = timing::span("knowledge.extract_model").items(1);
+            let source_eps = self.ledger.source_episodes(corpus, &ep.source_id).await?;
+            let prior: &[Episode] = match source_eps.iter().position(|e| e.id == ep.id) {
+                Some(pos) => &source_eps[..pos],
+                None => &[],
+            };
             let mut facts = Vec::new();
-            for session in episode_sessions(&ep) {
+            for session in episode_sessions_with_context(&ep, prior) {
                 facts.extend(sx.extract(&session).await?.facts);
             }
+            // Keep only facts grounded in the episode being extracted so
+            // prior context turns do not duplicate earlier facts.
+            facts.retain(|f| f.turns.iter().any(|t| t == &ep.id));
             let claims = claims_for(&facts);
             if !claims.is_empty() {
-                let seen = HashMap::from([(ep.id.clone(), ep.content_hash.clone())]);
+                let mut seen = HashMap::from([(ep.id.clone(), ep.content_hash.clone())]);
+                for p in prior {
+                    seen.insert(p.id.clone(), p.content_hash.clone());
+                }
                 self.apply_claims_seen(corpus, &sx.evidence_label(), &claims, &seen)
                     .await?;
             }
@@ -1153,6 +1317,14 @@ impl Knowledge {
         self.plan_planned(ep, &planned).await
     }
 
+    /// Apply claims extracted outside the per-episode job queue, such as a
+    /// model reading a whole session. Each claim cites whole turns by
+    /// episode id; claims are planned against the episode they cite first,
+    /// in the given order, so a later claim can supersede an earlier one.
+    /// `single_valued` replaces the fixed predicate list: a new value for
+    /// the same (subject, predicate) closes the old one's window. Returns
+    /// the number of claims applied; claims citing no known episode are
+    /// skipped.
     pub async fn apply_claims(
         &self,
         corpus: &str,
@@ -1163,6 +1335,10 @@ impl Knowledge {
             .await
     }
 
+    /// [`Self::apply_claims`] for claims extracted from episodes with the
+    /// given content hashes: claims citing an episode whose content has
+    /// changed since are skipped, and the write is refused if one changes
+    /// before it commits.
     async fn apply_claims_seen(
         &self,
         corpus: &str,
@@ -1185,6 +1361,7 @@ impl Knowledge {
                 }
             }
         }
+        // Group by anchor episode, keeping first-seen order.
         let mut groups: Vec<(Episode, Vec<Planned>)> = Vec::new();
         for c in claims {
             if c.episodes.iter().any(|id| changed.contains(id)) {
@@ -1271,7 +1448,9 @@ impl Knowledge {
                     .push((sp.episode_id.clone(), sp.content_hash.clone()));
             }
         }
-        let mut names: HashMap<String, (String, String)> = HashMap::new();
+        // normalised name -> (entity id, display name)
+        let mut resolve_state = EntityResolveState::default();
+        // Facts touched in this change set, by id, with their latest version.
         let mut touched: HashMap<String, Fact> = HashMap::new();
 
         for c in claims {
@@ -1279,8 +1458,9 @@ impl Knowledge {
             let (subject, subject_name) = self
                 .resolve_entity(
                     &mut cs,
-                    &mut names,
+                    &mut resolve_state,
                     part,
+                    &ep.source_id,
                     &claim.subject,
                     &claim.subject_kind,
                 )
@@ -1292,7 +1472,7 @@ impl Knowledge {
                         alias: claim.object.clone(),
                         source_id: ep.source_id.clone(),
                     });
-                    names.insert(
+                    resolve_state.names.insert(
                         normalize_name(&claim.object),
                         (subject.clone(), subject_name.clone()),
                     );
@@ -1302,7 +1482,14 @@ impl Knowledge {
             let (object_entity, object_name) = match &claim.object_kind {
                 Some(kind) => {
                     let (id, name) = self
-                        .resolve_entity(&mut cs, &mut names, part, &claim.object, kind)
+                        .resolve_entity(
+                            &mut cs,
+                            &mut resolve_state,
+                            part,
+                            &ep.source_id,
+                            &claim.object,
+                            kind,
+                        )
                         .await?;
                     (Some(id), name)
                 }
@@ -1318,6 +1505,8 @@ impl Knowledge {
                 )
             });
 
+            // The same statement may hold for several separate windows
+            // (moved away, moved back); each window is its own fact.
             let mut chosen: Option<(String, Option<Fact>)> = None;
             for n in 0..8 {
                 let key = if n == 0 {
@@ -1377,6 +1566,7 @@ impl Knowledge {
                 });
             }
             if let Some(f) = existing {
+                // A new supporting source changes the fact's vector tags.
                 let new_source = evidence
                     .iter()
                     .any(|e| !f.evidence.iter().any(|x| x.source_id == e.source_id));
@@ -1450,6 +1640,8 @@ impl Knowledge {
             };
             for (rid, expected, v) in p.rival_versions {
                 if let Some(nf) = cs.new_facts.iter_mut().find(|x| x.id == rid) {
+                    // Created in this same change set: rewrite in place, the
+                    // intermediate state was never committed.
                     let first = &mut nf.versions[0];
                     first.valid_to = v.valid_to;
                     first.status = v.status;
@@ -1498,13 +1690,14 @@ impl Knowledge {
     async fn resolve_entity(
         &self,
         cs: &mut ChangeSet,
-        names: &mut HashMap<String, (String, String)>,
+        state: &mut EntityResolveState,
         partition: &str,
+        source_id: &str,
         name: &str,
         kind: &str,
     ) -> Result<(String, String)> {
         let norm = normalize_name(name);
-        if let Some(hit) = names.get(&norm) {
+        if let Some(hit) = state.names.get(&norm) {
             return Ok(hit.clone());
         }
         let found = match self
@@ -1514,19 +1707,112 @@ impl Knowledge {
         {
             Some(e) => (e.id, e.name),
             None => {
-                let id = digest_id("ent", &[&cs.corpus, partition, &norm]);
-                cs.entities.push(EntityWrite {
-                    id: id.clone(),
-                    name: name.trim().to_string(),
-                    kind: kind.into(),
-                });
-                (id, name.trim().to_string())
+                if let Some((id, canonical)) = self
+                    .semantic_match_entity(
+                        &cs.corpus,
+                        partition,
+                        name.trim(),
+                        kind,
+                        &mut state.entity_vecs,
+                    )
+                    .await?
+                {
+                    cs.aliases.push(AliasWrite {
+                        entity_id: id.clone(),
+                        alias: name.trim().to_string(),
+                        source_id: source_id.to_string(),
+                    });
+                    (id, canonical)
+                } else {
+                    let id = digest_id("ent", &[&cs.corpus, partition, &norm]);
+                    cs.entities.push(EntityWrite {
+                        id: id.clone(),
+                        name: name.trim().to_string(),
+                        kind: kind.into(),
+                    });
+                    (id, name.trim().to_string())
+                }
             }
         };
-        names.insert(norm, found.clone());
+        state.names.insert(norm, found.clone());
         Ok(found)
     }
 
+    async fn semantic_match_entity(
+        &self,
+        corpus: &str,
+        partition: &str,
+        name: &str,
+        kind: &str,
+        entity_vecs: &mut Option<Vec<CachedPartitionEntity>>,
+    ) -> Result<Option<(String, String)>> {
+        const SEMANTIC_ENTITY_THRESHOLD: f32 = 0.90;
+        const EMBED_BATCH_SIZE: usize = 64;
+        if !self.config.semantic_entity_resolution
+            || self.embedder.descriptor().provider == "hash"
+            || name.len() < 3
+        {
+            return Ok(None);
+        }
+        if entity_vecs.is_none() {
+            let inputs = self.ledger.index_inputs(corpus, partition, None).await?;
+            let raw: Vec<(String, String, String)> = inputs
+                .entities
+                .into_iter()
+                .filter(|e| !e.name.is_empty())
+                .map(|e| (e.id, e.name, e.kind))
+                .collect();
+            let mut cached = Vec::with_capacity(raw.len());
+            for chunk in raw.chunks(EMBED_BATCH_SIZE) {
+                let batch_texts: Vec<String> = chunk.iter().map(|(_, n, _)| n.clone()).collect();
+                let Ok(resp) = self.embedder.embed(&batch_texts).await else {
+                    *entity_vecs = Some(Vec::new());
+                    return Ok(None);
+                };
+                if resp.vectors.len() != batch_texts.len() {
+                    *entity_vecs = Some(Vec::new());
+                    return Ok(None);
+                }
+                for ((id, cname, ckind), vector) in chunk.iter().cloned().zip(resp.vectors) {
+                    cached.push(CachedPartitionEntity {
+                        id,
+                        name: cname,
+                        kind: ckind,
+                        vector,
+                    });
+                }
+            }
+            *entity_vecs = Some(cached);
+        }
+        let Some(cached) = entity_vecs.as_deref() else {
+            return Ok(None);
+        };
+        let eligible: Vec<&CachedPartitionEntity> = cached
+            .iter()
+            .filter(|e| e.kind == kind && semantic_entity_compatible(name, &e.name))
+            .collect();
+        if eligible.is_empty() {
+            return Ok(None);
+        }
+        let Ok(resp) = self.embedder.embed(&[name.to_owned()]).await else {
+            return Ok(None);
+        };
+        let Some(query) = resp.vectors.first() else {
+            return Ok(None);
+        };
+        let mut best: Option<(f32, &CachedPartitionEntity)> = None;
+        for cand in eligible {
+            let sim = cosine_similarity(query, &cand.vector);
+            if sim >= SEMANTIC_ENTITY_THRESHOLD && best.is_none_or(|(b, _)| sim > b) {
+                best = Some((sim, cand));
+            }
+        }
+        Ok(best.map(|(_, c)| (c.id.clone(), c.name.clone())))
+    }
+
+    // ----- reads -----------------------------------------------------------
+
+    /// Partitions in the corpus the caller may read. Access fails closed.
     async fn readable(&self, corpus: &str, access: &Access) -> Result<Vec<String>> {
         Ok(self
             .ledger
@@ -1538,6 +1824,7 @@ impl Knowledge {
             .collect())
     }
 
+    /// Readable partitions plus the source allowlist, resolved once per read.
     async fn scope(&self, corpus: &str, access: &Access) -> Result<ReadScope> {
         let parts = self.readable(corpus, access).await?;
         let sources = match &access.collections {
@@ -1569,6 +1856,9 @@ impl Knowledge {
         })
     }
 
+    /// `f` as this read sees it: only allowed evidence, and versions
+    /// rebuilt without facts the read may not see. See
+    /// [`crate::resolve::restrict`].
     async fn restricted(&self, scope: &ReadScope, f: &Fact) -> Result<Option<Fact>> {
         let Some(allowed) = &scope.sources else {
             return Ok(Some(f.clone()));
@@ -1617,6 +1907,9 @@ impl Knowledge {
         }))
     }
 
+    /// Hybrid search. Permission filtering happens before ranking: each
+    /// retriever only ever sees readable partitions, and every candidate is
+    /// re-checked against the ledger before it is shown.
     pub async fn search(
         &self,
         req: &SearchRequest,
@@ -1735,6 +2028,8 @@ impl Knowledge {
         Ok(chunk_hit_titled(&*self.tokenizer, item, score, c, label))
     }
 
+    /// `None` when the fact is not visible at `as_of` or its first
+    /// evidence is gone.
     async fn fact_hit(
         &self,
         item: &ItemRef,
@@ -1765,6 +2060,7 @@ impl Knowledge {
         }))
     }
 
+    /// The corpus snapshot at the current partition generations.
     async fn snapshot(&self, corpus: &str) -> Result<Arc<Snapshot>> {
         let mut key = self.ledger.partitions(corpus).await?;
         key.sort();
@@ -1788,6 +2084,8 @@ impl Knowledge {
         Ok(snap)
     }
 
+    /// [`LexicalMode::Bm25`] search: rank only what the reader can see,
+    /// fuse, optionally rerank the head, then fill the allowance in order.
     #[allow(clippy::too_many_arguments)]
     async fn search_visible(
         &self,
@@ -1807,6 +2105,8 @@ impl Knowledge {
             .into_iter()
             .map(|h| h.id)
             .collect();
+        // Over-fetch by the number of invisible items so filtering cannot
+        // empty the pool.
         let vector = match self
             .vector_candidates(&req.corpus, scope, &req.query, pool + vis.hidden)
             .await
@@ -1824,7 +2124,102 @@ impl Knowledge {
         if self.vectors.is_none() {
             out.degraded.push("vector_disabled".into());
         }
-        let mut fused: Vec<(u32, f32)> = rrf(&[lexical, vector], self.config.rrf_k)
+        let mut lists: Vec<Vec<String>> = vec![lexical.clone(), vector];
+        if self.config.temporal_boost {
+            let anchor = req
+                .as_of
+                .valid_at
+                .or(req.as_of.known_at)
+                .unwrap_or_else(|| self.clock.now())
+                .date_naive();
+            if let Some(win) = crate::time_ref::question_window(&req.query, anchor) {
+                let rank_pos: HashMap<&str, usize> = lexical
+                    .iter()
+                    .enumerate()
+                    .map(|(r, id)| (id.as_str(), r))
+                    .collect();
+                let mut temporal: Vec<(usize, String)> = vis
+                    .items
+                    .iter()
+                    .filter_map(|&idx| {
+                        let date = match snap.chunks.get(idx as usize) {
+                            Some(c) => c.occurred_at.map(|t| t.date_naive()),
+                            None => {
+                                let f = &snap.facts[idx as usize - snap.chunks.len()];
+                                fact_as_of(f, req.as_of)
+                                    .and_then(|v| {
+                                        v.version.valid_from.or(Some(v.version.recorded_at))
+                                    })
+                                    .map(|t| t.date_naive())
+                            }
+                        }?;
+                        if !win.contains(date) {
+                            return None;
+                        }
+                        let id = snap.id(idx);
+                        let pos = rank_pos.get(id).copied().unwrap_or(usize::MAX);
+                        Some((pos, id.to_owned()))
+                    })
+                    .collect();
+                temporal.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let temporal_ids: Vec<String> =
+                    temporal.into_iter().take(pool).map(|(_, id)| id).collect();
+                if !temporal_ids.is_empty() {
+                    lists.push(temporal_ids);
+                }
+            }
+        }
+        if self.config.graph_expand {
+            let prelim = rrf(&lists, self.config.rrf_k);
+            let mut seed_entities: BTreeSet<&str> = BTreeSet::new();
+            let mut seed_facts: BTreeSet<&str> = BTreeSet::new();
+            for (id, _) in prelim.iter().take(5) {
+                if let Some(&idx) = vis.by_id.get(id)
+                    && (idx as usize) >= snap.chunks.len()
+                {
+                    let f = &snap.facts[idx as usize - snap.chunks.len()];
+                    seed_facts.insert(&f.id);
+                    seed_entities.insert(&f.subject);
+                    if let Some(obj) = &f.object_entity {
+                        seed_entities.insert(obj);
+                    }
+                }
+            }
+            if !seed_entities.is_empty() {
+                let rank_pos: HashMap<&str, usize> = lexical
+                    .iter()
+                    .enumerate()
+                    .map(|(r, id)| (id.as_str(), r))
+                    .collect();
+                let mut neighbors: Vec<(usize, String)> = vis
+                    .items
+                    .iter()
+                    .filter_map(|&idx| {
+                        let fi = (idx as usize).checked_sub(snap.chunks.len())?;
+                        let f = &snap.facts[fi];
+                        if seed_facts.contains(f.id.as_str()) {
+                            return None;
+                        }
+                        let connected = seed_entities.contains(f.subject.as_str())
+                            || f.object_entity
+                                .as_deref()
+                                .is_some_and(|o| seed_entities.contains(o));
+                        if !connected {
+                            return None;
+                        }
+                        let pos = rank_pos.get(f.id.as_str()).copied().unwrap_or(usize::MAX);
+                        Some((pos, f.id.clone()))
+                    })
+                    .collect();
+                neighbors.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let neighbor_ids: Vec<String> =
+                    neighbors.into_iter().take(pool).map(|(_, id)| id).collect();
+                if !neighbor_ids.is_empty() {
+                    lists.push(neighbor_ids);
+                }
+            }
+        }
+        let mut fused: Vec<(u32, f32)> = rrf(&lists, self.config.rrf_k)
             .into_iter()
             .filter_map(|(id, s)| vis.by_id.get(&id).map(|&i| (i, s)))
             .collect();
@@ -1837,6 +2232,7 @@ impl Knowledge {
                     .collect();
                 let scores = reranker.score(&req.query, &texts).await?;
                 let mut order: Vec<usize> = (0..head).collect();
+                // Stable: equal scores keep their fused order.
                 order.sort_by(|&a, &b| {
                     scores[b]
                         .partial_cmp(&scores[a])
@@ -1846,6 +2242,7 @@ impl Knowledge {
                 fused.splice(..head, reordered);
             }
         }
+        // One title lookup per source rather than per hit.
         let mut titles: HashMap<String, Label> = HashMap::new();
         for (i, score) in fused {
             if out.hits.len() >= limit {
@@ -1920,6 +2317,8 @@ impl Knowledge {
             .collect())
     }
 
+    /// Fetch one chunk or fact by id with its evidence, charged against the
+    /// allowance. Unknown and unreadable ids are indistinguishable.
     pub async fn fetch(
         &self,
         corpus: &str,
@@ -1997,6 +2396,7 @@ impl Knowledge {
                     tokens += t;
                     citations.push(c);
                 }
+                // Only expose the versions and evidence visible to this read.
                 let mut fact = f.clone();
                 fact.versions
                     .retain(|v| as_of.known_at.is_none_or(|t| v.recorded_at <= t));
@@ -2015,6 +2415,7 @@ impl Knowledge {
         }
     }
 
+    /// Resolve a chunk, evidence or fact id to stable citations.
     pub async fn cite(&self, corpus: &str, access: &Access, id: &str) -> Result<Vec<Citation>> {
         let scope = self.scope(corpus, access).await?;
         if id.starts_with("ev_") {
@@ -2061,6 +2462,9 @@ impl Knowledge {
         }
     }
 
+    /// Entities and facts around a starting entity (id, name or alias).
+    /// Depth is capped at 2, fan-out per entity at 25, nodes at the
+    /// configured maximum.
     pub async fn traverse(
         &self,
         corpus: &str,
@@ -2089,6 +2493,8 @@ impl Knowledge {
             }
         };
         if let Some(list) = &scope.list {
+            // Under an allowlist an entity exists only through allowed
+            // sources: an alias they state, or a fact they support.
             let mut kept = Vec::new();
             for mut e in frontier {
                 e.aliases = self.ledger.aliases_from(corpus, &e.id, list).await?;
@@ -2165,6 +2571,8 @@ impl Knowledge {
             frontier = next;
         }
         if scope.sources.is_some() {
+            // Entities exist independently of sources; under an allowlist,
+            // show only those an allowed fact connects.
             let linked: BTreeSet<&str> = out
                 .edges
                 .iter()
@@ -2176,6 +2584,7 @@ impl Knowledge {
         Ok(out)
     }
 
+    /// The book index for what the caller may read.
     pub async fn index(
         &self,
         corpus: &str,
@@ -2194,6 +2603,7 @@ impl Knowledge {
             let mut built: Vec<(String, IndexInputs)> = Vec::new();
             for (p, generation) in &parts {
                 let inputs = match &scope.list {
+                    // Filtered views are built per request, never cached.
                     Some(list) => normalize(
                         self.ledger
                             .index_inputs(corpus, p, Some(list.as_slice()))
@@ -2203,6 +2613,8 @@ impl Knowledge {
                 };
                 built.push((p.clone(), inputs));
             }
+            // If anything was written meanwhile, rebuild rather than serve a
+            // view that may include something just erased.
             let after: Vec<(String, i64)> = self
                 .ledger
                 .partitions(corpus)
@@ -2252,6 +2664,10 @@ impl Knowledge {
         Ok(inputs)
     }
 
+    // ----- forgetting ------------------------------------------------------
+
+    /// Erase a source and everything derived only from it, including vector
+    /// points and index entries, and journal the erasure without content.
     pub async fn forget_source(
         &self,
         corpus: &str,
@@ -2275,6 +2691,10 @@ impl Knowledge {
         }))
     }
 
+    /// Forget many sources in one ledger pass, with one projection cleanup
+    /// for the batch. Each forgotten source gets the receipt and journal
+    /// entry forgetting it alone, in this order, would give. Unknown ids,
+    /// repeats and sources outside `partition` (when given) are skipped.
     pub async fn forget_sources(
         &self,
         corpus: &str,
@@ -2309,6 +2729,8 @@ impl Knowledge {
                 deferred_partitions.insert(partition.clone());
             }
         }
+        // A fact kept by one source but deleted by a later one needs no
+        // re-projection.
         let kept = PurgeReport {
             kept_fact_ids: purged
                 .iter()
@@ -2340,6 +2762,7 @@ impl Knowledge {
             .collect())
     }
 
+    /// Remove a whole corpus from the ledger and the vector projection.
     pub async fn delete_corpus(&self, corpus: &str) -> Result<()> {
         let _t = timing::span("knowledge.delete_corpus").items(1);
         self.snapshots.forget(corpus);
@@ -2354,6 +2777,8 @@ impl Knowledge {
         Ok(())
     }
 
+    /// Queue re-projection of every chunk and fact, e.g. after replacing the
+    /// vector backend. The ledger stays the source of truth.
     pub async fn rebuild_projection(&self, corpus: &str) -> Result<usize> {
         let jobs: Vec<NewJob> = self
             .ledger
@@ -2380,6 +2805,7 @@ fn retryable(e: &KnowledgeError) -> bool {
     }
 }
 
+/// Midnight UTC on a date, for fixtures and tests.
 pub fn day(y: i32, m: u32, d: u32) -> DateTime<Utc> {
     use chrono::TimeZone;
     Utc.with_ymd_and_hms(y, m, d, 0, 0, 0)
@@ -2402,6 +2828,69 @@ fn chunk_citation(c: &Chunk, (title, metadata): Label) -> Citation {
     }
 }
 
+#[derive(Default)]
+struct EntityResolveState {
+    names: HashMap<String, (String, String)>,
+    entity_vecs: Option<Vec<CachedPartitionEntity>>,
+}
+
+struct CachedPartitionEntity {
+    id: String,
+    name: String,
+    kind: String,
+    vector: Vec<f32>,
+}
+
+fn digit_tokens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn alpha_tokens(s: &str) -> BTreeSet<String> {
+    s.split(|c: char| !c.is_alphabetic())
+        .map(|w| w.to_lowercase())
+        .filter(|w| w.chars().count() >= 3)
+        .collect()
+}
+
+fn semantic_entity_compatible(a: &str, b: &str) -> bool {
+    let da = digit_tokens(a);
+    let db = digit_tokens(b);
+    if (!da.is_empty() || !db.is_empty()) && da != db {
+        return false;
+    }
+    let ta = alpha_tokens(a);
+    let tb = alpha_tokens(b);
+    ta.iter().any(|w| tb.contains(w))
+}
+
+fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let mut dot = 0.0f32;
+    let mut na = 0.0f32;
+    let mut nb = 0.0f32;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    let denom = na.sqrt() * nb.sqrt();
+    if denom == 0.0 { 0.0 } else { dot / denom }
+}
+
 fn chunk_hit_titled(
     tokenizer: &dyn Tokenizer,
     item: &ItemRef,
@@ -2420,5 +2909,181 @@ fn chunk_hit_titled(
         occurred_at: c.occurred_at,
         fact: None,
         citation: chunk_citation(c, label),
+    }
+}
+
+#[cfg(test)]
+mod retrieval_tests {
+    use super::*;
+    use crate::profile;
+    use async_trait::async_trait;
+    use keep_providers::{EmbedResponse, ProviderDescriptor, ProviderError};
+
+    struct FixedEntityEmbedder {
+        descriptor: ProviderDescriptor,
+    }
+
+    impl FixedEntityEmbedder {
+        fn new() -> Self {
+            Self {
+                descriptor: ProviderDescriptor {
+                    provider: "test-semantic".into(),
+                    model: "fixed".into(),
+                    revision: "1".into(),
+                    mock: true,
+                },
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Embedder for FixedEntityEmbedder {
+        fn descriptor(&self) -> &ProviderDescriptor {
+            &self.descriptor
+        }
+
+        fn dimensions(&self) -> usize {
+            3
+        }
+
+        async fn embed(
+            &self,
+            texts: &[String],
+        ) -> std::result::Result<EmbedResponse, ProviderError> {
+            let vectors = texts
+                .iter()
+                .map(|t| {
+                    let lc = t.to_lowercase();
+                    if lc.contains("sarah") {
+                        vec![1.0, 0.0, 0.0]
+                    } else if lc.contains("northwind") {
+                        vec![0.0, 1.0, 0.0]
+                    } else {
+                        vec![0.0, 0.0, 1.0]
+                    }
+                })
+                .collect();
+            Ok(EmbedResponse {
+                vectors,
+                usage: Default::default(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn temporal_boost_and_graph_expand_rank_connected_and_dated_items() {
+        let clock = Arc::new(ManualClock::new(day(2026, 6, 15)));
+        let cfg = KnowledgeConfig {
+            lexical: LexicalMode::Bm25(Bm25Params::default()),
+            temporal_boost: true,
+            graph_expand: true,
+            ..KnowledgeConfig::default()
+        };
+        let k = profile::in_memory().with_config(cfg).with_clock(clock);
+        let src = SourceInput {
+            id: "s1".into(),
+            partition: "p".into(),
+            collection: "notes".into(),
+            title: "Team notes".into(),
+            kind: SourceKind::Conversation,
+            metadata: BTreeMap::new(),
+        };
+        k.ingest(
+            "c",
+            src,
+            vec![
+                EpisodeInput {
+                    id: "e1".into(),
+                    speaker: "Priya".into(),
+                    occurred_at: Some(day(2026, 1, 10)),
+                    text: "Priya works at Northwind.".into(),
+                },
+                EpisodeInput {
+                    id: "e2".into(),
+                    speaker: "Priya".into(),
+                    occurred_at: Some(day(2026, 5, 12)),
+                    text: "Priya leads Orion. Priya works at Northwind.".into(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        k.run_jobs("c", 10).await.unwrap();
+
+        let mut allowance = EvidenceAllowance::new(4000);
+        let res = k
+            .search(
+                &SearchRequest {
+                    corpus: "c".into(),
+                    access: Access::to(["p"]),
+                    query: "What did Priya work on in May?".into(),
+                    as_of: AsOf::default(),
+                    limit: 5,
+                },
+                &mut allowance,
+            )
+            .await
+            .unwrap();
+        assert!(!res.hits.is_empty());
+        assert_eq!(res.hits[0].occurred_at, Some(day(2026, 5, 12)));
+    }
+
+    #[tokio::test]
+    async fn semantic_entity_resolution_links_alias_for_same_kind() {
+        let cfg = KnowledgeConfig {
+            semantic_entity_resolution: true,
+            ..KnowledgeConfig::default()
+        };
+        let k = profile::in_memory()
+            .with_config(cfg)
+            .with_embedder(Arc::new(FixedEntityEmbedder::new()));
+        let src = SourceInput {
+            id: "s1".into(),
+            partition: "p".into(),
+            collection: "notes".into(),
+            title: "People".into(),
+            kind: SourceKind::Conversation,
+            metadata: BTreeMap::new(),
+        };
+        k.ingest(
+            "c",
+            src,
+            vec![
+                EpisodeInput {
+                    id: "e1".into(),
+                    speaker: "user".into(),
+                    occurred_at: Some(day(2026, 5, 1)),
+                    text: "Sarah Chen works at Northwind.".into(),
+                },
+                EpisodeInput {
+                    id: "e2".into(),
+                    speaker: "user".into(),
+                    occurred_at: Some(day(2026, 5, 2)),
+                    text: "Dr Sarah leads Orion.".into(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        k.run_jobs("c", 10).await.unwrap();
+
+        let hood = k
+            .traverse("c", &Access::to(["p"]), "Dr Sarah", 1, 10, AsOf::default())
+            .await
+            .unwrap();
+        assert_eq!(hood.nodes.iter().filter(|n| n.kind == "person").count(), 1);
+        assert!(hood.edges.len() >= 2);
+    }
+
+    #[test]
+    fn semantic_entity_guard_blocks_versioned_or_disjoint_names() {
+        assert!(!semantic_entity_compatible("Python 3.11", "Python 3.12"));
+        assert!(!semantic_entity_compatible(
+            "Q1 2025 roadmap",
+            "Q2 2025 roadmap"
+        ));
+        assert!(!semantic_entity_compatible("Alpha", "Beta"));
+        assert!(semantic_entity_compatible("Sarah Chen", "Dr Sarah"));
+        assert!(semantic_entity_compatible("Acme Corp", "Acme Inc"));
     }
 }
