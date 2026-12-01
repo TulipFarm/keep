@@ -4,7 +4,7 @@ export const GET = () =>
   new Response(
     `# Keep
 
-> Keep is open-source memory and knowledge for AI agents. It gives coding agents one shared memory per project over MCP. When a fact changes, Keep marks the old one as replaced and does not erase it. Apache-2.0. Research preview.
+> Keep is open-source, security-conscious memory and knowledge for AI agents, written in Rust. Built on systems, provenance, and evaluation fundamentals — not a prompt wrapper over a vector database. It separates curated, versioned Markdown Memory from append-only bi-temporal Knowledge with exact citations, prompt-injection framing, permission-safe retrieval, and backup-replayable forgetting. Apache-2.0. Research preview.
 
 Status: Keep is a research preview. No benchmark results are published yet.
 

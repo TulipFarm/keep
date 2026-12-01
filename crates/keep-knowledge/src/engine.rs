@@ -26,7 +26,7 @@ use crate::model::{
     digest_id,
 };
 use crate::resolve::{Incoming, Rival, plan};
-use crate::session_extract::{SessionExtractor, claims_for, episode_sessions};
+use crate::session_extract::{SessionExtractor, claims_for, episode_sessions_with_context};
 use crate::snapshot::{Snapshot, Snapshots};
 use crate::temporal::{AsOf, ValidMatch, chunk_visible, fact_as_of};
 
@@ -69,10 +69,21 @@ pub struct KnowledgeConfig {
     pub collection: String,
     pub chunk_chars: usize,
     pub rrf_k: f32,
+
     pub candidate_pool: usize,
     pub max_traverse_nodes: usize,
+
     #[serde(default, skip_serializing_if = "LexicalMode::is_ledger")]
     pub lexical: LexicalMode,
+
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub temporal_boost: bool,
+
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub graph_expand: bool,
+
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub semantic_entity_resolution: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -80,6 +91,7 @@ pub struct KnowledgeConfig {
 pub enum LexicalMode {
     #[default]
     Ledger,
+
     Bm25(Bm25Params),
 }
 
@@ -98,6 +110,9 @@ impl Default for KnowledgeConfig {
             candidate_pool: 50,
             max_traverse_nodes: 100,
             lexical: LexicalMode::Ledger,
+            temporal_boost: false,
+            graph_expand: false,
+            semantic_entity_resolution: false,
         }
     }
 }
@@ -105,16 +120,20 @@ impl Default for KnowledgeConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SourceInput {
     pub id: String,
+
     pub partition: String,
     pub collection: String,
     pub title: String,
     pub kind: SourceKind,
+
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
 }
 
 pub const MAX_METADATA_KEYS: usize = 16;
+
 pub const MAX_METADATA_KEY_BYTES: usize = 64;
+
 pub const MAX_METADATA_VALUE_BYTES: usize = 1024;
 
 pub fn validate_metadata(m: &BTreeMap<String, String>) -> Result<()> {
@@ -157,6 +176,7 @@ pub struct Citation {
     pub char_start: i32,
     pub char_end: i32,
     pub quote: String,
+
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub source_metadata: BTreeMap<String, String>,
 }
@@ -197,7 +217,9 @@ pub struct SearchRequest {
 pub struct SearchResult {
     pub hits: Vec<Hit>,
     pub used_tokens: usize,
+
     pub omitted: usize,
+
     pub degraded: Vec<String>,
     pub method: String,
 }
@@ -221,6 +243,7 @@ pub struct FetchResult {
     pub item: Fetched,
     pub text: String,
     pub tokens: usize,
+
     pub truncated: bool,
 }
 
@@ -246,8 +269,10 @@ pub struct JobRun {
     pub succeeded: usize,
     pub retried: usize,
     pub failed: usize,
+
     #[serde(default)]
     pub deferred: usize,
+
     #[serde(default)]
     pub pruned: usize,
 }
@@ -268,10 +293,13 @@ impl Default for JobRetention {
 }
 
 pub const PRUNE_JOB_BATCH: usize = 1000;
+
 pub const PRUNE_JOB_ROUNDS: usize = 20;
 
 pub const SOURCE_JOB_BATCH: usize = 16;
+
 pub const BACKGROUND_JOB_BATCH: usize = 16;
+
 pub const PROJECT_GROUP: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,6 +309,7 @@ pub struct ForgetReport {
     pub facts_deleted: i64,
     pub facts_kept: i64,
     pub vectors_deleted: usize,
+
     pub vectors_deferred: usize,
 }
 
@@ -289,14 +318,18 @@ pub struct Knowledge {
     vectors: Option<(Arc<dyn VectorIndex>, String)>,
     embedder: Arc<dyn Embedder>,
     extractor: Arc<dyn FactExtractor>,
+
     session_extractor: Option<Arc<SessionExtractor>>,
+
     extract_concurrency: usize,
     tokenizer: Arc<dyn Tokenizer>,
     clock: Arc<dyn Clock>,
     config: KnowledgeConfig,
     collection_ready: tokio::sync::OnceCell<()>,
+
     reranker: Option<(Arc<dyn Reranker>, usize)>,
     snapshots: Arc<Snapshots>,
+
     job_pause: Duration,
     job_retention: JobRetention,
 }
@@ -304,13 +337,17 @@ pub struct Knowledge {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExternalClaim {
     pub claim: Claim,
+
     pub text: Option<String>,
+
     pub single_valued: bool,
+
     pub episodes: Vec<String>,
 }
 
 struct Span {
     episode_id: String,
+
     content_hash: String,
     source_id: String,
     start: i32,
@@ -452,6 +489,7 @@ impl Knowledge {
         self.extractor = extractor;
         self
     }
+
     pub fn with_session_extractor(
         mut self,
         extractor: Arc<SessionExtractor>,
@@ -469,6 +507,7 @@ impl Knowledge {
         self.config = config;
         self
     }
+
     pub fn with_reranker(mut self, reranker: Arc<dyn Reranker>, top_n: usize) -> Self {
         self.reranker = Some((reranker, top_n));
         self
@@ -980,6 +1019,7 @@ impl Knowledge {
                 let _t = timing::span("knowledge.vector_upsert").items(points.len());
                 index.upsert(&self.config.collection, ns, points).await?;
             }
+
             let _t = timing::span("knowledge.projection_recheck").items(items.len());
             let ids: Vec<String> = items.iter().map(|(id, _)| id.clone()).collect();
             let still = self.ledger.projections(corpus, &ids).await?;
@@ -1096,13 +1136,23 @@ impl Knowledge {
         };
         if let Some(sx) = &self.session_extractor {
             let _t = timing::span("knowledge.extract_model").items(1);
+            let source_eps = self.ledger.source_episodes(corpus, &ep.source_id).await?;
+            let prior: &[Episode] = match source_eps.iter().position(|e| e.id == ep.id) {
+                Some(pos) => &source_eps[..pos],
+                None => &[],
+            };
             let mut facts = Vec::new();
-            for session in episode_sessions(&ep) {
+            for session in episode_sessions_with_context(&ep, prior) {
                 facts.extend(sx.extract(&session).await?.facts);
             }
+
+            facts.retain(|f| f.turns.iter().any(|t| t == &ep.id));
             let claims = claims_for(&facts);
             if !claims.is_empty() {
-                let seen = HashMap::from([(ep.id.clone(), ep.content_hash.clone())]);
+                let mut seen = HashMap::from([(ep.id.clone(), ep.content_hash.clone())]);
+                for p in prior {
+                    seen.insert(p.id.clone(), p.content_hash.clone());
+                }
                 self.apply_claims_seen(corpus, &sx.evidence_label(), &claims, &seen)
                     .await?;
             }
@@ -1185,6 +1235,7 @@ impl Knowledge {
                 }
             }
         }
+
         let mut groups: Vec<(Episode, Vec<Planned>)> = Vec::new();
         for c in claims {
             if c.episodes.iter().any(|id| changed.contains(id)) {
@@ -1271,7 +1322,9 @@ impl Knowledge {
                     .push((sp.episode_id.clone(), sp.content_hash.clone()));
             }
         }
-        let mut names: HashMap<String, (String, String)> = HashMap::new();
+
+        let mut resolve_state = EntityResolveState::default();
+
         let mut touched: HashMap<String, Fact> = HashMap::new();
 
         for c in claims {
@@ -1279,8 +1332,9 @@ impl Knowledge {
             let (subject, subject_name) = self
                 .resolve_entity(
                     &mut cs,
-                    &mut names,
+                    &mut resolve_state,
                     part,
+                    &ep.source_id,
                     &claim.subject,
                     &claim.subject_kind,
                 )
@@ -1292,7 +1346,7 @@ impl Knowledge {
                         alias: claim.object.clone(),
                         source_id: ep.source_id.clone(),
                     });
-                    names.insert(
+                    resolve_state.names.insert(
                         normalize_name(&claim.object),
                         (subject.clone(), subject_name.clone()),
                     );
@@ -1302,7 +1356,14 @@ impl Knowledge {
             let (object_entity, object_name) = match &claim.object_kind {
                 Some(kind) => {
                     let (id, name) = self
-                        .resolve_entity(&mut cs, &mut names, part, &claim.object, kind)
+                        .resolve_entity(
+                            &mut cs,
+                            &mut resolve_state,
+                            part,
+                            &ep.source_id,
+                            &claim.object,
+                            kind,
+                        )
                         .await?;
                     (Some(id), name)
                 }
@@ -1498,13 +1559,14 @@ impl Knowledge {
     async fn resolve_entity(
         &self,
         cs: &mut ChangeSet,
-        names: &mut HashMap<String, (String, String)>,
+        state: &mut EntityResolveState,
         partition: &str,
+        source_id: &str,
         name: &str,
         kind: &str,
     ) -> Result<(String, String)> {
         let norm = normalize_name(name);
-        if let Some(hit) = names.get(&norm) {
+        if let Some(hit) = state.names.get(&norm) {
             return Ok(hit.clone());
         }
         let found = match self
@@ -1514,17 +1576,107 @@ impl Knowledge {
         {
             Some(e) => (e.id, e.name),
             None => {
-                let id = digest_id("ent", &[&cs.corpus, partition, &norm]);
-                cs.entities.push(EntityWrite {
-                    id: id.clone(),
-                    name: name.trim().to_string(),
-                    kind: kind.into(),
-                });
-                (id, name.trim().to_string())
+                if let Some((id, canonical)) = self
+                    .semantic_match_entity(
+                        &cs.corpus,
+                        partition,
+                        name.trim(),
+                        kind,
+                        &mut state.entity_vecs,
+                    )
+                    .await?
+                {
+                    cs.aliases.push(AliasWrite {
+                        entity_id: id.clone(),
+                        alias: name.trim().to_string(),
+                        source_id: source_id.to_string(),
+                    });
+                    (id, canonical)
+                } else {
+                    let id = digest_id("ent", &[&cs.corpus, partition, &norm]);
+                    cs.entities.push(EntityWrite {
+                        id: id.clone(),
+                        name: name.trim().to_string(),
+                        kind: kind.into(),
+                    });
+                    (id, name.trim().to_string())
+                }
             }
         };
-        names.insert(norm, found.clone());
+        state.names.insert(norm, found.clone());
         Ok(found)
+    }
+
+    async fn semantic_match_entity(
+        &self,
+        corpus: &str,
+        partition: &str,
+        name: &str,
+        kind: &str,
+        entity_vecs: &mut Option<Vec<CachedPartitionEntity>>,
+    ) -> Result<Option<(String, String)>> {
+        const SEMANTIC_ENTITY_THRESHOLD: f32 = 0.90;
+        const EMBED_BATCH_SIZE: usize = 64;
+        if !self.config.semantic_entity_resolution
+            || self.embedder.descriptor().provider == "hash"
+            || name.len() < 3
+        {
+            return Ok(None);
+        }
+        if entity_vecs.is_none() {
+            let inputs = self.ledger.index_inputs(corpus, partition, None).await?;
+            let raw: Vec<(String, String, String)> = inputs
+                .entities
+                .into_iter()
+                .filter(|e| !e.name.is_empty())
+                .map(|e| (e.id, e.name, e.kind))
+                .collect();
+            let mut cached = Vec::with_capacity(raw.len());
+            for chunk in raw.chunks(EMBED_BATCH_SIZE) {
+                let batch_texts: Vec<String> = chunk.iter().map(|(_, n, _)| n.clone()).collect();
+                let Ok(resp) = self.embedder.embed(&batch_texts).await else {
+                    *entity_vecs = Some(Vec::new());
+                    return Ok(None);
+                };
+                if resp.vectors.len() != batch_texts.len() {
+                    *entity_vecs = Some(Vec::new());
+                    return Ok(None);
+                }
+                for ((id, cname, ckind), vector) in chunk.iter().cloned().zip(resp.vectors) {
+                    cached.push(CachedPartitionEntity {
+                        id,
+                        name: cname,
+                        kind: ckind,
+                        vector,
+                    });
+                }
+            }
+            *entity_vecs = Some(cached);
+        }
+        let Some(cached) = entity_vecs.as_deref() else {
+            return Ok(None);
+        };
+        let eligible: Vec<&CachedPartitionEntity> = cached
+            .iter()
+            .filter(|e| e.kind == kind && semantic_entity_compatible(name, &e.name))
+            .collect();
+        if eligible.is_empty() {
+            return Ok(None);
+        }
+        let Ok(resp) = self.embedder.embed(&[name.to_owned()]).await else {
+            return Ok(None);
+        };
+        let Some(query) = resp.vectors.first() else {
+            return Ok(None);
+        };
+        let mut best: Option<(f32, &CachedPartitionEntity)> = None;
+        for cand in eligible {
+            let sim = cosine_similarity(query, &cand.vector);
+            if sim >= SEMANTIC_ENTITY_THRESHOLD && best.is_none_or(|(b, _)| sim > b) {
+                best = Some((sim, cand));
+            }
+        }
+        Ok(best.map(|(_, c)| (c.id.clone(), c.name.clone())))
     }
 
     async fn readable(&self, corpus: &str, access: &Access) -> Result<Vec<String>> {
@@ -1807,6 +1959,7 @@ impl Knowledge {
             .into_iter()
             .map(|h| h.id)
             .collect();
+
         let vector = match self
             .vector_candidates(&req.corpus, scope, &req.query, pool + vis.hidden)
             .await
@@ -1824,7 +1977,102 @@ impl Knowledge {
         if self.vectors.is_none() {
             out.degraded.push("vector_disabled".into());
         }
-        let mut fused: Vec<(u32, f32)> = rrf(&[lexical, vector], self.config.rrf_k)
+        let mut lists: Vec<Vec<String>> = vec![lexical.clone(), vector];
+        if self.config.temporal_boost {
+            let anchor = req
+                .as_of
+                .valid_at
+                .or(req.as_of.known_at)
+                .unwrap_or_else(|| self.clock.now())
+                .date_naive();
+            if let Some(win) = crate::time_ref::question_window(&req.query, anchor) {
+                let rank_pos: HashMap<&str, usize> = lexical
+                    .iter()
+                    .enumerate()
+                    .map(|(r, id)| (id.as_str(), r))
+                    .collect();
+                let mut temporal: Vec<(usize, String)> = vis
+                    .items
+                    .iter()
+                    .filter_map(|&idx| {
+                        let date = match snap.chunks.get(idx as usize) {
+                            Some(c) => c.occurred_at.map(|t| t.date_naive()),
+                            None => {
+                                let f = &snap.facts[idx as usize - snap.chunks.len()];
+                                fact_as_of(f, req.as_of)
+                                    .and_then(|v| {
+                                        v.version.valid_from.or(Some(v.version.recorded_at))
+                                    })
+                                    .map(|t| t.date_naive())
+                            }
+                        }?;
+                        if !win.contains(date) {
+                            return None;
+                        }
+                        let id = snap.id(idx);
+                        let pos = rank_pos.get(id).copied().unwrap_or(usize::MAX);
+                        Some((pos, id.to_owned()))
+                    })
+                    .collect();
+                temporal.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let temporal_ids: Vec<String> =
+                    temporal.into_iter().take(pool).map(|(_, id)| id).collect();
+                if !temporal_ids.is_empty() {
+                    lists.push(temporal_ids);
+                }
+            }
+        }
+        if self.config.graph_expand {
+            let prelim = rrf(&lists, self.config.rrf_k);
+            let mut seed_entities: BTreeSet<&str> = BTreeSet::new();
+            let mut seed_facts: BTreeSet<&str> = BTreeSet::new();
+            for (id, _) in prelim.iter().take(5) {
+                if let Some(&idx) = vis.by_id.get(id)
+                    && (idx as usize) >= snap.chunks.len()
+                {
+                    let f = &snap.facts[idx as usize - snap.chunks.len()];
+                    seed_facts.insert(&f.id);
+                    seed_entities.insert(&f.subject);
+                    if let Some(obj) = &f.object_entity {
+                        seed_entities.insert(obj);
+                    }
+                }
+            }
+            if !seed_entities.is_empty() {
+                let rank_pos: HashMap<&str, usize> = lexical
+                    .iter()
+                    .enumerate()
+                    .map(|(r, id)| (id.as_str(), r))
+                    .collect();
+                let mut neighbors: Vec<(usize, String)> = vis
+                    .items
+                    .iter()
+                    .filter_map(|&idx| {
+                        let fi = (idx as usize).checked_sub(snap.chunks.len())?;
+                        let f = &snap.facts[fi];
+                        if seed_facts.contains(f.id.as_str()) {
+                            return None;
+                        }
+                        let connected = seed_entities.contains(f.subject.as_str())
+                            || f.object_entity
+                                .as_deref()
+                                .is_some_and(|o| seed_entities.contains(o));
+                        if !connected {
+                            return None;
+                        }
+                        let pos = rank_pos.get(f.id.as_str()).copied().unwrap_or(usize::MAX);
+                        Some((pos, f.id.clone()))
+                    })
+                    .collect();
+                neighbors.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let neighbor_ids: Vec<String> =
+                    neighbors.into_iter().take(pool).map(|(_, id)| id).collect();
+                if !neighbor_ids.is_empty() {
+                    lists.push(neighbor_ids);
+                }
+            }
+        }
+        let mut fused: Vec<(u32, f32)> = rrf(&lists, self.config.rrf_k)
             .into_iter()
             .filter_map(|(id, s)| vis.by_id.get(&id).map(|&i| (i, s)))
             .collect();
@@ -1837,6 +2085,7 @@ impl Knowledge {
                     .collect();
                 let scores = reranker.score(&req.query, &texts).await?;
                 let mut order: Vec<usize> = (0..head).collect();
+
                 order.sort_by(|&a, &b| {
                     scores[b]
                         .partial_cmp(&scores[a])
@@ -1846,6 +2095,7 @@ impl Knowledge {
                 fused.splice(..head, reordered);
             }
         }
+
         let mut titles: HashMap<String, Label> = HashMap::new();
         for (i, score) in fused {
             if out.hits.len() >= limit {
@@ -1997,6 +2247,7 @@ impl Knowledge {
                     tokens += t;
                     citations.push(c);
                 }
+
                 let mut fact = f.clone();
                 fact.versions
                     .retain(|v| as_of.known_at.is_none_or(|t| v.recorded_at <= t));
@@ -2203,6 +2454,7 @@ impl Knowledge {
                 };
                 built.push((p.clone(), inputs));
             }
+
             let after: Vec<(String, i64)> = self
                 .ledger
                 .partitions(corpus)
@@ -2309,6 +2561,7 @@ impl Knowledge {
                 deferred_partitions.insert(partition.clone());
             }
         }
+
         let kept = PurgeReport {
             kept_fact_ids: purged
                 .iter()
@@ -2402,6 +2655,69 @@ fn chunk_citation(c: &Chunk, (title, metadata): Label) -> Citation {
     }
 }
 
+#[derive(Default)]
+struct EntityResolveState {
+    names: HashMap<String, (String, String)>,
+    entity_vecs: Option<Vec<CachedPartitionEntity>>,
+}
+
+struct CachedPartitionEntity {
+    id: String,
+    name: String,
+    kind: String,
+    vector: Vec<f32>,
+}
+
+fn digit_tokens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn alpha_tokens(s: &str) -> BTreeSet<String> {
+    s.split(|c: char| !c.is_alphabetic())
+        .map(|w| w.to_lowercase())
+        .filter(|w| w.chars().count() >= 3)
+        .collect()
+}
+
+fn semantic_entity_compatible(a: &str, b: &str) -> bool {
+    let da = digit_tokens(a);
+    let db = digit_tokens(b);
+    if (!da.is_empty() || !db.is_empty()) && da != db {
+        return false;
+    }
+    let ta = alpha_tokens(a);
+    let tb = alpha_tokens(b);
+    ta.iter().any(|w| tb.contains(w))
+}
+
+fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let mut dot = 0.0f32;
+    let mut na = 0.0f32;
+    let mut nb = 0.0f32;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    let denom = na.sqrt() * nb.sqrt();
+    if denom == 0.0 { 0.0 } else { dot / denom }
+}
+
 fn chunk_hit_titled(
     tokenizer: &dyn Tokenizer,
     item: &ItemRef,
@@ -2420,5 +2736,181 @@ fn chunk_hit_titled(
         occurred_at: c.occurred_at,
         fact: None,
         citation: chunk_citation(c, label),
+    }
+}
+
+#[cfg(test)]
+mod retrieval_tests {
+    use super::*;
+    use crate::profile;
+    use async_trait::async_trait;
+    use keep_providers::{EmbedResponse, ProviderDescriptor, ProviderError};
+
+    struct FixedEntityEmbedder {
+        descriptor: ProviderDescriptor,
+    }
+
+    impl FixedEntityEmbedder {
+        fn new() -> Self {
+            Self {
+                descriptor: ProviderDescriptor {
+                    provider: "test-semantic".into(),
+                    model: "fixed".into(),
+                    revision: "1".into(),
+                    mock: true,
+                },
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Embedder for FixedEntityEmbedder {
+        fn descriptor(&self) -> &ProviderDescriptor {
+            &self.descriptor
+        }
+
+        fn dimensions(&self) -> usize {
+            3
+        }
+
+        async fn embed(
+            &self,
+            texts: &[String],
+        ) -> std::result::Result<EmbedResponse, ProviderError> {
+            let vectors = texts
+                .iter()
+                .map(|t| {
+                    let lc = t.to_lowercase();
+                    if lc.contains("sarah") {
+                        vec![1.0, 0.0, 0.0]
+                    } else if lc.contains("northwind") {
+                        vec![0.0, 1.0, 0.0]
+                    } else {
+                        vec![0.0, 0.0, 1.0]
+                    }
+                })
+                .collect();
+            Ok(EmbedResponse {
+                vectors,
+                usage: Default::default(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn temporal_boost_and_graph_expand_rank_connected_and_dated_items() {
+        let clock = Arc::new(ManualClock::new(day(2026, 6, 15)));
+        let cfg = KnowledgeConfig {
+            lexical: LexicalMode::Bm25(Bm25Params::default()),
+            temporal_boost: true,
+            graph_expand: true,
+            ..KnowledgeConfig::default()
+        };
+        let k = profile::in_memory().with_config(cfg).with_clock(clock);
+        let src = SourceInput {
+            id: "s1".into(),
+            partition: "p".into(),
+            collection: "notes".into(),
+            title: "Team notes".into(),
+            kind: SourceKind::Conversation,
+            metadata: BTreeMap::new(),
+        };
+        k.ingest(
+            "c",
+            src,
+            vec![
+                EpisodeInput {
+                    id: "e1".into(),
+                    speaker: "Priya".into(),
+                    occurred_at: Some(day(2026, 1, 10)),
+                    text: "Priya works at Northwind.".into(),
+                },
+                EpisodeInput {
+                    id: "e2".into(),
+                    speaker: "Priya".into(),
+                    occurred_at: Some(day(2026, 5, 12)),
+                    text: "Priya leads Orion. Priya works at Northwind.".into(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        k.run_jobs("c", 10).await.unwrap();
+
+        let mut allowance = EvidenceAllowance::new(4000);
+        let res = k
+            .search(
+                &SearchRequest {
+                    corpus: "c".into(),
+                    access: Access::to(["p"]),
+                    query: "What did Priya work on in May?".into(),
+                    as_of: AsOf::default(),
+                    limit: 5,
+                },
+                &mut allowance,
+            )
+            .await
+            .unwrap();
+        assert!(!res.hits.is_empty());
+        assert_eq!(res.hits[0].occurred_at, Some(day(2026, 5, 12)));
+    }
+
+    #[tokio::test]
+    async fn semantic_entity_resolution_links_alias_for_same_kind() {
+        let cfg = KnowledgeConfig {
+            semantic_entity_resolution: true,
+            ..KnowledgeConfig::default()
+        };
+        let k = profile::in_memory()
+            .with_config(cfg)
+            .with_embedder(Arc::new(FixedEntityEmbedder::new()));
+        let src = SourceInput {
+            id: "s1".into(),
+            partition: "p".into(),
+            collection: "notes".into(),
+            title: "People".into(),
+            kind: SourceKind::Conversation,
+            metadata: BTreeMap::new(),
+        };
+        k.ingest(
+            "c",
+            src,
+            vec![
+                EpisodeInput {
+                    id: "e1".into(),
+                    speaker: "user".into(),
+                    occurred_at: Some(day(2026, 5, 1)),
+                    text: "Sarah Chen works at Northwind.".into(),
+                },
+                EpisodeInput {
+                    id: "e2".into(),
+                    speaker: "user".into(),
+                    occurred_at: Some(day(2026, 5, 2)),
+                    text: "Dr Sarah leads Orion.".into(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        k.run_jobs("c", 10).await.unwrap();
+
+        let hood = k
+            .traverse("c", &Access::to(["p"]), "Dr Sarah", 1, 10, AsOf::default())
+            .await
+            .unwrap();
+        assert_eq!(hood.nodes.iter().filter(|n| n.kind == "person").count(), 1);
+        assert!(hood.edges.len() >= 2);
+    }
+
+    #[test]
+    fn semantic_entity_guard_blocks_versioned_or_disjoint_names() {
+        assert!(!semantic_entity_compatible("Python 3.11", "Python 3.12"));
+        assert!(!semantic_entity_compatible(
+            "Q1 2025 roadmap",
+            "Q2 2025 roadmap"
+        ));
+        assert!(!semantic_entity_compatible("Alpha", "Beta"));
+        assert!(semantic_entity_compatible("Sarah Chen", "Dr Sarah"));
+        assert!(semantic_entity_compatible("Acme Corp", "Acme Inc"));
     }
 }

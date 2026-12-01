@@ -1,17 +1,19 @@
 use async_trait::async_trait;
 use keep_store::{Distance, ScoredId, StoreError, VectorCapabilities, VectorIndex, VectorPoint};
 use pgvector::Vector;
-use std::sync::Arc;
 
-use tokio::sync::RwLock;
 use tokio_postgres::Client;
 
 pub mod connect;
+pub mod pool;
 pub use connect::{ConnectError, connect};
+pub use pool::{
+    DEFAULT_MAX_CONNECTIONS, JOURNAL_MAX_CONNECTIONS, PgPool, PooledClient, component_pool_size,
+    max_connections_from_env,
+};
 
 pub struct PgVectorIndex {
-    url: String,
-    client: RwLock<Arc<Client>>,
+    pool: PgPool,
 }
 
 fn backend(e: impl std::fmt::Display) -> StoreError {
@@ -61,22 +63,13 @@ async fn open(url: &str) -> Result<Client, StoreError> {
 
 impl PgVectorIndex {
     pub async fn connect(url: &str) -> Result<Self, StoreError> {
-        Ok(Self {
-            url: url.into(),
-            client: RwLock::new(Arc::new(open(url).await?)),
-        })
+        let initial = open(url).await?;
+        let pool = PgPool::with_initial(url, None, component_pool_size(), initial);
+        Ok(Self { pool })
     }
 
-    async fn client(&self) -> Result<Arc<Client>, StoreError> {
-        let current = self.client.read().await.clone();
-        if !current.is_closed() {
-            return Ok(current);
-        }
-        let mut slot = self.client.write().await;
-        if slot.is_closed() {
-            *slot = Arc::new(open(&self.url).await?);
-        }
-        Ok(slot.clone())
+    async fn client(&self) -> Result<PooledClient, StoreError> {
+        self.pool.get().await.map_err(backend)
     }
 
     async fn nearest(

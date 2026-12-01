@@ -1,11 +1,11 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context as _, anyhow, bail};
 use chrono::{DateTime, NaiveDate, Utc};
-use keep_knowledge::engine::JobRetention;
-use keep_knowledge::model::JobCounts;
+use keep_knowledge::engine::{JobRetention, LexicalMode};
+use keep_knowledge::model::{FactStatus, JobCounts};
 use keep_knowledge::session_extract::{SessionExtractor, SessionInput, SessionTurn, text_turns};
 use keep_knowledge::session_summary::SessionSummarizer;
 use keep_knowledge::{
@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 
 use crate::api::*;
 use crate::budget::{BudgetConfig, BudgetPer, EvidenceBudget, Reservation};
-use crate::config::{ServiceArgs, StorageProfile};
+use crate::config::{EmbedderKind, ServiceArgs, StorageProfile};
 use crate::embedder;
 use crate::error::{ApiError, ErrorCode};
 use crate::model::ModelSetup;
@@ -35,27 +35,42 @@ use crate::scope::{Scope, ScopeArg};
 use crate::settings::{Settings, check_embedder, database_receipt_key, file_receipt_key};
 
 const REBUILD_EXTRA_ROUNDS: usize = 50;
+
 pub const DEFAULT_INGEST_JOB_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 const MAX_LIST_PAGE: usize = 100;
 const DEFAULT_COLLECTION: &str = "general";
+
 const MAX_SUMMARIZE_EPISODES: usize = 200;
 const MAX_SUMMARIZE_CHARS: usize = 200_000;
+
 const WORKER_CORPORA: usize = 20;
 const WORKER_ROUNDS: usize = 10;
+
 pub const WORKER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub struct ServiceOptions {
     pub defaults: Scope,
+
     pub agent: Option<String>,
     pub tokenizer: Arc<dyn Tokenizer>,
+
     pub profile_writes: bool,
+
     pub receipt_key: Option<Vec<u8>>,
+
     pub log_calls: bool,
+
     pub evidence_budget: Option<BudgetConfig>,
+
     pub model: Option<ModelSetup>,
+
     pub ingest_job_budget: std::time::Duration,
+
     pub job_pause: std::time::Duration,
+
     pub job_retention: JobRetention,
+
+    pub auto_curate: bool,
 }
 
 impl ServiceOptions {
@@ -72,6 +87,7 @@ impl ServiceOptions {
             ingest_job_budget: DEFAULT_INGEST_JOB_BUDGET,
             job_pause: std::time::Duration::ZERO,
             job_retention: JobRetention::default(),
+            auto_curate: false,
         }
     }
 }
@@ -89,6 +105,8 @@ pub struct KeepService {
     model: Option<ModelSetup>,
     summarizer: Option<SessionSummarizer>,
     ingest_job_budget: std::time::Duration,
+    auto_curate: bool,
+    pending_curations: tokio::sync::Mutex<BTreeMap<(String, String), Scope>>,
 }
 
 impl KeepService {
@@ -131,6 +149,8 @@ impl KeepService {
             model: opts.model,
             summarizer,
             ingest_job_budget: opts.ingest_job_budget,
+            auto_curate: opts.auto_curate,
+            pending_curations: tokio::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -167,12 +187,19 @@ impl KeepService {
             ingest_job_budget: std::time::Duration::from_millis(args.ingest_job_budget_ms),
             job_pause: std::time::Duration::from_millis(args.job_pause_ms),
             job_retention: args.job_retention(),
+            auto_curate: args.auto_curate,
         };
         let config = KnowledgeConfig {
             collection: args.collection.clone(),
+            lexical: LexicalMode::Bm25(Default::default()),
+            temporal_boost: true,
+            graph_expand: true,
+            semantic_entity_resolution: args.embedder_kind() != EmbedderKind::Hash,
             ..KnowledgeConfig::default()
         };
-        let record = embedder::record(args.embedder_kind())?;
+
+        let record = embedder::record(args)?;
+        let reranker = embedder::load_reranker(args).await?;
         if args.storage == StorageProfile::InMemory {
             let embedder = embedder::load(args).await?;
             if opts.receipt_key.is_none() {
@@ -185,11 +212,11 @@ impl KeepService {
                 };
             }
             let svc = Self::in_memory(opts);
-            let knowledge = svc.knowledge;
-            return Ok(Self {
-                knowledge: knowledge.with_config(config).with_embedder(embedder),
-                ..svc
-            });
+            let mut knowledge = svc.knowledge.with_config(config).with_embedder(embedder);
+            if let Some(r) = reranker {
+                knowledge = knowledge.with_reranker(r, args.reranker_top_n);
+            }
+            return Ok(Self { knowledge, ..svc });
         }
         let url = args.postgres_url.as_deref().context(
             "KEEP_POSTGRES_URL (or --postgres-url) is required for this storage profile",
@@ -202,6 +229,7 @@ impl KeepService {
             }
             None => url,
         };
+
         keep_postgres::connect::target(url).map_err(|e| anyhow!("KEEP_POSTGRES_URL: {e}"))?;
         let schema = args.postgres_schema.as_deref();
         let ledger = keep_ledger::PgMemoryLedger::connect_in_schema(url, schema)
@@ -247,7 +275,10 @@ impl KeepService {
             opts.receipt_key = Some(database_receipt_key(&settings).await?);
         }
         let embedder = embedder::load(args).await?;
-        let knowledge = knowledge.with_embedder(embedder);
+        let mut knowledge = knowledge.with_embedder(embedder);
+        if let Some(r) = reranker {
+            knowledge = knowledge.with_reranker(r, args.reranker_top_n);
+        }
         Ok(Self::new(memory, knowledge, args.storage.as_str(), opts))
     }
 
@@ -284,10 +315,34 @@ impl KeepService {
     }
 
     pub async fn run_due_jobs(&self) -> Result<keep_knowledge::engine::JobRun, ApiError> {
-        Ok(self
+        let run = self
             .knowledge
             .run_due_jobs(WORKER_CORPORA, WORKER_ROUNDS)
-            .await?)
+            .await?;
+        if self.auto_curate && self.profile_writes {
+            self.drain_pending_curations().await;
+        }
+        Ok(run)
+    }
+
+    async fn drain_pending_curations(&self) {
+        let entries: Vec<((String, String), Scope)> = {
+            let guard = self.pending_curations.lock().await;
+            guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        for ((corpus, source_id), scope) in entries {
+            let _ = self.curate_source_facts(&scope, &source_id).await;
+            let done = match self.knowledge.job_counts(&corpus, &scope.partition()).await {
+                Ok(c) => c.pending == 0,
+                Err(_) => false,
+            };
+            if done {
+                self.pending_curations
+                    .lock()
+                    .await
+                    .remove(&(corpus, source_id));
+            }
+        }
     }
 
     pub fn spawn_worker(
@@ -467,6 +522,7 @@ impl KeepService {
                 })
             })
             .collect();
+
         let mut categories = record.categories.clone();
         categories.sort_by_key(|c| c.sort_order);
         let mut tree_md = String::new();
@@ -568,6 +624,7 @@ impl KeepService {
                 if let Some(d) = req.description {
                     create = create.describe(d);
                 }
+
                 match self.memory.create(&ctx, &tree, &create).await {
                     Ok(out) => (out, true),
                     Err(MemoryError::PathExists(_)) => {
@@ -784,6 +841,7 @@ impl KeepService {
             Some(id) => id,
             None => content_id(&episodes),
         };
+
         for e in &mut episodes {
             e.id = format!("{source_id}#{}", e.id);
         }
@@ -816,6 +874,7 @@ impl KeepService {
         } else {
             self.knowledge.ingest(&corpus, source, episodes).await?
         };
+
         let deadline = Instant::now() + self.ingest_job_budget;
         let jobs = if self.ingest_job_budget.is_zero() {
             Ok(Default::default())
@@ -835,7 +894,33 @@ impl KeepService {
         if let Some(code) = jobs_error {
             enrichment["error"] = json!(code);
         }
-        Ok(json!({
+        let mut auto_curate_pending = false;
+        let auto_curated = if self.auto_curate && self.profile_writes {
+            let still_pending = jobs_error.is_some()
+                || self.ingest_job_budget.is_zero()
+                || enrichment.get("state").and_then(Value::as_str) == Some("pending");
+            if still_pending {
+                self.pending_curations
+                    .lock()
+                    .await
+                    .insert((corpus.clone(), source_id.clone()), scope.clone());
+                auto_curate_pending = true;
+            }
+            if jobs_error.is_none() {
+                match self.curate_source_facts(&scope, &source_id).await {
+                    Ok(n) => Some(n),
+                    Err(e) => {
+                        eprintln!("keep: auto-curate skipped for {source_id}: {}", e.message);
+                        Some(0)
+                    }
+                }
+            } else {
+                Some(0)
+            }
+        } else {
+            None
+        };
+        let mut out = json!({
             "scope": scope.label(),
             "sourceId": source_id,
             "partition": partition,
@@ -845,7 +930,131 @@ impl KeepService {
             "report": report,
             "jobs": jobs,
             "enrichment": enrichment,
-        }))
+        });
+        if let Some(n) = auto_curated {
+            out["autoCurated"] = json!(n);
+            if auto_curate_pending {
+                out["autoCuratePending"] = json!(true);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn curate_source_facts(&self, scope: &Scope, source_id: &str) -> Result<usize, ApiError> {
+        const LEARNED_PATH: &str = "/you/learned.md";
+        const MAX_CAS_RETRIES: usize = 4;
+        const DURABLE_PREDICATES: &[&str] = &[
+            "prefers", "dislikes", "uses", "works_at", "lives_in", "role", "leads", "owns",
+            "language", "timezone", "favorite",
+        ];
+        let corpus = scope.corpus();
+        let partition = scope.partition();
+        let src_slice = [source_id.to_owned()];
+        let inputs = self
+            .knowledge
+            .ledger()
+            .index_inputs(&corpus, &partition, Some(&src_slice))
+            .await?;
+        let part_slice = [partition.clone()];
+        let mut seen_facts = BTreeSet::new();
+        let mut lines = Vec::new();
+        for ent in &inputs.entities {
+            let facts = self
+                .knowledge
+                .ledger()
+                .facts_about(&corpus, &part_slice, &ent.id, 32, Some(&src_slice))
+                .await?;
+            for fact in facts {
+                if !seen_facts.insert(fact.id.clone()) {
+                    continue;
+                }
+                let pred_lc = fact.predicate.to_lowercase();
+                let durable = DURABLE_PREDICATES.iter().any(|p| pred_lc.contains(p))
+                    || ent.name.eq_ignore_ascii_case("user");
+                if !durable {
+                    continue;
+                }
+                let is_current = fact
+                    .versions
+                    .iter()
+                    .rev()
+                    .any(|v| v.status == FactStatus::Active && v.invalidated_at.is_none());
+                if !is_current {
+                    continue;
+                }
+                lines.push(format!("- {} (source: {})", fact.text.trim(), source_id));
+            }
+        }
+        if lines.is_empty() {
+            return Ok(0);
+        }
+        lines.sort();
+        lines.dedup();
+        let tree = self.tree(scope).await?;
+        let mut ctx = self.ctx(scope, None);
+        ctx.actor.harness = Some("keep-auto-curate".into());
+        for attempt in 0..MAX_CAS_RETRIES {
+            let res = match self.memory.view_by_path(&tree, LEARNED_PATH).await {
+                Ok(view) => {
+                    let existing_text = view.text();
+                    let new_lines: Vec<String> = lines
+                        .iter()
+                        .filter(|l| !existing_text.contains(l.as_str()))
+                        .cloned()
+                        .collect();
+                    if new_lines.is_empty() {
+                        return Ok(0);
+                    }
+                    let count = new_lines.len();
+                    let mut updated = existing_text.to_owned();
+                    if !updated.ends_with('\n') {
+                        updated.push('\n');
+                    }
+                    for l in &new_lines {
+                        updated.push_str(l);
+                        updated.push('\n');
+                    }
+                    let head = view.head();
+                    self.memory
+                        .edit(
+                            &ctx,
+                            &tree,
+                            &view.file.memory_id,
+                            &head,
+                            &Edit::Write { text: updated },
+                        )
+                        .await
+                        .map(|_| count)
+                }
+                Err(MemoryError::NotFound { .. }) => {
+                    let count = lines.len();
+                    let mut text = String::from("# Learned Facts\n\n");
+                    for l in &lines {
+                        text.push_str(l);
+                        text.push('\n');
+                    }
+                    let create = CreateFile::new(LEARNED_PATH, text)
+                        .describe("Durable facts auto-curated from Knowledge ingests (reviewable)");
+                    self.memory
+                        .create(&ctx, &tree, &create)
+                        .await
+                        .map(|_| count)
+                }
+                Err(e) => Err(e),
+            };
+            match res {
+                Ok(count) => return Ok(count),
+                Err(
+                    MemoryError::VersionConflict { .. }
+                    | MemoryError::TreeConflict { .. }
+                    | MemoryError::PathExists(_),
+                ) if attempt + 1 < MAX_CAS_RETRIES => {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(0)
     }
 
     pub async fn knowledge_status(&self, req: KnowledgeStatusReq) -> Result<Value, ApiError> {
@@ -1066,6 +1275,7 @@ impl KeepService {
         let scope = self.scope(req.scope.as_ref())?;
         let corpus = scope.corpus();
         let not_found = || ApiError::not_found(format!("source {:?}", req.source_id));
+
         match self
             .knowledge
             .ledger()
@@ -1097,6 +1307,7 @@ impl KeepService {
             )));
         }
         let scope = self.scope(req.scope.as_ref())?;
+
         let forgotten = self
             .knowledge
             .forget_sources(&scope.corpus(), Some(&scope.partition()), &req.source_ids)
@@ -1266,6 +1477,7 @@ impl KeepService {
             .await
         {
             Ok(r) => r.version,
+
             Err(MemoryError::RevisionNotRetained(_)) => String::new(),
             Err(e) => return Err(e.into()),
         };
@@ -1278,6 +1490,7 @@ impl KeepService {
     async fn toc_for_slot(&self, scope: &Scope, slot: usize) -> Result<Option<String>, ApiError> {
         let tok = self.tokenizer.as_ref();
         let mut budget = slot.saturating_sub(toc_block_tokens("", tok));
+
         for _ in 0..4 {
             if budget == 0 {
                 break;

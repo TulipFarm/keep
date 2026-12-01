@@ -10,7 +10,7 @@ export const docs = {
 export const meta = {
   title: "Keep by TulipFarm: open-source memory for AI agents",
   description:
-    "Keep is open-source memory for your AI assistants. When something changes, the old version is kept and marked as replaced, so you can see what was true, when, and where it came from. Runs on your machine. Apache-2.0 research preview.",
+    "Keep is open-source, security-conscious memory and knowledge for AI agents, written in Rust. Built on systems, provenance, and evaluation fundamentals — not a prompt wrapper over a vector DB. Apache-2.0 research preview.",
 };
 
 export const setupPrompt = "Read https://keep.tulipfarm.ai/install.md and install Keep for me.";
@@ -28,9 +28,9 @@ export const install = {
 export const hero = {
   badge: "Open source · Local-first · Research preview",
   headline: "Memory your AI can't quietly rewrite.",
-  sub: "One shared memory for all your AI assistants. Old facts are marked replaced, never erased — with dates and sources intact.",
+  sub: "One shared memory for all your AI assistants, built on systems, security, and evaluation fundamentals — not another prompt wrapper over a vector database.",
   hint: "Paste the prompt into Claude Code, Codex, or Copilot CLI to install Keep.",
-  note: "Keep is a research preview. It works, but it is early.",
+  note: "Keep is a research preview. Built in Rust with honest benchmarks and no cherry-picked numbers.",
   primary: "Get Keep on GitHub",
   secondary: "Setup docs",
   copy: "Copy setup prompt",
@@ -97,13 +97,14 @@ export const sections: Section[] = [
     id: "memory",
     n: 1,
     eyebrow: "Memory",
-    title: "Notes your AI reads every time",
-    lead: "Plain Markdown notes loaded at the start of every chat.",
+    title: "Curated notes, not vector soup",
+    lead: "Deterministic, plain Markdown notes loaded at the start of every chat — separate from raw history.",
     body: "",
     points: [
-      ["No accidental overwrites.", "Outdated edits are rejected automatically."],
-      ["Safe undo.", "Undoing creates a new version — history stays intact."],
-      ["30-day history.", "Up to 100 revisions per file, saved byte for byte."],
+      ["No silent overwrites.", "Compare-and-swap rejects stale edits; non-overlapping changes merge safely."],
+      ["Lossless history & safe undo.", "Up to 100 revisions per file, saved byte for byte with stable entry IDs."],
+      ["Prompt-injection hardened.", "Rendered as untrusted single-line JSON; exports block AGENTS.md and CLAUDE.md by default."],
+      ["Real forgetting.", "Erases across revisions, trash, and receipts with a backup-replayable erasure journal."],
     ],
     link: ["How Memory works", docs.memory],
   },
@@ -111,13 +112,14 @@ export const sections: Section[] = [
     id: "knowledge",
     n: 2,
     eyebrow: "Knowledge",
-    title: "Temporal facts with sources",
-    lead: "Every fact tracks when it was true and where it came from.",
+    title: "Bi-temporal facts with receipts",
+    lead: "Append-only episodes and facts that track when something was true, when Keep learned it, and the exact source span.",
     body: "",
     points: [
-      ["Append-only.", "Old facts are closed, never erased."],
-      ["Two kinds of time.", "Ask what was true then, or what Keep knew then."],
-      ["Conflicts stay visible.", "If facts disagree, Keep shows both."],
+      ["Two kinds of time.", "Query valid time (what was true then) or known time (what Keep knew then)."],
+      ["Deterministic contradictions.", "Explicit active, superseded, and disputed states — never silent LLM deletes."],
+      ["Permission-safe retrieval.", "Partition checks run before ranking, and source allowlists replay supersession."],
+      ["Exact citations.", "Every fact links back to its source episode and character span."],
     ],
     link: ["How Knowledge works", docs.knowledge],
   },
@@ -125,12 +127,13 @@ export const sections: Section[] = [
     id: "connect",
     n: 3,
     eyebrow: "Connect",
-    title: "One local hub for every AI",
-    lead: "Switch between Claude, Codex, Copilot, or Cursor with one shared memory.",
+    title: "One local hub, built for real ops",
+    lead: "Share one memory across Claude, Codex, Copilot, and Cursor with production-minded controls.",
     body: "",
     points: [
-      ["Local MCP + HTTP.", "Works with any local MCP app, plus HTTP for scripts."],
-      ["Scoped keys.", "One key per tool, private to 127.0.0.1 by default."],
+      ["Local MCP + HTTP.", "Works with any local MCP client, HTTP scripts, and the keep-rs Rust SDK."],
+      ["Scoped auth & TLS.", "Constant-time scoped tokens, private to 127.0.0.1 by default, TLS for remote DBs."],
+      ["Bounded local embeddings.", "Configurable ONNX CPU/thread caps and content-addressed vector reuse."],
     ],
     link: ["Setup for each agent", docs.server],
   },
@@ -138,12 +141,13 @@ export const sections: Section[] = [
     id: "status",
     n: 4,
     eyebrow: "Status",
-    title: "Honest status",
-    lead: "Research preview. Not yet shown to beat simpler approaches.",
+    title: "Scientifically honest status",
+    lead: "Evaluation fundamentals first — no cherry-picked benchmark numbers before beating simpler baselines.",
     body: "",
     points: [
-      ["Works today:", "Memory, Knowledge, and the alpha server."],
-      ["No numbers yet.", "Our test runs haven't passed our own bar."],
+      ["Preregistered manifests.", "SHA-256-pinned runs, sealed holdouts, and equal-budget baselines (bm25-6k, dense-6k)."],
+      ["Calibrated & explicit.", "Length-only fit masks, calibrated judges, and failed answers never dropped from denominators."],
+      ["No claims yet.", "Works today, but our runs haven't passed our own gate yet."],
     ],
     link: ["Read the methodology", docs.method],
   },
@@ -152,10 +156,11 @@ export const sections: Section[] = [
     n: 5,
     eyebrow: "Open source",
     title: "Open source, Apache-2.0",
-    lead: "Written in Rust. One public repo for server, memory, knowledge, and benchmarks.",
+    lead: "Written in Rust with #![forbid(unsafe_code)]. One public repo for server, memory, knowledge, and benchmarks.",
     body: "",
     points: [
-      ["Audit everything.", "Datasets keep their own licences; you download them yourself."],
+      ["Conformance-tested.", "Shared storage suites run across in-memory, Postgres + pgvector, and Postgres + Qdrant."],
+      ["Audit everything.", "Datasets keep their own licences; you download and verify them yourself."],
     ],
     link: ["View the repository", repo],
   },
@@ -176,7 +181,11 @@ export const faq: [string, string][] = [
   ],
   [
     "How is Keep different from RAG or a vector database?",
-    "Keep does use search, both keyword and vector. It also stores facts with their source and the time range when they were true. When a fact changes, the old version is closed, not overwritten, so you can ask what was true on a date.",
+    "Most memory tools flatten everything into one vector store and overwrite facts in place. Keep separates curated, versioned Markdown standing state (Memory) from append-only episodic history (Knowledge). Facts are bi-temporal (valid time and known time), resolve contradictions deterministically into active, superseded, or disputed states, and carry exact character-span citations back to their source.",
+  ],
+  [
+    "How does Keep handle prompt injection and security?",
+    "Memory context is wrapped as untrusted data in labelled single-line JSON blocks so stored notes cannot pose as prompt instructions, and exports refuse instruction filenames like AGENTS.md and CLAUDE.md by default. Retrieval and the book index enforce partition permissions before ranking, tokens are verified in constant time, and remote Postgres or Qdrant connections require TLS by default.",
   ],
   [
     "Which agents and models does Keep work with?",
@@ -207,7 +216,7 @@ export const faq: [string, string][] = [
 
 export const inside = {
   heading: "What's inside",
-  lead: "Two kinds of memory, one local server, and an honest look at where things stand.",
+  lead: "Systems, security, and evaluation fundamentals first — two distinct memory primitives, one local Rust server, and an honest status.",
 };
 
 export const footer = "Keep is open source under Apache-2.0 and is a research preview from TulipFarm.";

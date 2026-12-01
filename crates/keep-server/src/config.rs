@@ -148,10 +148,59 @@ pub struct ServiceArgs {
     #[arg(long, env = "KEEP_NO_PROFILE_WRITES", global = true)]
     pub no_profile_writes: bool,
     #[arg(
-        help = "Embedder for Knowledge's vectors: `local` (an on-device ONNX model, the default when compiled in) or `hash` (offline word hashing, the default otherwise). A persisted collection remembers its embedder."
+        help = "Embedder for Knowledge's vectors: `local` (an on-device ONNX model, the default when compiled in), `openai` (an OpenAI-compatible `/embeddings` endpoint), or `hash` (offline word hashing, the default otherwise). A persisted collection remembers its embedder."
     )]
     #[arg(long, env = "KEEP_EMBEDDER", value_enum, global = true)]
     pub embedder: Option<EmbedderKind>,
+    #[arg(
+        help = "OpenAI-compatible endpoint for `--embedder openai`, e.g. `https://api.openai.com/v1` or `http://127.0.0.1:11434/v1`."
+    )]
+    #[arg(long, env = "KEEP_EMBED_ENDPOINT", global = true)]
+    pub embed_endpoint: Option<String>,
+    #[arg(help = "Model name sent to `--embedder openai`, e.g. `text-embedding-3-small`.")]
+    #[arg(long, env = "KEEP_EMBED_MODEL", global = true)]
+    pub embed_model: Option<String>,
+    #[arg(help = "Output vector dimensions for `--embedder openai`, e.g. `1536`.")]
+    #[arg(long, env = "KEEP_EMBED_DIMENSIONS", global = true)]
+    pub embed_dimensions: Option<usize>,
+    #[arg(help = "API key for `--embedder openai`. Prefer KEEP_EMBED_API_KEY_FILE.")]
+    #[arg(
+        long,
+        env = "KEEP_EMBED_API_KEY",
+        hide_env_values = true,
+        global = true
+    )]
+    pub embed_api_key: Option<String>,
+    #[arg(help = "File holding the API key for `--embedder openai`.")]
+    #[arg(long, env = "KEEP_EMBED_API_KEY_FILE", global = true)]
+    pub embed_api_key_file: Option<PathBuf>,
+    #[arg(help = "Seconds before one `--embedder openai` request times out.")]
+    #[arg(
+        long,
+        env = "KEEP_EMBED_TIMEOUT_SECS",
+        default_value_t = 60,
+        global = true
+    )]
+    pub embed_timeout_secs: u64,
+    #[arg(
+        help = "Cross-encoder reranker over the fused top-N Knowledge candidates: `none` (default) or `local` (ms-marco-MiniLM-L6-v2 ONNX, requires the `local-embeddings` build feature)."
+    )]
+    #[arg(
+        long,
+        env = "KEEP_RERANKER",
+        value_enum,
+        default_value_t,
+        global = true
+    )]
+    pub reranker: RerankerKind,
+    #[arg(help = "How many fused Knowledge candidates the reranker reorders.")]
+    #[arg(long, env = "KEEP_RERANKER_TOP_N", default_value_t = 20, global = true)]
+    pub reranker_top_n: usize,
+    #[arg(
+        help = "Opt-in: after `knowledge_ingest` extracts facts, append newly learned durable preference/state facts to `/you/learned.md` as a reviewable Memory revision (subject to `--no-profile-writes`)."
+    )]
+    #[arg(long, env = "KEEP_AUTO_CURATE", global = true)]
+    pub auto_curate: bool,
     #[arg(
         help = "Directory for this server's own files, such as the receipt key and the model cache. Defaults to the platform's data directory."
     )]
@@ -236,6 +285,10 @@ pub enum EmbedderKind {
         help = "BAAI/bge-small-en-v1.5 on device, 384 dimensions. Needs the `local-embeddings` build feature."
     )]
     Local,
+    #[value(
+        help = "Any OpenAI-compatible `/embeddings` endpoint (OpenAI, Ollama, vLLM, Voyage, LiteLLM, etc.)."
+    )]
+    Openai,
 }
 
 impl EmbedderKind {
@@ -243,6 +296,27 @@ impl EmbedderKind {
         match self {
             EmbedderKind::Hash => "hash",
             EmbedderKind::Local => "local",
+            EmbedderKind::Openai => "openai",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum RerankerKind {
+    #[value(help = "No cross-encoder reranking.")]
+    #[default]
+    None,
+    #[value(
+        help = "cross-encoder/ms-marco-MiniLM-L6-v2 on device. Needs the `local-embeddings` build feature."
+    )]
+    Local,
+}
+
+impl RerankerKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RerankerKind::None => "none",
+            RerankerKind::Local => "local",
         }
     }
 }

@@ -1,6 +1,3 @@
-use std::collections::HashMap;
-use std::sync::Arc;
-
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use keep_memory::model::{
@@ -8,7 +5,7 @@ use keep_memory::model::{
     TreeRecord,
 };
 use keep_memory::{EntryKind, ErasureJournal, LedgerTx, MemoryError, MemoryLedger, Result};
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use keep_postgres::{JOURNAL_MAX_CONNECTIONS, PgPool, PooledClient, component_pool_size};
 use tokio_postgres::types::{Json, ToSql};
 use tokio_postgres::{Client, Row, Statement};
 
@@ -27,12 +24,6 @@ fn db(e: tokio_postgres::Error) -> MemoryError {
 
 fn decode(e: serde_json::Error) -> MemoryError {
     MemoryError::Storage(format!("postgres: bad stored value: {e}"))
-}
-
-struct Conn {
-    client: Client,
-    open: bool,
-    statements: HashMap<String, Statement>,
 }
 
 type PgResult<T> = std::result::Result<T, tokio_postgres::Error>;
@@ -110,9 +101,7 @@ async fn migrate(client: &Client, migrations: &[(&str, &str)]) -> Result<()> {
 
 #[derive(Clone)]
 pub struct PgMemoryLedger {
-    conn: Arc<Mutex<Conn>>,
-    url: Arc<str>,
-    schema: Option<Arc<str>>,
+    pool: PgPool,
 }
 
 impl PgMemoryLedger {
@@ -122,69 +111,63 @@ impl PgMemoryLedger {
 
     pub async fn connect_in_schema(url: &str, schema: Option<&str>) -> Result<Self> {
         let client = connect(url, schema, LEDGER_MIGRATIONS).await?;
-        Ok(Self {
-            conn: Arc::new(Mutex::new(Conn {
-                client,
-                open: false,
-                statements: HashMap::new(),
-            })),
-            url: url.into(),
-            schema: schema.map(Into::into),
-        })
+        let pool = PgPool::with_initial(
+            url,
+            schema.map(str::to_owned),
+            component_pool_size(),
+            client,
+        );
+        Ok(Self { pool })
     }
 }
 
 #[async_trait]
 impl MemoryLedger for PgMemoryLedger {
     async fn begin(&self) -> Result<Box<dyn LedgerTx + '_>> {
-        let mut conn = self.conn.clone().lock_owned().await;
-        if conn.client.is_closed() {
-            conn.client = connect(&self.url, self.schema.as_deref(), LEDGER_MIGRATIONS).await?;
-            conn.statements.clear();
-            conn.open = false;
-        }
-        if conn.open {
-            conn.client.batch_execute("ROLLBACK").await.map_err(db)?;
-            conn.open = false;
-        }
-        conn.client.batch_execute("BEGIN").await.map_err(db)?;
-        conn.open = true;
-        Ok(Box::new(PgTx { conn: Some(conn) }))
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| MemoryError::Storage(format!("postgres: {e}")))?;
+        client.batch_execute("BEGIN").await.map_err(db)?;
+        Ok(Box::new(PgTx {
+            client: Some(client),
+            open: true,
+        }))
     }
 }
 
 struct PgTx {
-    conn: Option<OwnedMutexGuard<Conn>>,
+    client: Option<PooledClient>,
+    open: bool,
 }
 
 impl Drop for PgTx {
     fn drop(&mut self) {
-        if let Some(mut conn) = self.conn.take()
-            && conn.open
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        if let Some(client) = self.client.take()
+            && self.open
         {
-            handle.spawn(async move {
-                if conn.client.batch_execute("ROLLBACK").await.is_ok() {
-                    conn.open = false;
-                }
-            });
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    if client.batch_execute("ROLLBACK").await.is_err() {
+                        client.discard();
+                    }
+                });
+            } else {
+                client.discard();
+            }
         }
     }
 }
 
 impl PgTx {
     async fn stmt(&mut self, sql: &str) -> std::result::Result<Statement, tokio_postgres::Error> {
-        let conn = self.conn.as_mut().expect("transaction is live");
-        if let Some(s) = conn.statements.get(sql) {
-            return Ok(s.clone());
-        }
-        let s = conn.client.prepare(sql).await?;
-        conn.statements.insert(sql.to_owned(), s.clone());
-        Ok(s)
+        let client = self.client.as_mut().expect("transaction is live");
+        client.prepare_cached(sql).await
     }
 
     fn client(&self) -> &Client {
-        &self.conn.as_ref().expect("transaction is live").client
+        self.client.as_ref().expect("transaction is live")
     }
 
     async fn q(&mut self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> PgResult<Vec<Row>> {
@@ -259,6 +242,7 @@ impl PgTx {
             .collect::<Result<_>>()?;
         let ids: Vec<String> = out.iter().map(|r| r.revision_id.clone()).collect();
         let mut entries = self.load_entries(&ids).await?.into_iter().peekable();
+
         let mut index: Vec<usize> = (0..out.len()).collect();
         index.sort_by(|a, b| out[*a].revision_id.cmp(&out[*b].revision_id));
         for i in index {
@@ -530,36 +514,38 @@ impl LedgerTx for PgTx {
     }
 
     async fn commit(mut self: Box<Self>) -> Result<()> {
-        let mut conn = self.conn.take().expect("transaction is live");
-        let result = conn.client.batch_execute("COMMIT").await;
-        conn.open = false;
+        let client = self.client.take().expect("transaction is live");
+        let result = client.batch_execute("COMMIT").await;
+        self.open = false;
+        if result.is_err() {
+            client.discard();
+        }
         result.map_err(db)
     }
 }
 
 pub struct PgErasureJournal {
-    client: Mutex<Client>,
+    pool: PgPool,
     independent: bool,
-    url: String,
-    schema: Option<String>,
 }
 
 impl PgErasureJournal {
     pub async fn connect(url: &str, schema: Option<&str>, independent: bool) -> Result<Self> {
-        Ok(Self {
-            client: Mutex::new(connect(url, schema, JOURNAL_MIGRATIONS).await?),
-            independent,
-            url: url.into(),
-            schema: schema.map(Into::into),
-        })
+        let client = connect(url, schema, JOURNAL_MIGRATIONS).await?;
+        let pool = PgPool::with_initial(
+            url,
+            schema.map(str::to_owned),
+            JOURNAL_MAX_CONNECTIONS,
+            client,
+        );
+        Ok(Self { pool, independent })
     }
 
-    async fn client(&self) -> Result<tokio::sync::MutexGuard<'_, Client>> {
-        let mut c = self.client.lock().await;
-        if c.is_closed() {
-            *c = connect(&self.url, self.schema.as_deref(), JOURNAL_MIGRATIONS).await?;
-        }
-        Ok(c)
+    async fn client(&self) -> Result<PooledClient> {
+        self.pool
+            .get()
+            .await
+            .map_err(|e| MemoryError::Storage(format!("postgres: {e}")))
     }
 }
 

@@ -521,18 +521,70 @@ pub fn claims_for(facts: &[SessionFact]) -> Vec<ExternalClaim> {
 }
 
 pub const EPISODE_TURNS_PER_CALL: usize = 8;
+pub const PRIOR_CONTEXT_EPISODES: usize = 4;
+pub const PRIOR_CONTEXT_CHARS: usize = 1_000;
 
 pub fn episode_sessions(ep: &Episode) -> Vec<SessionInput> {
-    let turns = text_turns(&ep.id, &ep.speaker, &ep.text);
-    turns
+    episode_sessions_with_context(ep, &[])
+}
+
+pub fn episode_sessions_with_context(ep: &Episode, prior: &[Episode]) -> Vec<SessionInput> {
+    let target_turns = text_turns(&ep.id, &ep.speaker, &ep.text);
+    if prior.is_empty() {
+        return target_turns
+            .chunks(EPISODE_TURNS_PER_CALL)
+            .enumerate()
+            .map(|(i, t)| SessionInput {
+                id: format!("{}#w{}", ep.id, i + 1),
+                date: ep.occurred_at,
+                turns: t.to_vec(),
+            })
+            .collect();
+    }
+    let start = prior.len().saturating_sub(PRIOR_CONTEXT_EPISODES);
+    let context_turns: Vec<SessionTurn> = prior[start..]
+        .iter()
+        .map(|p| {
+            let speaker = if p.speaker.trim().is_empty() {
+                "document"
+            } else {
+                p.speaker.as_str()
+            };
+            let snippet = split_text(&p.text, PRIOR_CONTEXT_CHARS)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            SessionTurn {
+                id: p.id.clone(),
+                speaker: speaker.to_owned(),
+                assistant: false,
+                text: snippet,
+            }
+        })
+        .collect();
+    let mut sessions = Vec::new();
+    let first_cap = EPISODE_TURNS_PER_CALL
+        .saturating_sub(context_turns.len())
+        .max(1);
+    let first_take = target_turns.len().min(first_cap);
+    let mut first_window = context_turns;
+    first_window.extend_from_slice(&target_turns[..first_take]);
+    sessions.push(SessionInput {
+        id: format!("{}#w1", ep.id),
+        date: ep.occurred_at,
+        turns: first_window,
+    });
+    for (i, chunk) in target_turns[first_take..]
         .chunks(EPISODE_TURNS_PER_CALL)
         .enumerate()
-        .map(|(i, t)| SessionInput {
-            id: format!("{}#w{}", ep.id, i + 1),
+    {
+        sessions.push(SessionInput {
+            id: format!("{}#w{}", ep.id, i + 2),
             date: ep.occurred_at,
-            turns: t.to_vec(),
-        })
-        .collect()
+            turns: chunk.to_vec(),
+        });
+    }
+    sessions
 }
 
 pub fn text_turns(id: &str, speaker: &str, text: &str) -> Vec<SessionTurn> {

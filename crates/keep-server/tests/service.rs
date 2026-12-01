@@ -858,6 +858,15 @@ fn args(storage: StorageProfile, pg: &str, qdrant: Option<&str>, name: &str) -> 
         tokenizer: "approx-v1".into(),
         no_profile_writes: false,
         embedder: Some(EmbedderKind::Hash),
+        embed_endpoint: None,
+        embed_model: None,
+        embed_dimensions: None,
+        embed_api_key: None,
+        embed_api_key_file: None,
+        embed_timeout_secs: 60,
+        reranker: keep_server::config::RerankerKind::None,
+        reranker_top_n: 20,
+        auto_curate: false,
         data_dir: None,
         evidence_budget_tokens: None,
         evidence_budget_window_secs: 3600,
@@ -938,6 +947,90 @@ async fn run_db(storage: StorageProfile, pg: &str, qdrant: Option<&str>) {
     if let Err(e) = result {
         std::panic::resume_unwind(e.into_panic());
     }
+}
+
+#[tokio::test]
+async fn auto_curate_writes_reviewable_learned_facts_and_respects_no_profile_writes() {
+    let mut opts = ServiceOptions::new(Scope::new("alex", None).unwrap());
+    opts.auto_curate = true;
+    let svc = KeepService::in_memory(opts);
+    let ingest = ok(
+        &svc,
+        "knowledge_ingest",
+        json!({
+            "source_id": "chat-1",
+            "episodes": [{
+                "speaker": "Priya",
+                "text": "Priya works at Northwind and lives in Lisbon."
+            }]
+        }),
+    )
+    .await;
+    assert!(ingest["autoCurated"].as_u64().unwrap_or(0) >= 1);
+
+    let learned = ok(&svc, "memory_read", json!({ "path": "/you/learned.md" })).await;
+    let text = learned["text"].as_str().unwrap();
+    assert!(text.contains("Northwind") || text.contains("Lisbon"));
+    assert!(text.contains("(source: chat-1)"));
+
+    let mut no_profile = ServiceOptions::new(Scope::new("alex", None).unwrap());
+    no_profile.auto_curate = true;
+    no_profile.profile_writes = false;
+    let blocked = KeepService::in_memory(no_profile);
+    let ingest2 = ok(
+        &blocked,
+        "knowledge_ingest",
+        json!({
+            "source_id": "chat-2",
+            "episodes": [{
+                "speaker": "Priya",
+                "text": "Priya works at Northwind."
+            }]
+        }),
+    )
+    .await;
+    assert!(ingest2.get("autoCurated").is_none());
+
+    let mut deferred_opts = ServiceOptions::new(Scope::new("alex", None).unwrap());
+    deferred_opts.auto_curate = true;
+    deferred_opts.ingest_job_budget = std::time::Duration::ZERO;
+    let deferred = KeepService::in_memory(deferred_opts);
+    let ingest3 = ok(
+        &deferred,
+        "knowledge_ingest",
+        json!({
+            "source_id": "chat-3",
+            "episodes": [{
+                "speaker": "Priya",
+                "text": "Priya lives in Lisbon."
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(ingest3["autoCuratePending"], true);
+    deferred.run_due_jobs().await.unwrap();
+    let learned3 = ok(
+        &deferred,
+        "memory_read",
+        json!({ "path": "/you/learned.md" }),
+    )
+    .await;
+    assert!(learned3["text"].as_str().unwrap().contains("Lisbon"));
+}
+
+#[test]
+fn openai_embedder_record_validates_required_args() {
+    let mut a = args(StorageProfile::InMemory, "", None, "test");
+    a.embedder = Some(EmbedderKind::Openai);
+    assert!(keep_server::embedder::record(&a).is_err());
+
+    a.embed_endpoint = Some("https://api.openai.com/v1".into());
+    a.embed_model = Some("text-embedding-3-small".into());
+    a.embed_dimensions = Some(1536);
+    let rec = keep_server::embedder::record(&a).unwrap();
+    assert_eq!(rec.provider, "openai-compatible");
+    assert_eq!(rec.model, "text-embedding-3-small");
+    assert_eq!(rec.dimensions, 1536);
 }
 
 #[tokio::test]
