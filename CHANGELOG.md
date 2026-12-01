@@ -3,6 +3,12 @@
 All notable changes to Keep. Versions follow [Semantic Versioning](https://semver.org), and each release is
 published as `ghcr.io/tulipfarm/keep:<version>`.
 
+## [0.3.1](https://github.com/TulipFarm/keep/releases/tag/v0.3.1) - 2026-12-01
+
+### Bug fixes
+
+- Avoid DDL in vector readiness probe ([#27](https://github.com/TulipFarm/keep/pull/27))
+
 ## [0.3.0](https://github.com/TulipFarm/keep/releases/tag/v0.3.0) - 2026-12-01
 
 ### Features
