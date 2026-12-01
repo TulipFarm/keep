@@ -3,6 +3,23 @@
 All notable changes to Keep. Versions follow [Semantic Versioning](https://semver.org), and each release is
 published as `ghcr.io/tulipfarm/keep:<version>`.
 
+## [0.3.0](https://github.com/TulipFarm/keep/releases/tag/v0.3.0) - 2026-12-01
+
+### Features
+
+- **keep-rs:** Add standalone Rust HTTP client SDK ([#23](https://github.com/TulipFarm/keep/pull/23))
+- Postgres pooling, server retrieval parity, OpenAI embedder, auto-curate, and TS/Python SDKs ([#25](https://github.com/TulipFarm/keep/pull/25))
+
+### Documentation
+
+- Add CLAUDE.md symlink to AGENTS.md ([#22](https://github.com/TulipFarm/keep/pull/22))
+- Add CLAUDE.md symlink to AGENTS.md ([#22](https://github.com/TulipFarm/keep/pull/22))
+
+### Other changes
+
+- Ban non-directive code comments and add ADR + ratchet check ([#24](https://github.com/TulipFarm/keep/pull/24))
+- Harden pgvector indexing, entity vector cache, retrieval, and auto-curate ([#26](https://github.com/TulipFarm/keep/pull/26))
+
 ## [0.2.0](https://github.com/TulipFarm/keep/releases/tag/v0.2.0) - 2026-11-28
 
 ### Features
