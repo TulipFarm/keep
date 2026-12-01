@@ -26,14 +26,47 @@
 # Keep
 
 Keep is an open-source memory and knowledge system for AI agents, written in
-Rust. It is built around two primitives:
+Rust. Instead of shipping another prompt wrapper over a vector database with
+cherry-picked benchmark numbers, Keep is built on systems, security, and
+evaluation fundamentals first.
+
+It is organized around two distinct primitives:
 
 - **Memory files** — small, curated Markdown files an agent reads at the start
   of every session (preferences, standing instructions, project conventions).
-  Every change is a revision, so memory can be reviewed, diffed and rolled back.
+  Every change is an immutable revision with compare-and-swap and
+  non-overlapping merges, so memory can be reviewed, diffed and rolled back.
 - **Knowledge** — an append-only record of what happened (episodes) and the
   facts derived from it, searchable on demand. Facts keep their provenance and
   validity over time instead of being silently overwritten.
+
+## Why Keep
+
+- **Two primitives, not one vector soup.** Curated, deterministic standing
+  state (`keep-memory`) stays separate from append-only episodic history
+  (`keep-knowledge`). Memory files round-trip byte for byte with stable entry
+  identities, revision history, and safe undo.
+- **True bi-temporal, auditable facts.** Every fact version tracks both *valid
+  time* (when it was true in the world) and *known time* (when Keep learned or
+  stopped believing it), with explicit `active`, `superseded`, and `disputed`
+  states, deterministic contradiction handling, and exact character-span
+  citations back to the source episode.
+- **Security, governance, and real forgetting.** Memory context is framed as
+  untrusted data in single-line JSON blocks to defend against prompt injection,
+  and export refuses agent-instruction filenames (`AGENTS.md`, `CLAUDE.md`,
+  `.github/`) by default. Retrieval and the book index enforce partition
+  permissions before ranking (and replay supersession under source allowlists).
+  Forgetting removes content across revisions, trash, receipts, and vectors,
+  recording a content-free erasure journal that replays after backup restores.
+- **Scientific evaluation rigor.** Before making quality claims, `keep-bench`
+  enforces preregistered SHA-256-pinned manifests, sealed holdouts, equal-token
+  baselines (`bm25-6k`, `dense-6k`), length-only fit masks, calibrated judges,
+  and explicit error/unavailable states that are never dropped from
+  denominators.
+- **Built for real operations.** Written in Rust with `#![forbid(unsafe_code)]`,
+  shared conformance suites across `in-memory`, `pgvector`, and `Qdrant`,
+  constant-time scoped token auth, TLS by default for remote databases,
+  bounded local ONNX CPU controls, and content-addressed vector reuse.
 
 ## Quick start
 
