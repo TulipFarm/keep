@@ -52,7 +52,7 @@ const PRUNE_FAILED: &str = "DELETE FROM knowledge_jobs WHERE id = ANY(ARRAY(
 
 pub struct PgLedger {
     url: String,
-    client: Mutex<Client>,
+    pool: keep_postgres::PgPool,
     probe: Mutex<Option<Client>>,
 }
 
@@ -64,19 +64,21 @@ impl PgLedger {
     pub async fn connect(url: &str) -> Result<Self> {
         let mut client = open(url).await?;
         migrate(&mut client).await?;
+        let pool = keep_postgres::PgPool::with_initial(
+            url,
+            None,
+            keep_postgres::component_pool_size(),
+            client,
+        );
         Ok(Self {
             url: url.into(),
-            client: Mutex::new(client),
+            pool,
             probe: Mutex::new(None),
         })
     }
 
-    async fn client(&self) -> Result<tokio::sync::MutexGuard<'_, Client>> {
-        let mut c = self.client.lock().await;
-        if c.is_closed() {
-            *c = open(&self.url).await?;
-        }
-        Ok(c)
+    async fn client(&self) -> Result<keep_postgres::PooledClient> {
+        self.pool.get().await.map_err(db)
     }
 }
 
