@@ -117,7 +117,7 @@ the subcommand.
 | `--agent` | `KEEP_AGENT` | none | Recorded as the harness on each Memory revision, such as `codex` |
 | `--tokenizer` | `KEEP_TOKENIZER` | `tiktoken-o200k-base` | Budget tokenizer: `tiktoken-o200k-base`, `tiktoken-cl100k-base` or `approx-v1` |
 | `--no-profile-writes` | `KEEP_NO_PROFILE_WRITES` | off | Refuse placing files in the You category (`/profile.md`, `/you/<slug>.md`) |
-| `--auto-curate` | `KEEP_AUTO_CURATE` | off | Opt-in: append newly extracted durable preference/state facts to `/you/learned.md` as a reviewable Memory revision (respects `--no-profile-writes`) |
+| `--auto-curate` | `KEEP_AUTO_CURATE` | off | Opt-in: reconcile active durable preference/state facts into `/you/learned.md` as a reviewable Memory revision, pruning superseded/forgotten facts while preserving manual notes and capping size (respects `--no-profile-writes`) |
 | `--embedder` | `KEEP_EMBEDDER` | `local` if built with `local-embeddings`, else `hash` | Knowledge embedder (`local`, `openai`, or `hash`); see [Embeddings](#embeddings) |
 | `--embed-endpoint` | `KEEP_EMBED_ENDPOINT` | none | OpenAI-compatible `/embeddings` base URL for `--embedder openai` |
 | `--embed-model` | `KEEP_EMBED_MODEL` | none | Embedding model name for `--embedder openai` |

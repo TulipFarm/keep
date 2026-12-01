@@ -35,6 +35,44 @@ fn table_for(collection: &str) -> Result<String, StoreError> {
     }
 }
 
+const HNSW_MAX_DIMENSIONS: usize = 2000;
+const UPSERT_BATCH_SIZE: usize = 128;
+
+fn collection_ddl(table: &str, dimensions: usize) -> String {
+    let mut sql = format!(
+        "CREATE TABLE IF NOT EXISTS {table} (
+             namespace text NOT NULL,
+             id text NOT NULL,
+             embedding vector({dimensions}) NOT NULL,
+             tags text[] NOT NULL DEFAULT '{{}}',
+             PRIMARY KEY (namespace, id)
+         );
+         ALTER TABLE {table} ADD COLUMN IF NOT EXISTS tags text[] NOT NULL DEFAULT '{{}}';
+         CREATE INDEX IF NOT EXISTS {table}_tags ON {table} USING gin (tags);"
+    );
+    if dimensions <= HNSW_MAX_DIMENSIONS {
+        sql.push_str(&format!(
+            "\nCREATE INDEX IF NOT EXISTS {table}_embedding_hnsw ON {table} USING hnsw (embedding vector_cosine_ops);"
+        ));
+    }
+    sql
+}
+
+fn build_upsert_sql(table: &str, count: usize) -> String {
+    let mut sql = format!("INSERT INTO {table} (namespace, id, embedding, tags) VALUES ");
+    for i in 0..count {
+        if i > 0 {
+            sql.push_str(", ");
+        }
+        let base = 2 + i * 3;
+        sql.push_str(&format!("($1, ${}, ${}, ${})", base, base + 1, base + 2));
+    }
+    sql.push_str(
+        " ON CONFLICT (namespace, id) DO UPDATE SET embedding = EXCLUDED.embedding, tags = EXCLUDED.tags",
+    );
+    sql
+}
+
 async fn ddl(client: &Client, sql: &str) -> Result<(), tokio_postgres::Error> {
     match client.batch_execute(sql).await {
         Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION) => Ok(()),
@@ -181,22 +219,9 @@ impl VectorIndex for PgVectorIndex {
                 got: dimensions,
             });
         }
-        ddl(
-            &*self.client().await?,
-            &format!(
-                "CREATE TABLE IF NOT EXISTS {table} (
-                     namespace text NOT NULL,
-                     id text NOT NULL,
-                     embedding vector({dimensions}) NOT NULL,
-                     tags text[] NOT NULL DEFAULT '{{}}',
-                     PRIMARY KEY (namespace, id)
-                 );
-                 ALTER TABLE {table} ADD COLUMN IF NOT EXISTS tags text[] NOT NULL DEFAULT '{{}}';
-                 CREATE INDEX IF NOT EXISTS {table}_tags ON {table} USING gin (tags);"
-            ),
-        )
-        .await
-        .map_err(backend)
+        ddl(&*self.client().await?, &collection_ddl(&table, dimensions))
+            .await
+            .map_err(backend)
     }
 
     async fn upsert(
@@ -213,22 +238,28 @@ impl VectorIndex for PgVectorIndex {
                 got: p.vector.len(),
             });
         }
-        let client = self.client().await?;
-        let stmt = client
-            .prepare(&format!(
-                "INSERT INTO {table} (namespace, id, embedding, tags) VALUES ($1, $2, $3, $4)
-                 ON CONFLICT (namespace, id)
-                 DO UPDATE SET embedding = EXCLUDED.embedding, tags = EXCLUDED.tags"
-            ))
-            .await
-            .map_err(backend)?;
-        for p in points {
-            let v = Vector::from(p.vector.clone());
-            client
-                .execute(&stmt, &[&namespace, &p.id, &v, &p.tags])
-                .await
-                .map_err(backend)?;
+        if points.is_empty() {
+            return Ok(());
         }
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(backend)?;
+        for chunk in points.chunks(UPSERT_BATCH_SIZE) {
+            let sql = build_upsert_sql(&table, chunk.len());
+            let vectors: Vec<Vector> = chunk
+                .iter()
+                .map(|p| Vector::from(p.vector.clone()))
+                .collect();
+            let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+                Vec::with_capacity(1 + chunk.len() * 3);
+            params.push(&namespace);
+            for (p, v) in chunk.iter().zip(&vectors) {
+                params.push(&p.id);
+                params.push(v);
+                params.push(&p.tags);
+            }
+            tx.execute(&sql, &params).await.map_err(backend)?;
+        }
+        tx.commit().await.map_err(backend)?;
         Ok(())
     }
 
@@ -302,5 +333,22 @@ mod tests {
         assert!(table_for("x; DROP TABLE y").is_err());
         assert!(table_for("Upper").is_err());
         assert!(table_for("").is_err());
+    }
+
+    #[test]
+    fn collection_ddl_adds_hnsw_up_to_pgvector_limit() {
+        let small = collection_ddl("keep_vectors_k", 384);
+        assert!(small.contains("USING hnsw (embedding vector_cosine_ops)"));
+        let edge = collection_ddl("keep_vectors_k", 2000);
+        assert!(edge.contains("USING hnsw (embedding vector_cosine_ops)"));
+        let large = collection_ddl("keep_vectors_k", 3072);
+        assert!(!large.contains("USING hnsw"));
+    }
+
+    #[test]
+    fn build_upsert_sql_batches_placeholders() {
+        let sql = build_upsert_sql("keep_vectors_k", 2);
+        assert!(sql.contains("VALUES ($1, $2, $3, $4), ($1, $5, $6, $7)"));
+        assert!(sql.contains("ON CONFLICT (namespace, id) DO UPDATE"));
     }
 }

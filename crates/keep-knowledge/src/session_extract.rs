@@ -80,6 +80,11 @@ pub fn normalize_attribute(s: &str) -> String {
         .filter(|w| !w.is_empty())
     {
         let w = w.to_lowercase();
+        let w = if w == "favourite" {
+            "favorite".to_string()
+        } else {
+            w
+        };
         if out.is_empty() && matches!(w.as_str(), "current" | "user" | "my" | "the") {
             continue;
         }
@@ -88,7 +93,14 @@ pub fn normalize_attribute(s: &str) -> String {
         }
         out.push_str(&w);
     }
-    out
+    match out.as_str() {
+        "city" | "residence" | "location" | "hometown" | "lives_in" | "living_in" => {
+            "home_city".into()
+        }
+        "employer" | "company" | "workplace" | "organization" | "working_at" => "works_at".into(),
+        "position" | "occupation" | "profession" | "title" | "role" => "job_title".into(),
+        _ => out,
+    }
 }
 
 fn date_time(d: NaiveDate) -> Option<Time> {
@@ -739,6 +751,18 @@ impl SessionExtractor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_attribute_canonicalizes_synonym_predicates() {
+        assert_eq!(normalize_attribute("home_city"), "home_city");
+        assert_eq!(normalize_attribute("current_city"), "home_city");
+        assert_eq!(normalize_attribute("lives_in"), "home_city");
+        assert_eq!(normalize_attribute("Employer"), "works_at");
+        assert_eq!(normalize_attribute("job_title"), "job_title");
+        assert_eq!(normalize_attribute("role"), "job_title");
+        assert_eq!(normalize_attribute("favourite_color"), "favorite_color");
+        assert_eq!(normalize_attribute("gym_schedule"), "gym_schedule");
+    }
 
     #[test]
     fn concurrent_cache_writers_never_share_a_staging_file() {
