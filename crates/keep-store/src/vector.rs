@@ -46,6 +46,9 @@ pub enum StoreError {
 #[async_trait]
 pub trait VectorIndex: Send + Sync {
     fn capabilities(&self) -> VectorCapabilities;
+    async fn probe(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
     async fn ensure_collection(
         &self,
         collection: &str,

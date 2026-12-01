@@ -929,12 +929,7 @@ impl Knowledge {
 
     pub async fn probe_vectors(&self) -> Option<Result<()>> {
         let (index, _) = self.vectors.as_ref()?;
-        Some(
-            index
-                .ensure_collection(&self.config.collection, self.embedder.dimensions())
-                .await
-                .map_err(KnowledgeError::from),
-        )
+        Some(index.probe().await.map_err(KnowledgeError::from))
     }
 
     pub async fn run_due_jobs(&self, max_corpora: usize, max_rounds: usize) -> Result<JobRun> {
@@ -3191,5 +3186,108 @@ mod retrieval_tests {
         assert!(!semantic_entity_compatible("Alpha", "Beta"));
         assert!(semantic_entity_compatible("Sarah Chen", "Dr Sarah"));
         assert!(semantic_entity_compatible("Acme Corp", "Acme Inc"));
+    }
+
+    struct ProbeSpyVectorIndex {
+        probe_calls: std::sync::atomic::AtomicUsize,
+        ensure_calls: std::sync::atomic::AtomicUsize,
+        fail_probe: std::sync::atomic::AtomicBool,
+    }
+
+    impl ProbeSpyVectorIndex {
+        fn new() -> Self {
+            Self {
+                probe_calls: std::sync::atomic::AtomicUsize::new(0),
+                ensure_calls: std::sync::atomic::AtomicUsize::new(0),
+                fail_probe: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl VectorIndex for ProbeSpyVectorIndex {
+        fn capabilities(&self) -> keep_store::VectorCapabilities {
+            keep_store::VectorCapabilities {
+                backend: "spy".into(),
+                distance: keep_store::Distance::Cosine,
+                max_dimensions: 16,
+                read_your_writes: true,
+                namespace_filter: true,
+                exact_search: true,
+            }
+        }
+
+        async fn probe(&self) -> std::result::Result<(), keep_store::StoreError> {
+            self.probe_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_probe.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(keep_store::StoreError::Backend("down".into()));
+            }
+            Ok(())
+        }
+
+        async fn ensure_collection(
+            &self,
+            _collection: &str,
+            _dimensions: usize,
+        ) -> std::result::Result<(), keep_store::StoreError> {
+            self.ensure_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn upsert(
+            &self,
+            _collection: &str,
+            _namespace: &str,
+            _points: &[VectorPoint],
+        ) -> std::result::Result<(), keep_store::StoreError> {
+            Ok(())
+        }
+
+        async fn search(
+            &self,
+            _collection: &str,
+            _namespace: &str,
+            _query: &[f32],
+            _k: usize,
+        ) -> std::result::Result<Vec<ScoredId>, keep_store::StoreError> {
+            Ok(Vec::new())
+        }
+
+        async fn delete_namespace(
+            &self,
+            _collection: &str,
+            _namespace: &str,
+        ) -> std::result::Result<(), keep_store::StoreError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_vectors_uses_lightweight_probe_without_ensure_collection() {
+        let spy = Arc::new(ProbeSpyVectorIndex::new());
+        let k = Knowledge::new(
+            Arc::new(crate::memory_ledger::MemoryLedger::new()),
+            Some((spy.clone(), "spy".into())),
+        );
+
+        let res = k.probe_vectors().await.expect("vector index configured");
+        assert!(res.is_ok());
+        assert_eq!(spy.probe_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            spy.ensure_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        spy.fail_probe
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = k.probe_vectors().await.expect("vector index configured");
+        assert!(err.is_err());
+        assert_eq!(spy.probe_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            spy.ensure_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 }

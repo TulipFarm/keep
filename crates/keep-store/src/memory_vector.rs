@@ -84,6 +84,10 @@ impl VectorIndex for InMemoryVectorIndex {
         }
     }
 
+    async fn probe(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     async fn ensure_collection(
         &self,
         collection: &str,
