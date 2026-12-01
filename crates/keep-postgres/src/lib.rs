@@ -196,6 +196,17 @@ impl VectorIndex for PgVectorIndex {
         }
     }
 
+    async fn probe(&self) -> Result<(), StoreError> {
+        let client = self.client().await?;
+        match client.simple_query("SELECT 1").await {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                client.discard();
+                Err(backend(e))
+            }
+        }
+    }
+
     async fn ensure_collection(
         &self,
         collection: &str,

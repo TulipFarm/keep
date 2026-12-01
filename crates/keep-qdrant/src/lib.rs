@@ -259,6 +259,12 @@ impl VectorIndex for QdrantIndex {
         }
     }
 
+    async fn probe(&self) -> Result<(), StoreError> {
+        self.ok(reqwest::Method::GET, "/collections", None)
+            .await
+            .map(|_| ())
+    }
+
     async fn ensure_collection(
         &self,
         collection: &str,
