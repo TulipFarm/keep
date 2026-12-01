@@ -1,5 +1,3 @@
-//! `keep-bench`: the command-line entry point for Keep's research harness.
-
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -58,178 +56,184 @@ impl From<Profile> for StorageProfile {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Download public datasets into the data directory and verify checksums.
+    #[command(about = "Download public datasets into the data directory and verify checksums.")]
     Fetch {
-        /// Datasets to fetch; defaults to LoCoMo, LongMemEval-S and the oracle split.
+        #[arg(help = "Datasets to fetch; defaults to LoCoMo, LongMemEval-S and the oracle split.")]
         #[arg(long = "dataset", value_enum)]
         datasets: Vec<FetchDataset>,
         #[arg(long, default_value = "data")]
         data_dir: PathBuf,
-        /// Re-download files that already exist.
+        #[arg(help = "Re-download files that already exist.")]
         #[arg(long)]
         force: bool,
     },
-    /// Check a manifest and every file it pins. Exits non-zero on errors.
+    #[command(about = "Check a manifest and every file it pins. Exits non-zero on errors.")]
     ValidateManifest {
         manifest: PathBuf,
         #[arg(long)]
         json: bool,
     },
-    /// Print the holdout commitment to paste into `holdout.commitment`.
+    #[command(about = "Print the holdout commitment to paste into `holdout.commitment`.")]
     Seal { manifest: PathBuf },
-    /// Compute the length-only full-context fit mask over the whole dataset.
+    #[command(about = "Compute the length-only full-context fit mask over the whole dataset.")]
     FitMask {
         manifest: PathBuf,
         #[arg(long)]
         out: PathBuf,
     },
-    /// Build every context and estimate tokens, calls and cost without
-    /// calling any model or database.
+    #[command(
+        about = "Build every context and estimate tokens, calls and cost without calling any model or database."
+    )]
     DryRun {
         manifest: PathBuf,
         #[arg(long)]
         json: bool,
-        /// Estimate a confirmation manifest on the sealed holdout it would
-        /// score. Counts lengths only; calls and scores nothing.
+        #[arg(
+            help = "Estimate a confirmation manifest on the sealed holdout it would score. Counts lengths only; calls and scores nothing."
+        )]
         #[arg(long)]
         unseal: bool,
     },
-    /// Build every context with the manifest's local embedder, reranker and
-    /// storage, and report evidence recall and context tokens per arm. Calls
-    /// no answer, judge or remote model; development questions only.
+    #[command(
+        about = "Build every context with the manifest's local embedder, reranker and storage, and report evidence recall and context tokens per arm. Calls no answer, judge or remote model; development questions only."
+    )]
     Contexts {
         manifest: PathBuf,
-        /// Comma-separated arm names; defaults to every arm.
+        #[arg(help = "Comma-separated arm names; defaults to every arm.")]
         #[arg(long, value_delimiter = ',')]
         arms: Vec<String>,
-        /// File of development question ids, one per line, to restrict to.
+        #[arg(help = "File of development question ids, one per line, to restrict to.")]
         #[arg(long)]
         questions: Option<PathBuf>,
-        /// Parent directory for the run directory (kept out of `results`).
+        #[arg(help = "Parent directory for the run directory (kept out of `results`).")]
         #[arg(long, default_value = "target/keep-contexts")]
         out: PathBuf,
-        /// Print per-phase context-building timings to stderr.
+        #[arg(help = "Print per-phase context-building timings to stderr.")]
         #[arg(long)]
         timings: bool,
-        /// Allow a protocol with `split = "full"` to read the sealed
-        /// holdout. Spends the holdout; needs explicit approval.
+        #[arg(
+            help = "Allow a protocol with `split = \"full\"` to read the sealed holdout. Spends the holdout; needs explicit approval."
+        )]
         #[arg(long)]
         consume_holdout: bool,
     },
-    /// Write each arm's retrieval in the per-question format of Mem0's
-    /// open memory-benchmarks harness, for its `--evaluate-only` mode. No
-    /// answer or judge model is called. See docs/benchmarks/parity.md.
+    #[command(
+        about = "Write each arm's retrieval in the per-question format of Mem0's open memory-benchmarks harness, for its `--evaluate-only` mode. No answer or judge model is called. See docs/benchmarks/parity.md."
+    )]
     Export {
         manifest: PathBuf,
-        /// Comma-separated arm names; defaults to every arm.
+        #[arg(help = "Comma-separated arm names; defaults to every arm.")]
         #[arg(long, value_delimiter = ',')]
         arms: Vec<String>,
-        /// File of development question ids, one per line, to restrict to.
+        #[arg(help = "File of development question ids, one per line, to restrict to.")]
         #[arg(long)]
         questions: Option<PathBuf>,
-        /// New, empty output directory.
+        #[arg(help = "New, empty output directory.")]
         #[arg(long)]
         out: PathBuf,
-        /// Harness project name (`predicted_<project>` directories).
+        #[arg(help = "Harness project name (`predicted_<project>` directories).")]
         #[arg(long, default_value = "keep")]
         project: String,
-        /// Export each context as one memory instead of one per line.
+        #[arg(help = "Export each context as one memory instead of one per line.")]
         #[arg(long)]
         single_memory: bool,
-        /// Allow a protocol with `split = "full"` to read the sealed
-        /// holdout. Spends the holdout; needs explicit approval.
+        #[arg(
+            help = "Allow a protocol with `split = \"full\"` to read the sealed holdout. Spends the holdout; needs explicit approval."
+        )]
         #[arg(long)]
         consume_holdout: bool,
     },
-    /// Write one arm's answers from a finished run as the hypothesis file
-    /// (`{"question_id", "hypothesis"}` per line) read by the official
-    /// LongMemEval evaluation script.
+    #[command(
+        about = "Write one arm's answers from a finished run as the hypothesis file (`{\"question_id\", \"hypothesis\"}` per line) read by the official LongMemEval evaluation script."
+    )]
     Hypotheses {
         run_dir: PathBuf,
         #[arg(long)]
         arm: String,
-        /// Seed to export; defaults to the arm's first seed.
+        #[arg(help = "Seed to export; defaults to the arm's first seed.")]
         #[arg(long)]
         seed: Option<u64>,
         #[arg(long)]
         out: PathBuf,
     },
-    /// Extract facts from every session of the development histories (or
-    /// of the selected questions' histories) into the on-disk cache that the
-    /// k3 and mk3 arms read. Cached sessions are not called again.
+    #[command(
+        about = "Extract facts from every session of the development histories (or of the selected questions' histories) into the on-disk cache that the k3 and mk3 arms read. Cached sessions are not called again."
+    )]
     Extract {
         manifest: PathBuf,
         #[arg(long)]
         allow_model_calls: bool,
-        /// File of development question ids, one per line, to restrict to.
+        #[arg(help = "File of development question ids, one per line, to restrict to.")]
         #[arg(long)]
         questions: Option<PathBuf>,
         #[command(flatten)]
         spend: SpendArgs,
     },
-    /// Run a manifest. Remote models are refused unless both the manifest
-    /// and this flag allow them.
+    #[command(
+        about = "Run a manifest. Remote models are refused unless both the manifest and this flag allow them."
+    )]
     Run {
         manifest: PathBuf,
         #[arg(long)]
         allow_model_calls: bool,
-        /// Run on the sealed holdout (confirmation phase only).
+        #[arg(help = "Run on the sealed holdout (confirmation phase only).")]
         #[arg(long)]
         unseal: bool,
-        /// Allow a protocol with `split = "full"` to score the sealed
-        /// holdout, as published numbers do. Spends the holdout; needs
-        /// explicit approval.
+        #[arg(
+            help = "Allow a protocol with `split = \"full\"` to score the sealed holdout, as published numbers do. Spends the holdout; needs explicit approval."
+        )]
         #[arg(long)]
         consume_holdout: bool,
-        /// Comma-separated arm names; defaults to every arm.
+        #[arg(help = "Comma-separated arm names; defaults to every arm.")]
         #[arg(long, value_delimiter = ',')]
         arms: Vec<String>,
-        /// File of question ids, one per line, to restrict to (smoke tests).
+        #[arg(help = "File of question ids, one per line, to restrict to (smoke tests).")]
         #[arg(long)]
         questions: Option<PathBuf>,
         #[arg(long, default_value = "results")]
         results: PathBuf,
-        /// Print per-phase context-building timings to stderr (also
-        /// `KEEP_TIMINGS=1`). Names, counts and durations only.
+        #[arg(
+            help = "Print per-phase context-building timings to stderr (also `KEEP_TIMINGS=1`). Names, counts and durations only."
+        )]
         #[arg(long)]
         timings: bool,
         #[command(flatten)]
         spend: SpendArgs,
     },
-    /// Paired comparison of a candidate arm against comparators, with the
-    /// preregistered superiority criteria.
+    #[command(
+        about = "Paired comparison of a candidate arm against comparators, with the preregistered superiority criteria."
+    )]
     Compare {
-        /// Run directories (one or more per storage profile).
+        #[arg(help = "Run directories (one or more per storage profile).")]
         #[arg(long = "run", required = true)]
         runs: Vec<PathBuf>,
         #[arg(long)]
         candidate: String,
         #[arg(long = "against", required = true)]
         against: Vec<String>,
-        /// Storage profiles that must each pass.
+        #[arg(help = "Storage profiles that must each pass.")]
         #[arg(long = "require-profile", value_enum)]
         require_profiles: Vec<Profile>,
         #[arg(long)]
         json: bool,
-        /// Admit non-canonical runs (Copilot CLI or other development-track
-        /// runs) for an internal comparison. All runs must be non-canonical
-        /// and share answer and judge models; every output is stamped
-        /// INTERNAL / NON-CANONICAL and the gate never passes.
+        #[arg(
+            help = "Admit non-canonical runs (Copilot CLI or other development-track runs) for an internal comparison. All runs must be non-canonical and share answer and judge models; every output is stamped INTERNAL / NON-CANONICAL and the gate never passes."
+        )]
         #[arg(long)]
         allow_non_canonical: bool,
-        /// Also write comparison.md and comparison.json to this new directory.
+        #[arg(help = "Also write comparison.md and comparison.json to this new directory.")]
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Regenerate summary.md and summary.json for a run directory.
+    #[command(about = "Regenerate summary.md and summary.json for a run directory.")]
     Report { run: PathBuf },
-    /// Measure the judge against probes and optional human labels.
+    #[command(about = "Measure the judge against probes and optional human labels.")]
     CalibrateJudge {
         manifest: PathBuf,
-        /// JSONL of labelled items.
+        #[arg(help = "JSONL of labelled items.")]
         #[arg(long)]
         labels: Option<PathBuf>,
-        /// Probes per type built from development questions; 0 disables them.
+        #[arg(help = "Probes per type built from development questions; 0 disables them.")]
         #[arg(long, default_value_t = 25)]
         probes_per_type: usize,
         #[arg(long)]
@@ -239,9 +243,9 @@ enum Command {
         #[command(flatten)]
         spend: SpendArgs,
     },
-    /// Print the Keep ablation arms as manifest TOML.
+    #[command(about = "Print the Keep ablation arms as manifest TOML.")]
     AblationGrid,
-    /// Show or correct the cross-run spend ledger.
+    #[command(about = "Show or correct the cross-run spend ledger.")]
     Spend {
         #[command(subcommand)]
         action: SpendAction,
@@ -252,15 +256,15 @@ enum Command {
 
 #[derive(clap::Args)]
 struct SpendArgs {
-    /// Append-only ledger of USD spend across runs.
+    #[arg(help = "Append-only ledger of USD spend across runs.")]
     #[arg(long, default_value = keep_bench::spend::DEFAULT_PATH)]
     spend_ledger: PathBuf,
-    /// Total USD that all runs sharing the ledger may commit.
+    #[arg(help = "Total USD that all runs sharing the ledger may commit.")]
     #[arg(long, default_value_t = keep_bench::spend::DEFAULT_CAP_USD)]
     spend_cap_usd: f64,
-    /// Hold each run to this many USD when it is below the manifest's
-    /// `budget.max_cost_usd` (never raises it). For smoke runs on a few
-    /// questions.
+    #[arg(
+        help = "Hold each run to this many USD when it is below the manifest's `budget.max_cost_usd` (never raises it). For smoke runs on a few questions."
+    )]
     #[arg(long)]
     max_run_usd: Option<f64>,
 }
@@ -274,13 +278,14 @@ impl SpendArgs {
 
 #[derive(Subcommand)]
 enum SpendAction {
-    /// Print settled spend, open reservations and what is left.
+    #[command(about = "Print settled spend, open reservations and what is left.")]
     Show {
         #[arg(long)]
         json: bool,
     },
-    /// Close a reservation left open by a run that was killed, at the
-    /// spend the provider actually billed for it.
+    #[command(
+        about = "Close a reservation left open by a run that was killed, at the spend the provider actually billed for it."
+    )]
     Settle {
         id: String,
         #[arg(long)]
@@ -301,7 +306,6 @@ async fn main() -> ExitCode {
     }
 }
 
-/// Ids from a file, one per line; blank lines and `#` comments skipped.
 fn read_ids(path: Option<&Path>) -> anyhow::Result<Option<std::collections::BTreeSet<String>>> {
     let Some(path) = path else { return Ok(None) };
     Ok(Some(
@@ -691,7 +695,6 @@ async fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             };
             let mut items = Vec::new();
             if probes_per_type > 0 {
-                // Probes come from the development split only.
                 let prepared = prepare::prepare(&lm, false)?;
                 items.extend(calibration::probes(&prepared.dataset, probes_per_type));
             }

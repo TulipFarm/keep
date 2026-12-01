@@ -1,11 +1,3 @@
-//! What kind of memory a question asks for.
-//!
-//! [`asks_about_assistant_replies`] spots questions about something the
-//! assistant itself said earlier ("remind me what you suggested", "your
-//! previous answer", "our last conversation"). Facts extracted from the
-//! user's side of a conversation cannot answer those; the verbatim earlier
-//! reply can. Matching is deterministic and word based.
-
 const SAID: &[&str] = &[
     "said",
     "told",
@@ -48,8 +40,6 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether the question asks about one of the assistant's own earlier
-/// replies rather than about the user.
 pub fn asks_about_assistant_replies(question: &str) -> bool {
     let w = words(question);
     let at = |i: usize| w.get(i).map_or("", String::as_str);
@@ -65,7 +55,6 @@ pub fn asks_about_assistant_replies(question: &str) -> bool {
                 next,
                 "talk" | "talked" | "discuss" | "discussed" | "chat" | "chatted"
             ),
-            // "Remind me what my ... was" is about the user.
             "remind" if next == "me" => !w[i + 2..].iter().any(|x| x == "i" || x == "my"),
             _ => false,
         };

@@ -15,8 +15,6 @@ pub fn fixture_manifest(name: &str) -> String {
     std::fs::read_to_string(fixtures().join("manifests").join(name)).unwrap()
 }
 
-/// Write a (possibly edited) fixture manifest into `dir`, rewriting its
-/// relative file paths so they still point at the committed fixtures.
 pub fn write_manifest(dir: &Path, toml_text: &str) -> LoadedManifest {
     let abs = format!("\"{}/", fixtures().display());
     let text = toml_text.replace("\"../", &abs);
@@ -29,7 +27,6 @@ pub fn load(name: &str) -> LoadedManifest {
     LoadedManifest::load(&fixtures().join("manifests").join(name)).unwrap()
 }
 
-/// Replace one `key = value` line (first match) in a TOML string.
 pub fn set(toml_text: &str, key: &str, value: &str) -> String {
     let mut done = false;
     toml_text

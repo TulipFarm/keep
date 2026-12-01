@@ -1,5 +1,3 @@
-//! The HTTP adapter, driven in process with `tower::ServiceExt::oneshot`.
-
 use std::sync::Arc;
 
 use axum::Router;
@@ -251,7 +249,6 @@ permissions = ["read"]
     };
     let write = json!({ "path": "/notes.md", "text": "- api note\n" });
 
-    // No scope named: the api token's only scope is used, not the server default.
     let (s, w) = post("/v1/memory/write", write.clone(), "tok-api").await;
     assert_eq!(s, StatusCode::OK, "{w}");
     assert_eq!(w["scope"], "user:alex/project:api");
@@ -386,9 +383,6 @@ async fn raw(app: &Router, uri: &str, headers: &[(&str, &str)], body: &str) -> (
     )
 }
 
-/// Without a token, a web page must not be able to write or read memory:
-/// not with a preflight-free `text/plain` post, not through a DNS-rebound
-/// name, and not from any page that sends an `Origin`.
 #[tokio::test]
 async fn an_open_server_refuses_browser_requests() {
     let app = app(None, 1 << 20);
@@ -443,7 +437,6 @@ async fn an_open_server_refuses_browser_requests() {
         assert_eq!(s, StatusCode::OK, "{host}: {e}");
     }
 
-    // A token already keeps browsers out, so any Host may reach it.
     let app = self::app(Some("secret"), 1 << 20);
     let auth = ("authorization", "Bearer secret");
     let (s, e) = raw(

@@ -1,5 +1,3 @@
-//! Development-track runs through the Copilot CLI provider, driven by a fake
-//! CLI script so nothing leaves the machine.
 #![cfg(unix)]
 
 mod common;
@@ -28,8 +26,6 @@ fn opts(root: &Path) -> RunOptions {
     }
 }
 
-/// Every call replies `CORRECT` and reports 0.1 AI credits and 100 hidden
-/// system-prompt tokens.
 fn fake_cli(dir: &Path) -> std::path::PathBuf {
     let line = |s: &str| format!("printf '%s\\n' '{s}'\n");
     let script = format!(
@@ -100,14 +96,11 @@ async fn copilot_runs_respect_the_credit_cap_and_are_stamped_non_canonical() {
         lm.manifest.dispatch_problems()
     );
 
-    // The dry run projects credits and carries the banner.
     let dry = dryrun::dry_run(&lm).await.unwrap();
     assert_eq!(dry.non_canonical.as_deref(), Some(NON_CANONICAL_BANNER));
     assert!(dry.caps.iter().any(|c| c.cap.contains("AI credits")));
     assert!(dryrun::markdown(&dry).starts_with(&format!("> **{NON_CANONICAL_BANNER}**")));
 
-    // The binary runs with the fake CLI; without the operator flag it never
-    // spawns it.
     let results = dir.path().join("results");
     let keep_bench = |flag: bool| {
         let mut c = Command::new(env!("CARGO_BIN_EXE_keep-bench"));
@@ -152,8 +145,6 @@ async fn copilot_runs_respect_the_credit_cap_and_are_stamped_non_canonical() {
     let raw = std::fs::read_to_string(run_dir.join("records.jsonl")).unwrap();
     assert!(raw.lines().all(|l| l.contains(NON_CANONICAL_BANNER)));
 
-    // 0.1 credits per call against a cap of 2.0: at most 20 calls are
-    // charged, the rest are refused and reported as such, never as answers.
     let usage = out.meta.credit_usage.unwrap();
     assert!(usage.charged() <= 2.0 + 1e-9, "{usage:?}");
     assert!(usage.calls <= 20 && usage.calls >= 19, "{usage:?}");
@@ -182,7 +173,6 @@ async fn copilot_runs_respect_the_credit_cap_and_are_stamped_non_canonical() {
         assert_eq!(b.harness_overhead_tokens, 100);
     }
 
-    // The summary keeps Keep's prompt tokens and the hidden overhead apart.
     let summary = report::summarize(&out.meta, &lm.manifest, &out.records);
     assert_eq!(summary.non_canonical.as_deref(), Some(NON_CANONICAL_BANNER));
     let total: f64 = summary.arms.iter().map(|a| a.ai_credits).sum();
@@ -203,7 +193,6 @@ async fn copilot_runs_respect_the_credit_cap_and_are_stamped_non_canonical() {
         md
     );
 
-    // Comparison and the gate refuse the run outright.
     let loaded = vec![out];
     let err = compare::evaluate(
         &loaded,
@@ -216,8 +205,6 @@ async fn copilot_runs_respect_the_credit_cap_and_are_stamped_non_canonical() {
     assert!(err.contains("non-canonical"), "{err}");
     assert!(err.contains("--allow-non-canonical"), "{err}");
 
-    // With the internal opt-in the binary compares the run, stamps stdout and
-    // both written reports, and never reports a gate pass.
     let report_dir = dir.path().join("comparison");
     let compared = Command::new(env!("CARGO_BIN_EXE_keep-bench"))
         .arg("compare")
@@ -358,8 +345,6 @@ async fn internal_comparisons_take_non_canonical_runs_only_and_are_stamped() {
             .ends_with(&format!("> **{}**", compare::INTERNAL_NOTICE))
     );
 
-    // Canonical numbers are never mixed into, or relabelled as, an internal
-    // comparison; without the opt-in nothing changes for canonical runs.
     let canonical_dir = canonical.dir.clone();
     let mixed = internal(&[dev, canonical]).unwrap_err().to_string();
     assert!(mixed.contains("canonical run"), "{mixed}");
@@ -403,7 +388,6 @@ async fn runs_with_different_models_are_never_compared() {
 async fn contexts_runs_score_evidence_recall_without_calling_any_model() {
     let dir = tempfile::tempdir().unwrap();
     let cli = fake_cli(dir.path());
-    // The manifest authorises Copilot calls; the contexts command still makes none.
     write_manifest(dir.path(), &copilot_manifest(2.0));
     let out = dir.path().join("contexts");
     let done = Command::new(env!("CARGO_BIN_EXE_keep-bench"))
@@ -452,7 +436,6 @@ async fn contexts_runs_score_evidence_recall_without_calling_any_model() {
             .as_ref()
             .is_some_and(|m| m.evidence_recall.is_some())
     }));
-    // One record per question and arm, not per seed.
     let ids: std::collections::BTreeSet<(&str, &str)> = records
         .iter()
         .map(|r| (r.arm.as_str(), r.question_id.as_str()))

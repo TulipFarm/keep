@@ -1,17 +1,8 @@
-//! MEMORY record types.
-//!
-//! Memory is a small, curated notebook. Each file is shown to agents as
-//! Markdown, but the canonical record is a structured revision with stable
-//! entry identities. The harness only needs the shapes and the limits so that
-//! later ablation arms can be described and budgeted; parsing, rendering,
-//! compare-and-swap and history live in later crates.
-
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::ContentHash;
 
-/// Default size limits for one Memory tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryLimits {
     pub max_rendered_bytes_per_file: usize,
@@ -33,22 +24,16 @@ impl Default for MemoryLimits {
     }
 }
 
-/// How a category asks to be treated during context assembly. This is a
-/// request, never an access grant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BehaviorHint {
-    /// Considered for every eligible context bundle.
     Profile,
-    /// May be selected when relevant.
     Contextual,
-    /// Listed in the directory but only read on explicit request.
     Manual,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Category {
-    /// `None` is the uncategorised bucket.
     pub id: Option<String>,
     pub display_name: String,
     pub sort_order: i32,
@@ -56,7 +41,6 @@ pub struct Category {
 }
 
 impl Category {
-    /// The default category set for a new tree.
     pub fn defaults() -> Vec<Category> {
         let c = |id: Option<&str>, name: &str, order, hint| Category {
             id: id.map(str::to_owned),
@@ -75,7 +59,6 @@ impl Category {
     }
 }
 
-/// A validated, normalised path inside a Memory tree, such as `/profile.md`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct MemoryPath(String);
@@ -136,7 +119,6 @@ impl From<MemoryPath> for String {
     }
 }
 
-/// File metadata and current head.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MemoryFile {
     pub memory_id: String,
@@ -148,7 +130,6 @@ pub struct MemoryFile {
     pub head_revision: String,
 }
 
-/// An immutable revision. `text` is the exact visible Markdown.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MemoryRevision {
     pub revision_id: String,
@@ -168,14 +149,12 @@ pub enum EntryKind {
     Opaque,
 }
 
-/// A stable entry inside a revision, addressed by byte span of `text`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MemoryEntry {
     pub entry_id: String,
     pub kind: EntryKind,
     pub start: usize,
     pub end: usize,
-    /// Optional descriptive annotation. Unknown values stay absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub annotation: Option<EntryAnnotation>,
 }
@@ -191,8 +170,6 @@ pub struct EntryAnnotation {
 }
 
 impl MemoryRevision {
-    /// Check that entries reference in-bounds, ordered, non-overlapping spans
-    /// on character boundaries.
     pub fn validate_entries(&self) -> Result<(), String> {
         let mut last_end = 0;
         for entry in &self.entries {
@@ -264,7 +241,7 @@ mod tests {
             created_at: DateTime::<Utc>::UNIX_EPOCH,
         };
         assert!(rev.validate_entries().is_ok());
-        rev.entries[0].end = 4; // inside the two-byte 'é'
+        rev.entries[0].end = 4;
         assert!(rev.validate_entries().unwrap_err().contains("splits"));
         rev.entries[0].end = 999;
         assert!(

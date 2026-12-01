@@ -1,13 +1,3 @@
-//! Local embedding throughput on synthetic passages of varied length.
-//! Offline: it only loads the cached pinned model.
-//!
-//! `KEEP_MODEL_CACHE=... KEEP_ONNX_DEVICE=cpu|auto KEEP_ONNX_THREADS=n \
-//!  KEEP_ONNX_SESSIONS=n cargo run --release -p keep-providers \
-//!  --features local-embeddings --example embed_throughput -- [passages] [call]`
-//!
-//! `call` is how many texts each `embed` call carries. On a device other
-//! than the CPU it also prints how far its vectors are from the CPU's.
-
 use std::path::PathBuf;
 use std::time::Instant;
 

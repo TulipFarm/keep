@@ -1,15 +1,4 @@
 #!/bin/sh
-# Keep uninstaller. Usage:
-#   curl -fsSL https://keep.tulipfarm.ai/uninstall.sh | sh
-#   curl -fsSL https://keep.tulipfarm.ai/uninstall.sh | sh -s -- --yes
-#   curl -fsSL https://keep.tulipfarm.ai/uninstall.sh | sh -s -- --purge --yes
-# Flags:
-#   --purge                               also delete Docker DB volumes and local data/model cache
-#   --agents claude,codex,copilot,opencode  only disconnect specific agents
-#   --keep-agents                         leave coding agent MCP configs untouched
-#   --keep-binary                         leave the keep binary installed
-#   --yes | -y                            non-interactive (does not enable --purge)
-#   --dry-run                             show what would be done without changing anything
 set -eu
 
 HOME_DIR="${KEEP_HOME:-$HOME/.keep}"
@@ -32,14 +21,14 @@ say() { printf '\n==> %s\n' "$*"; }
 run() { if [ "$DRY" = 1 ]; then printf '[dry-run] %s\n' "$*"; else "$@"; fi; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
-ask() { # ask "question" default -> echoes answer
+ask() {
   if [ "$YES" = 1 ] || [ ! -r /dev/tty ]; then echo "$2"; return; fi
   printf '%s ' "$1" >/dev/tty
   read -r a </dev/tty || a=""
   echo "${a:-$2}"
 }
 
-agent_wanted() { # returns 0 if agent $1 is in AGENTS_LIST (or list is empty)
+agent_wanted() {
   [ -z "$AGENTS_LIST" ] && return 0
   case ",$AGENTS_LIST," in *",$1,"*) return 0 ;; *) return 1 ;; esac
 }
@@ -63,7 +52,6 @@ if [ "$PURGE" = 0 ] && [ "$YES" = 0 ] && [ -r /dev/tty ]; then
   esac
 fi
 
-# 1. Stop the local Keep daemon and remove OS background service
 say "Stopping Keep daemon and background service."
 if [ "$OS" = Darwin ] && [ -f "$HOME/Library/LaunchAgents/ai.tulipfarm.keep.plist" ]; then
   if have launchctl; then
@@ -92,7 +80,6 @@ else
   echo "No local Keep daemon or service found."
 fi
 
-# 2. Disconnect coding agents
 disconnect_claude() {
   have claude || return 1
   if [ "$DRY" = 1 ]; then
@@ -187,7 +174,6 @@ if [ "$AGENTS" = 1 ]; then
   done
 fi
 
-# 3. Stop Docker database containers (if created by install.sh)
 if [ -f "$HOME_DIR/compose.yaml" ]; then
   say "Stopping Docker database containers."
   if have docker; then
@@ -201,19 +187,16 @@ if [ -f "$HOME_DIR/compose.yaml" ]; then
   fi
 fi
 
-# 4. Remove ~/.keep config/scripts
 if [ -d "$HOME_DIR" ]; then
   say "Removing $HOME_DIR."
   run rm -rf "$HOME_DIR"
 fi
 
-# 5. Optionally remove platform data dir (receipt key + ONNX model cache)
 if [ "$PURGE" = 1 ] && [ -d "$DATA_DIR" ]; then
   say "Removing local data and model cache ($DATA_DIR)."
   run rm -rf "$DATA_DIR"
 fi
 
-# 6. Remove the keep binary
 if [ "$KEEP_BIN_FLAG" = 0 ]; then
   if ! have cargo && [ -x "$HOME/.cargo/bin/cargo" ]; then PATH="$HOME/.cargo/bin:$PATH"; fi
   if [ -x "$HOME/.cargo/bin/keep" ]; then

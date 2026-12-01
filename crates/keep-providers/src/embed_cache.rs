@@ -1,16 +1,3 @@
-//! A content-addressed cache in front of a deterministic local embedder.
-//!
-//! Each text's vector is keyed by a SHA-256 over a namespace and the exact
-//! text. The namespace names the provider, model, revision, dimensions and
-//! anything else that changes the output (pooling, maximum length, model file
-//! digest, execution device), so a different model can never hit. Misses are
-//! embedded together in one batched call. Vectors live in memory and, when a
-//! directory is given, in an append-only file per namespace, so later runs
-//! and other benchmark arms reuse them.
-//!
-//! Only wrap free, local embedders: a hit reports no usage, which would hide
-//! the cost of a paid provider.
-
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -77,8 +64,6 @@ pub struct CachedEmbedder {
 }
 
 impl CachedEmbedder {
-    /// `extra` must name every setting outside the descriptor that changes
-    /// the vectors, such as pooling and maximum length.
     pub fn new(
         inner: Arc<dyn Embedder>,
         extra: &str,
@@ -127,8 +112,6 @@ impl CachedEmbedder {
         })
     }
 
-    /// Bound the in-memory cache to `max_entries` vectors, evicting the oldest
-    /// entries first so long-running servers stay within a fixed memory budget.
     pub fn with_max_entries(self, max_entries: usize) -> Self {
         self.state
             .lock()
@@ -144,7 +127,6 @@ impl CachedEmbedder {
         h.finalize().into()
     }
 
-    /// Vectors held in memory, including those loaded from disk.
     pub fn len(&self) -> usize {
         self.state
             .lock()
@@ -188,8 +170,6 @@ fn record(key: &Key, v: &[f32]) -> Vec<u8> {
     out
 }
 
-/// Read every whole, intact record. A torn tail from an interrupted write,
-/// or a corrupt record, is skipped; its text is simply embedded again.
 fn load(
     path: &Path,
     dims: usize,
@@ -235,7 +215,6 @@ impl Embedder for CachedEmbedder {
             let cache = self.state.lock().expect("embedding cache lock");
             keys.iter().map(|k| cache.vectors.get(k).cloned()).collect()
         };
-        // Embed each distinct missing text once, in input order.
         let mut miss_keys = Vec::new();
         let mut miss_texts = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -291,7 +270,6 @@ impl Embedder for CachedEmbedder {
                 }
             }
             if let Some(f) = &self.file {
-                // A failed write only loses reuse in a later run.
                 let mut f = f.lock().expect("embedding cache file lock");
                 let _ = f.write_all(&bytes);
             }
@@ -424,7 +402,6 @@ mod tests {
         assert_eq!(c.len(), 2);
         assert_eq!(inner.texts.load(Ordering::SeqCst), 3);
 
-        // "two" and "three" remain cached; "one" was evicted and re-embeds.
         let again = c.embed(&texts(&["two", "three"])).await.unwrap().vectors;
         assert_eq!(again, direct[1..]);
         assert_eq!(inner.texts.load(Ordering::SeqCst), 3);

@@ -1,6 +1,3 @@
-//! MCP over stdio: a thin adapter from MCP tools to a [`Backend`], either
-//! this process's [`crate::KeepService`] or a shared `keep serve` daemon.
-
 use std::sync::Arc;
 
 use rmcp::model::{
@@ -51,7 +48,6 @@ impl KeepMcp {
             .collect()
     }
 
-    /// Serve until stdin closes.
     pub async fn serve_stdio(self) -> anyhow::Result<()> {
         let running = self.serve(rmcp::transport::stdio()).await?;
         running.waiting().await?;
@@ -80,8 +76,6 @@ impl ServerHandler for KeepMcp {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let args = request.arguments.map(Value::Object).unwrap_or(Value::Null);
-        // Tool failures are results the model can read and act on, not
-        // protocol errors.
         let result = match self.backend.call(&request.name, args).await {
             Ok(v) => CallToolResult::structured(v),
             Err(e) => CallToolResult::structured_error(e.to_json()),

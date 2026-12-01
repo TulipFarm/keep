@@ -1,7 +1,3 @@
-//! The full Keep ablation (M, K0, K1, Mk0, Mk1) end to end: dry run, mock
-//! run with per-block token accounting, and (opt-in) the two Postgres
-//! storage profiles through the binary.
-
 mod common;
 
 use std::collections::HashMap;
@@ -34,8 +30,6 @@ fn block(c: &ContextRecord, name: &str) -> usize {
     c.blocks.iter().find(|b| b.name == name).unwrap().tokens
 }
 
-/// Every Keep record answered, with standing and evidence blocks inside
-/// their allowances and the block layout each path promises.
 fn check_records(records: &[QuestionRecord], standing: usize, evidence: usize) {
     let toc_slot = ContextBudget::for_total(standing).unwrap().knowledge;
     let mut toc_used = 0;
@@ -95,7 +89,6 @@ async fn dry_run_builds_every_keep_arm() {
             "{name}"
         );
         assert!(a.context_tokens_max > 0);
-        // Plus at most one separator per evidence hit.
         assert!(a.context_tokens_max <= limit + 20, "{name}");
     }
 }
@@ -110,8 +103,6 @@ async fn mock_run_combines_memory_and_knowledge_within_budgets() {
         .unwrap();
     check_records(&out.records, rt.standing_tokens, rt.evidence_tokens);
 
-    // The combined arms reuse each half unchanged: Mk0's Memory block is
-    // M's context and its evidence is K0's, question by question.
     let by = |arm: &str| -> HashMap<(String, u64), &ContextRecord> {
         out.records
             .iter()
@@ -127,8 +118,6 @@ async fn mock_run_combines_memory_and_knowledge_within_budgets() {
             block(c, "knowledge-evidence"),
             block(k0[key], "knowledge-evidence")
         );
-        // The table of contents takes room from the Memory files, never
-        // from the evidence allowance.
         let mk1 = mk1[key];
         assert_eq!(
             block(mk1, "knowledge-evidence"),
@@ -189,8 +178,6 @@ async fn a_small_standing_budget_scales_the_knowledge_slot() {
     );
 }
 
-/// Runs the manifest through the binary with `profile` against a private
-/// Postgres schema (and Qdrant collection), then removes them.
 async fn profile_run(profile: &str, admin: &str, qdrant: Option<&str>) {
     let schema = format!(
         "keep_ablation_test_{}_{}",
@@ -227,7 +214,6 @@ async fn profile_run(profile: &str, admin: &str, qdrant: Option<&str>) {
         .output()
         .unwrap();
 
-    // The run drops its own dense and Knowledge collections.
     let mut kept_collections = Vec::new();
     if let Some(q) = qdrant {
         let base = q.trim_end_matches('/');

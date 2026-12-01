@@ -1,20 +1,3 @@
-//! Scoring protocols: which questions count, which answer and judge prompts
-//! are used, and how a judge reply becomes a verdict.
-//!
-//! `keep` is the harness's own protocol and the default; it leaves every
-//! existing manifest and output unchanged. The other two reproduce published
-//! evaluation harnesses so that scores can be set beside published numbers:
-//!
-//! - `mem0-locomo`: Mem0's open `memory-benchmarks` LoCoMo harness. Categories
-//!   1-4 only (adversarial category 5 excluded), Mem0's answer prompt over the
-//!   retrieved memories, and its CORRECT/WRONG JSON judge ("J score").
-//! - `longmemeval-official`: the official LongMemEval evaluation. The
-//!   chain-of-thought reader prompt and the per-question-type judge prompts of
-//!   `evaluate_qa.py`, including the abstention prompt for `_abs` questions.
-//!
-//! The upstream prompt texts live under `protocols/`, copied byte-for-byte
-//! and hashed into every run record. See `THIRD_PARTY_NOTICES.md`.
-
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
@@ -25,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use crate::dataset::{DatasetKind, History, Query, Question, parse_timestamp};
 use crate::prompt;
 
-/// Where a protocol's prompts and scoring rules come from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Upstream {
     pub repository: &'static str,
@@ -67,17 +49,12 @@ const LME_JUDGE_PREFERENCE: &str =
 const LME_JUDGE_ABSTENTION: &str =
     include_str!("../protocols/longmemeval-official/judge-abstention.txt");
 
-/// Mem0's `ANSWERER_MEMORY_LIMIT`: the answer prompt shows at most this many
-/// memories.
 pub const MEM0_MEMORY_LIMIT: usize = 200;
-/// Mem0's default reference date when a conversation has none.
 const MEM0_DEFAULT_REFERENCE_DATE: &str = "2023";
 const MEM0_MEMORIES_HEADER: &str =
     "The following memories are presented in chronological order (oldest to newest).";
 const MEM0_NO_MEMORIES: &str = "(No relevant memories found)";
 
-/// The six LongMemEval question types in the order `print_qa_metrics.py`
-/// reports them.
 pub const LONGMEMEVAL_TYPES: [&str; 6] = [
     "single-session-user",
     "single-session-preference",
@@ -87,7 +64,6 @@ pub const LONGMEMEVAL_TYPES: [&str; 6] = [
     "knowledge-update",
 ];
 
-/// Mem0's `CATEGORY_NAMES` for the LoCoMo categories it scores.
 pub fn locomo_category_name(category: &str) -> Option<&'static str> {
     match category {
         "cat-1" => Some("multi-hop"),
@@ -99,8 +75,6 @@ pub fn locomo_category_name(category: &str) -> Option<&'static str> {
     }
 }
 
-/// LoCoMo's numeric category for a normalised label (`cat-2` -> 2,
-/// `adversarial` -> 5).
 pub fn locomo_category_code(category: &str) -> Option<u8> {
     match category {
         "adversarial" => Some(5),
@@ -111,22 +85,17 @@ pub fn locomo_category_code(category: &str) -> Option<u8> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProtocolName {
-    /// Keep's own prompts and every question, including unanswerable ones.
     #[default]
     Keep,
     Mem0Locomo,
     LongmemevalOfficial,
 }
 
-/// Which questions a parity run may touch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SplitScope {
-    /// The development split only; the sealed holdout stays sealed.
     #[default]
     Dev,
-    /// Every history, holdout included, as published numbers use. Consumes
-    /// the holdout: refused unless the run passes `--consume-holdout`.
     Full,
 }
 
@@ -139,7 +108,6 @@ impl SplitScope {
     }
 }
 
-/// The manifest's `[protocol]` table.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProtocolSpec {
@@ -149,14 +117,12 @@ pub struct ProtocolSpec {
     pub split: SplitScope,
 }
 
-/// One vendored prompt file and its hash, as recorded in run artifacts.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PromptFile {
     pub file: String,
     pub sha256: ContentHash,
 }
 
-/// The protocol as recorded in `run.json` and `summary.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProtocolRecord {
     pub name: ProtocolName,
@@ -170,15 +136,12 @@ pub struct ProtocolRecord {
     pub prompts: Vec<PromptFile>,
 }
 
-/// A judge verdict under a protocol.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Correct(bool),
-    /// No verdict could be read; counted as incorrect and reported.
     Malformed,
 }
 
-/// What a judge prompt needs to know about a question.
 #[derive(Clone, Debug, Default)]
 pub struct JudgeInput<'a> {
     pub question_id: &'a str,
@@ -221,7 +184,6 @@ impl ProtocolName {
         }
     }
 
-    /// Whether the protocol is defined for a dataset.
     pub fn supports(&self, kind: DatasetKind) -> bool {
         match self {
             ProtocolName::Keep => true,
@@ -230,7 +192,6 @@ impl ProtocolName {
         }
     }
 
-    /// Whether a question is scored under this protocol.
     pub fn includes(&self, q: &Question) -> bool {
         match self {
             ProtocolName::Mem0Locomo => {
@@ -240,7 +201,6 @@ impl ProtocolName {
         }
     }
 
-    /// The vendored prompt files with their hashes; empty for `keep`.
     pub fn prompt_files(&self) -> Vec<PromptFile> {
         let files: &[(&str, &str)] = match self {
             ProtocolName::Keep => &[],
@@ -279,7 +239,6 @@ impl ProtocolName {
             .collect()
     }
 
-    /// Answer-call messages for a rendered context bundle.
     pub fn answer_messages(&self, context: &str, query: &Query, history: &History) -> Vec<Message> {
         match self {
             ProtocolName::Keep => prompt::answer_messages(context, query),
@@ -305,8 +264,6 @@ impl ProtocolName {
         }
     }
 
-    /// The part of the answer reply that is judged and scored. Mem0 keeps
-    /// the text after the last `ANSWER:`; the others use the whole reply.
     pub fn extract_answer<'a>(&self, reply: &'a str) -> &'a str {
         match self {
             ProtocolName::Mem0Locomo => match reply.rsplit_once("ANSWER:") {
@@ -317,9 +274,6 @@ impl ProtocolName {
         }
     }
 
-    /// The gold answer as the protocol shows it to the judge. Mem0 keeps
-    /// only the part before the first `;` for open-domain (category 3)
-    /// questions.
     pub fn judge_gold<'a>(&self, category: &str, gold: &'a str) -> &'a str {
         match self {
             ProtocolName::Mem0Locomo if locomo_category_code(category) == Some(3) => {
@@ -357,7 +311,6 @@ impl ProtocolName {
         let v = match self {
             ProtocolName::Keep => prompt::parse_verdict(reply),
             ProtocolName::Mem0Locomo => parse_mem0_label(reply),
-            // `evaluate_qa.py`: label = 'yes' in reply.lower().
             ProtocolName::LongmemevalOfficial => Some(reply.to_lowercase().contains("yes")),
         };
         v.map_or(Verdict::Malformed, Verdict::Correct)
@@ -369,8 +322,6 @@ impl ProtocolSpec {
         self.name == ProtocolName::Keep
     }
 
-    /// The record for run artifacts; `None` for the default protocol so its
-    /// outputs stay unchanged.
     pub fn record(&self) -> Option<ProtocolRecord> {
         let up = self.name.upstream()?;
         Some(ProtocolRecord {
@@ -387,8 +338,6 @@ impl ProtocolSpec {
     }
 }
 
-/// `get_anscheck_prompt`: the abstention template for any `_abs` question,
-/// otherwise the template for the question type.
 pub fn longmemeval_judge_template(question_type: &str, question_id: &str) -> &'static str {
     if question_id.contains("_abs") {
         return LME_JUDGE_ABSTENTION;
@@ -397,17 +346,10 @@ pub fn longmemeval_judge_template(question_type: &str, question_id: &str) -> &'s
         "temporal-reasoning" => LME_JUDGE_TEMPORAL,
         "knowledge-update" => LME_JUDGE_UPDATE,
         "single-session-preference" => LME_JUDGE_PREFERENCE,
-        // single-session-user, single-session-assistant, multi-session.
-        // Upstream raises on any other type; the default keeps a run going
-        // and the summary reports the type as found.
         _ => LME_JUDGE_DEFAULT,
     }
 }
 
-/// Mem0's structured judge reply: JSON with a `label` of CORRECT or WRONG,
-/// optionally wrapped in a sole `final` key. Upstream asks the API for a
-/// JSON object; here the reply may also carry a code fence or text around
-/// the object, so the outermost braces are parsed.
 fn parse_mem0_label(reply: &str) -> Option<bool> {
     let start = reply.find('{')?;
     let end = reply.rfind('}')?;
@@ -425,8 +367,6 @@ fn parse_mem0_label(reply: &str) -> Option<bool> {
     Some(label.to_uppercase() == "CORRECT")
 }
 
-/// Mem0's `reference_date`: the raw date of the conversation's last
-/// session, or "2023" when there is none.
 fn mem0_reference_date(history: &History) -> String {
     history
         .sessions
@@ -436,8 +376,6 @@ fn mem0_reference_date(history: &History) -> String {
         .unwrap_or_else(|| MEM0_DEFAULT_REFERENCE_DATE.into())
 }
 
-/// Fill `{name}` placeholders in one pass, so substituted text is never
-/// scanned again (Python `str.format` semantics for these templates).
 pub fn fill_named(template: &str, values: &[(&str, &str)]) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
@@ -459,7 +397,6 @@ pub fn fill_named(template: &str, values: &[(&str, &str)]) -> String {
     out
 }
 
-/// Fill positional `{}` placeholders in order, in one pass.
 pub fn fill_positional(template: &str, values: &[&str]) -> String {
     let mut out = String::with_capacity(template.len());
     let mut parts = template.split("{}");
@@ -471,14 +408,11 @@ pub fn fill_positional(template: &str, values: &[&str]) -> String {
     out
 }
 
-/// Version of [`segment`]; recorded in exports.
 pub const SEGMENTATION_VERSION: &str = "memories-v1";
 
-/// One retrieved memory in the shape Mem0's harness consumes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Memory {
     pub memory: String,
-    /// `YYYY-MM-DDTHH:MM:SS`, or `None` when the text carries no date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
 }
@@ -496,9 +430,7 @@ fn parse_date(raw: &str) -> Option<String> {
 }
 
 enum Header {
-    /// `[Session id | date]`: the following lines form one memory.
     Session(Option<String>),
-    /// `[date] text`: a memory starting with `text`.
     Item(String, String),
 }
 
@@ -515,13 +447,6 @@ fn header(line: &str) -> Option<Header> {
     Some(Header::Item(date, after.trim_start().to_owned()))
 }
 
-/// Split a rendered context bundle into memories. Each `[date] text` line
-/// starts a memory dated `date`; a `[Session id | date]` header starts one
-/// memory holding the whole session; other lines continue the current
-/// memory, and lines before any header form one undated memory. When there
-/// are more than [`MEM0_MEMORY_LIMIT`] memories, neighbours with the same
-/// date are merged, then neighbouring pairs, so no text is dropped by the
-/// limit.
 pub fn segment(text: &str) -> Vec<Memory> {
     let mut out: Vec<Memory> = Vec::new();
     let mut open = false;
@@ -593,16 +518,12 @@ fn merge_neighbours(items: Vec<Memory>, same: impl Fn(&Memory, &Memory) -> bool)
     out
 }
 
-/// Mem0's `_to_human_date`, e.g. "Monday, May 08, 2023".
 fn human_date(created_at: &str) -> String {
     chrono::NaiveDateTime::parse_from_str(created_at, "%Y-%m-%dT%H:%M:%S")
         .map(|d| d.format("%A, %B %d, %Y").to_string())
         .unwrap_or_else(|_| created_at.chars().take(10).collect())
 }
 
-/// The `{memories}` block of Mem0's answer prompt
-/// (`get_answer_generation_prompt`): the first 200 memories, stably sorted
-/// by `created_at` with undated ones first, one per line.
 pub fn render_mem0_memories(memories: &[Memory]) -> String {
     if memories.is_empty() {
         return MEM0_NO_MEMORIES.into();
@@ -624,7 +545,6 @@ pub fn render_mem0_memories(memories: &[Memory]) -> String {
     lines.join("\n")
 }
 
-/// Accuracy for one group of questions.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Score {
     pub n: usize,
@@ -640,27 +560,18 @@ impl Score {
     }
 }
 
-/// One arm's score under a parity protocol, in the upstream layout.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ArmProtocolScore {
     pub arm: String,
-    /// Every scored question: unanswered and unparseable ones count as
-    /// wrong, as upstream counts them.
     pub overall: Score,
-    /// Mem0 category names, or LongMemEval question types.
     pub by_group: BTreeMap<String, Score>,
-    /// LongMemEval only: mean of the per-type accuracies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_averaged: Option<f64>,
-    /// LongMemEval only: the `_abs` questions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abstention: Option<Score>,
-    /// Records that did not produce a verdict (failed, unavailable or
-    /// malformed); included above as wrong.
     pub unscored: usize,
 }
 
-/// Score the records of one arm under a protocol.
 pub fn score_arm(
     protocol: ProtocolName,
     arm: &str,
@@ -866,7 +777,6 @@ mod tests {
         let p = ProtocolName::LongmemevalOfficial;
         assert_eq!(p.parse_verdict("Yes."), Verdict::Correct(true));
         assert_eq!(p.parse_verdict("no"), Verdict::Correct(false));
-        // Upstream's substring rule, quirks included.
         assert_eq!(p.parse_verdict("eyes"), Verdict::Correct(true));
 
         let rec = |id: &str, t: &str, correct: bool| crate::artifacts::QuestionRecord {
@@ -906,7 +816,6 @@ mod tests {
         assert_eq!(s.overall.n, 4);
         assert_eq!(s.abstention.as_ref().unwrap().n, 2);
         assert_eq!(s.abstention.as_ref().unwrap().correct, 1);
-        // Mean of the two types that have questions: (0.5 + 1.0) / 2.
         assert_eq!(s.task_averaged, Some(0.75));
         assert_eq!(s.by_group["single-session-user"].n, 0);
     }

@@ -1,25 +1,14 @@
-//! Where the public datasets come from, pinned to exact revisions.
-//!
-//! Files are downloaded into the git-ignored `data/` directory by
-//! `keep-bench fetch` and verified against the checksums below. Datasets are
-//! never committed and never downloaded by tests.
-
 use super::DatasetKind;
 
 #[derive(Clone, Copy, Debug)]
 pub struct DatasetSource {
     pub kind: DatasetKind,
-    /// Path under the data directory.
     pub file: &'static str,
     pub url: &'static str,
-    /// Expected SHA-256. `None` means the file is too large to have been
-    /// verified when the pin was made; the first download's hash is printed
-    /// and must be recorded in the run manifest.
     pub sha256: Option<&'static str>,
     pub approx_bytes: u64,
     pub license: &'static str,
     pub citation: &'static str,
-    /// Fetched when no dataset is named explicitly.
     pub default: bool,
 }
 
@@ -66,8 +55,6 @@ pub const SOURCES: &[DatasetSource] = &[
     },
 ];
 
-/// URLs are spelled out in full so the pinned revisions are visible in one
-/// place and greppable.
 mod const_format_url {
     pub const LOCOMO: &str = "https://raw.githubusercontent.com/snap-research/locomo/3eb6f2c585f5e1699204e3c3bdf7adc5c28cb376/data/locomo10.json";
     pub const LME_S: &str = "https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/98d7416c24c778c2fee6e6f3006e7a073259d48f/longmemeval_s_cleaned.json";

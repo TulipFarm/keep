@@ -1,9 +1,3 @@
-//! Outside baselines.
-//!
-//! Each baseline turns the visible history and the question text into a
-//! [`ContextBundle`]. None of them sees gold answers; only the explicitly
-//! diagnostic oracle arm receives the gold evidence ids.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -18,7 +12,6 @@ use crate::dataset::{History, Query};
 use crate::manifest::{ModelSpec, RetrievalSpec};
 use crate::prompt;
 
-/// The result of building one context.
 #[derive(Clone, Debug)]
 #[allow(
     clippy::large_enum_variant,
@@ -26,15 +19,10 @@ use crate::prompt;
 )]
 pub enum Built {
     Ready(ContextBundle),
-    /// The arm cannot serve this question by design (for example the full
-    /// history exceeds the model's context). Reported, never hidden.
     Unavailable(String),
-    /// Something broke while building context (an embedding or storage
-    /// error). Counts as a failure.
     Failed(String),
 }
 
-/// Gold evidence handed only to the oracle diagnostic.
 pub struct OracleEvidence<'a> {
     pub turn_ids: &'a [String],
     pub session_ids: &'a [String],
@@ -45,7 +33,6 @@ pub struct DenseBackend {
     pub index: Arc<dyn VectorIndex>,
     pub collection: String,
     ingested: HashSet<String>,
-    /// Embedding usage so far, for cost accounting.
     pub usage: Usage,
     pub batch_size: usize,
 }
@@ -104,10 +91,6 @@ impl DenseBackend {
         }
     }
 
-    /// Embed and store every history not stored yet, up to `concurrency` at
-    /// a time. Histories have their own namespaces and searches are exact,
-    /// so the result is what one-at-a-time ingestion leaves. A history that
-    /// fails here is left for the lazy path to retry and report.
     pub async fn prepare(
         &mut self,
         histories: &[&History],
@@ -149,7 +132,6 @@ impl DenseBackend {
         errors
     }
 
-    /// Remove every namespace this backend created.
     pub async fn cleanup(&mut self) -> Vec<String> {
         let mut errors = Vec::new();
         for ns in self.ingested.drain() {
@@ -161,7 +143,6 @@ impl DenseBackend {
     }
 }
 
-/// Embeds one history's chunks and stores them in its namespace.
 struct HistoryWriter {
     embedder: Arc<dyn Embedder>,
     index: Arc<dyn VectorIndex>,
@@ -171,7 +152,6 @@ struct HistoryWriter {
 
 impl HistoryWriter {
     async fn write(&self, history: &History, chunking: Chunking) -> Result<Usage, String> {
-        // Start clean in case an earlier run left points behind.
         self.index
             .delete_namespace(&self.collection, &history.id)
             .await
@@ -461,8 +441,6 @@ impl Baselines {
         built
     }
 
-    /// Prompt tokens for a rendered context, using the same template as the
-    /// answer call.
     pub fn prompt_tokens(&self, context: &str, query: &Query) -> usize {
         prompt::answer_messages(context, query)
             .iter()
@@ -575,7 +553,6 @@ impl Baselines {
     }
 }
 
-/// A truncation record for the report: `None` means nothing visible was cut.
 pub fn truncation_of(b: &ContextBundle) -> Option<&Truncation> {
     b.truncation.as_ref().filter(|t| t.dropped_chunks > 0)
 }

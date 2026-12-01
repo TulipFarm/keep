@@ -1,10 +1,3 @@
-//! The behaviour suite every ledger must pass.
-//!
-//! Backends call [`run`] with a factory that returns a fresh, empty ledger
-//! and journal for each case. The in-memory ledger runs it in this crate's
-//! tests and the Postgres ledger in `keep-ledger`'s, so both are held to the
-//! same semantics.
-
 use std::future::Future;
 use std::sync::Arc;
 
@@ -76,7 +69,6 @@ macro_rules! cases {
     };
 }
 
-/// Run every case. Each gets a fresh backend from `make`.
 pub async fn run<F, Fut>(make: F)
 where
     F: Fn() -> Fut,
@@ -112,7 +104,6 @@ pub fn small_limits() -> MemoryLimits {
     }
 }
 
-/// Every stored revision of every file in the tree, trash included.
 pub async fn stored_revisions(f: &Fixture) -> Vec<Revision> {
     let mut tx = f.ledger.begin().await.expect("tx");
     let mut out = Vec::new();
@@ -136,7 +127,6 @@ async fn lossless_create_and_view(f: Fixture) {
     assert_eq!(view.file.meta.category_id.as_deref(), Some("topics"));
     assert_eq!(view.file.meta.display_name, "Drinks");
     assert_eq!(view.file.size_bytes, text.len());
-    // front matter, lead, # Prefs, ## Deep
     assert_eq!(view.revision.entries.len(), 4);
     let by_path = f
         .svc
@@ -215,8 +205,6 @@ async fn compare_and_swap(f: Fixture) {
         Err(MemoryError::VersionConflict { current }) => assert_eq!(current, b.head),
         other => panic!("expected conflict, got {other:?}"),
     }
-    // A -> B -> undo gives A's text and version under a new revision id; a
-    // client still holding A's head must not win.
     let undone = f
         .svc
         .undo(&ctx, TREE, &a.memory_id, &b.head, None)
@@ -230,7 +218,6 @@ async fn compare_and_swap(f: Fixture) {
         .edit(&ctx, TREE, &a.memory_id, &a.head, &write("D\n"))
         .await;
     assert!(matches!(aba, Err(MemoryError::VersionConflict { .. })));
-    // A no-op write does not create a revision.
     let same = f
         .svc
         .edit(&ctx, TREE, &a.memory_id, &undone.head, &write("A\n"))
@@ -238,7 +225,6 @@ async fn compare_and_swap(f: Fixture) {
         .expect("noop");
     assert!(!same.changed);
     assert_eq!(same.head, undone.head);
-    // Tree-level CAS on create.
     let tree = f.svc.tree(TREE).await.expect("tree");
     let mut req = CreateFile::new("/topics/new.md", "x");
     req.expected_tree_revision = Some(tree.tree_revision + 5);
@@ -277,7 +263,6 @@ async fn disjoint_merge(f: Fixture) {
         )
         .await
         .expect("their edit");
-    // Plain edit keeps strict compare-and-swap.
     let edit = replace("left wall", "right wall");
     assert!(matches!(
         f.svc.edit(&ctx, TREE, &a.memory_id, &a.head, &edit).await,
@@ -302,7 +287,6 @@ async fn disjoint_merge(f: Fixture) {
         .await
         .expect("replay");
     assert!(again.replayed && again.head == merged.head);
-    // Overlapping changes are refused and nothing is written.
     let clash = f
         .svc
         .edit_merging(
@@ -390,7 +374,6 @@ async fn text_edits(f: Fixture) {
         .await
         .expect("patch")
         .head;
-    // A failing hunk applies nothing.
     let bad = Edit::Patch {
         hunks: vec![hunk("uno", "1"), hunk("missing", "x")],
     };
@@ -451,7 +434,6 @@ async fn paths_and_renames(f: Fixture) {
     assert_eq!(v.file.meta.project_id.as_deref(), Some(project));
     assert_eq!(v.file.meta.display_name, "Index");
     assert_eq!(v.text(), "a");
-    // The old path is free again.
     f.svc
         .create(&ctx, TREE, &CreateFile::new("/topics/alpha.md", "again"))
         .await
@@ -474,13 +456,11 @@ async fn idempotent_receipts(f: Fixture) {
             .await,
         Err(MemoryError::IdempotencyConflict)
     );
-    // Keys are scoped per principal.
     let other = OpCtx::new("user:kim").with_key("req-1");
     f.svc
         .create(&other, TREE, &CreateFile::new("/topics/kim.md", "x"))
         .await
         .expect("other principal");
-    // Receipts never store request text.
     let mut tx = f.ledger.begin().await.expect("tx");
     let receipts = tx
         .receipts_for_file(&first.memory_id)
@@ -534,8 +514,6 @@ async fn history_and_undo(f: Fixture) {
             .await,
         Err(MemoryError::RevisionNotRetained(_))
     ));
-    // Undo to an explicit retained revision restores its text as a new
-    // revision.
     let target = history[50].clone();
     let undone = f
         .svc
@@ -546,7 +524,6 @@ async fn history_and_undo(f: Fixture) {
     let view = f.svc.view(TREE, &id).await.expect("view");
     assert_eq!(view.text(), format!("v{}\n", target.seq - 1));
     assert_eq!(view.revision.change, ChangeKind::Undo);
-    // After 31 days only the head survives the next save's pruning.
     f.clock.advance(Duration::days(31));
     let next = f
         .svc
@@ -564,7 +541,6 @@ async fn history_and_undo(f: Fixture) {
     let history = f.svc.history(TREE, &id).await.expect("history");
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].revision_id, next.head.revision_id);
-    // A fresh file with a single revision has nothing to undo.
     let lone = f
         .svc
         .create(&ctx, TREE, &CreateFile::new("/topics/lone.md", "x"))
@@ -609,7 +585,6 @@ async fn trash_lifecycle(f: Fixture) {
     };
     let trash = f.svc.list(TREE, &trash_query).await.expect("trash");
     assert_eq!(trash.total, 1);
-    // The path is free while the file sits in the trash.
     let b = f
         .svc
         .create(&ctx, TREE, &CreateFile::new("/topics/t.md", "replacement"))
@@ -636,7 +611,6 @@ async fn trash_lifecycle(f: Fixture) {
         f.svc.restore(&ctx, TREE, &a.memory_id).await,
         Err(MemoryError::NotInTrash)
     );
-    // b expires after 7 days in the trash.
     f.clock.advance(Duration::days(1));
     assert_eq!(
         f.svc.restore(&ctx, TREE, &b.memory_id).await,
@@ -672,8 +646,6 @@ async fn lineage_is_protected(f: Fixture) {
         )
         .await
         .expect("create");
-    // A plain caller rewrites everything, including fake front matter that
-    // tries to declare metadata. Lineage must survive.
     let plain = owner();
     let forged = "---\ndependencies: []\nentry_id: forged\n---\nunrelated text\n";
     let rewritten = f
@@ -699,7 +671,6 @@ async fn lineage_is_protected(f: Fixture) {
             .all(|e| e.lineage.dependencies.contains("source:private-chat"))
     );
     assert!(v.revision.entries.iter().all(|e| e.entry_id != "forged"));
-    // Even shrinking to nothing keeps the file-level record.
     f.svc
         .edit(
             &plain,
@@ -749,7 +720,6 @@ async fn annotations_and_metadata(f: Fixture) {
     let v = f.svc.view(TREE, &c.memory_id).await.expect("view");
     assert_eq!(v.text(), "# One\nx\n# Two\ny\n");
     assert_eq!(v.revision.entries[1].annotation, annotation);
-    // Editing the section's text keeps the entry and its annotation.
     let e = f
         .svc
         .edit(
@@ -811,8 +781,6 @@ async fn annotations_and_metadata(f: Fixture) {
     ));
 }
 
-/// A description change is a compare-and-swap revision like any other: it
-/// shows in history, leaves the text alone and can be undone.
 async fn description_update_and_undo(f: Fixture) {
     let ctx = owner();
     let c = f
@@ -849,7 +817,6 @@ async fn description_update_and_undo(f: Fixture) {
     assert_eq!(v.file.meta.description, "Second");
     assert_eq!(v.text(), "# Notes\nkeep me\n");
     assert_eq!(v.revision.change, ChangeKind::Metadata);
-    // The old head no longer matches.
     assert!(matches!(
         f.svc
             .update_metadata(&ctx, TREE, &id, &c.head, &patch)
@@ -901,7 +868,6 @@ async fn profile_needs_permission(f: Fixture) {
         )
         .await
         .expect("pinned");
-    // Editing an existing profile file needs no extra permission.
     f.svc
         .edit(
             &plain,
@@ -968,7 +934,6 @@ async fn forget_text_everywhere(f: Fixture) {
         )
         .await
         .expect("annotate");
-    // An older revision held the text, then a later one removed it.
     let old = f
         .svc
         .create(
@@ -990,7 +955,6 @@ async fn forget_text_everywhere(f: Fixture) {
         )
         .await
         .expect("edit old");
-    // A trashed file also holds it.
     let trashed = f
         .svc
         .create(
@@ -1055,7 +1019,6 @@ async fn forget_text_everywhere(f: Fixture) {
         v.revision.entries[1].entry_id, other_entry,
         "identities survive"
     );
-    // The trashed copy is scrubbed and still in the trash.
     let trash = f
         .svc
         .list(
@@ -1076,7 +1039,6 @@ async fn forget_text_everywhere(f: Fixture) {
     for file in &trash.files {
         assert!(!serde_json::to_string(file).expect("json").contains(SECRET));
     }
-    // No history path leads back to the text.
     assert_eq!(
         f.svc
             .undo(&ctx, TREE, &notes.memory_id, &v.head(), None)
@@ -1091,7 +1053,6 @@ async fn forget_text_everywhere(f: Fixture) {
             Err(MemoryError::RevisionNotRetained(_))
         ));
     }
-    // The receipt that created the file can no longer replay it.
     assert_eq!(
         f.svc.create(&key_ctx, TREE, &secret_notes()).await,
         Err(MemoryError::IdempotencyKeyRetired)
@@ -1184,7 +1145,6 @@ async fn forget_entry_and_file(f: Fixture) {
         Err(MemoryError::NotFound { .. })
     ));
     assert!(stored_revisions(&f).await.is_empty());
-    // Forgetting text that does not exist is reported, not silently ignored.
     assert!(matches!(
         f.svc
             .forget(
@@ -1260,7 +1220,6 @@ async fn limits(f: Fixture) {
             actual: 4
         })
     ));
-    // A rejected edit leaves the file unchanged.
     assert!(matches!(
         f.svc
             .edit(
@@ -1282,7 +1241,6 @@ async fn limits(f: Fixture) {
         f.svc.view(TREE, &c.memory_id).await.expect("view").text(),
         "c"
     );
-    // Trashed files free their quota; restoring checks it again.
     f.svc
         .delete(&ctx, TREE, &a.memory_id, &a.head)
         .await

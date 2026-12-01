@@ -1,6 +1,3 @@
-//! Request types and the tool catalogue. MCP tool names, HTTP routes and
-//! input schemas all come from here, so both transports stay in step.
-
 use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
@@ -15,21 +12,21 @@ use crate::scope::ScopeArg;
 pub struct MemoryContextReq {
     #[serde(default)]
     pub scope: Option<ScopeArg>,
-    /// Token budget for the whole bundle, 1-8192. Defaults to 4096.
+    #[schemars(description = "Token budget for the whole bundle, 1-8192. Defaults to 4096.")]
     #[serde(default)]
     pub budget_tokens: Option<usize>,
-    /// Text to rank files by, such as the user's latest message.
+    #[schemars(description = "Text to rank files by, such as the user's latest message.")]
     #[serde(default)]
     pub query: Option<String>,
-    /// Paths the user referred to; they are included first.
+    #[schemars(description = "Paths the user referred to; they are included first.")]
     #[serde(default)]
     pub referenced_paths: Vec<String>,
-    /// Include the Knowledge table of contents. Defaults to true.
+    #[schemars(description = "Include the Knowledge table of contents. Defaults to true.")]
     #[serde(default)]
     pub include_knowledge: Option<bool>,
-    /// In a project scope, also include the user's personal Memory within
-    /// the same budget, each file marked with its `origin`. Project files win
-    /// on path conflicts. Defaults to true; ignored in the personal scope.
+    #[schemars(
+        description = "In a project scope, also include the user's personal Memory within the same budget, each file marked with its `origin`. Project files win on path conflicts. Defaults to true; ignored in the personal scope."
+    )]
     #[serde(default)]
     pub include_personal: Option<bool>,
 }
@@ -39,16 +36,17 @@ pub struct MemoryContextReq {
 pub struct MemoryListReq {
     #[serde(default)]
     pub scope: Option<ScopeArg>,
-    /// Category id (`you`, `topics`, `areas`, `people`, `projects`), or an
-    /// empty string for uncategorised files.
+    #[schemars(
+        description = "Category id (`you`, `topics`, `areas`, `people`, `projects`), or an empty string for uncategorised files."
+    )]
     #[serde(default)]
     pub category: Option<String>,
     #[serde(default)]
     pub include_trashed: bool,
-    /// Continue after this path (from `nextAfter`).
+    #[schemars(description = "Continue after this path (from `nextAfter`).")]
     #[serde(default)]
     pub after: Option<String>,
-    /// Page size, at most 100.
+    #[schemars(description = "Page size, at most 100.")]
     #[serde(default)]
     pub limit: Option<usize>,
 }
@@ -58,32 +56,36 @@ pub struct MemoryListReq {
 pub struct MemoryReadReq {
     #[serde(default)]
     pub scope: Option<ScopeArg>,
-    /// File path, such as `/topics/testing.md`. Give this or `memory_id`.
+    #[schemars(description = "File path, such as `/topics/testing.md`. Give this or `memory_id`.")]
     #[serde(default)]
     pub path: Option<String>,
-    /// File id (`mem_...`), stable across renames and needed for trashed files.
+    #[schemars(
+        description = "File id (`mem_...`), stable across renames and needed for trashed files."
+    )]
     #[serde(default)]
     pub memory_id: Option<String>,
-    /// Read this past revision instead of the head.
+    #[schemars(description = "Read this past revision instead of the head.")]
     #[serde(default)]
     pub revision_id: Option<String>,
-    /// Also return entry ids, used to forget a single entry.
+    #[schemars(description = "Also return entry ids, used to forget a single entry.")]
     #[serde(default)]
     pub include_entries: bool,
 }
 
-/// One edit to apply instead of replacing the whole file.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[schemars(description = "One edit to apply instead of replacing the whole file.")]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EditArg {
-    /// Replace `old` with `new`; `old` must match once unless `replace_all`.
+    #[schemars(
+        description = "Replace `old` with `new`; `old` must match once unless `replace_all`."
+    )]
     StrReplace {
         old: String,
         new: String,
         #[serde(default)]
         replace_all: bool,
     },
-    /// Insert `text` before 0-based `line`; the line count appends.
+    #[schemars(description = "Insert `text` before 0-based `line`; the line count appends.")]
     Insert { line: usize, text: String },
 }
 
@@ -109,27 +111,30 @@ impl From<EditArg> for keep_memory::Edit {
 pub struct MemoryWriteReq {
     #[serde(default)]
     pub scope: Option<ScopeArg>,
-    /// File path. A new path creates the file.
+    #[schemars(description = "File path. A new path creates the file.")]
     pub path: String,
-    /// The whole new Markdown text. Give this or `edit`.
+    #[schemars(description = "The whole new Markdown text. Give this or `edit`.")]
     #[serde(default)]
     pub text: Option<String>,
-    /// A targeted edit of an existing file. Give this or `text`.
+    #[schemars(description = "A targeted edit of an existing file. Give this or `text`.")]
     #[serde(default)]
     pub edit: Option<EditArg>,
-    /// Required when the file exists: the `revisionId` you last read. The
-    /// write fails with `conflict` if the file changed since.
+    #[schemars(
+        description = "Required when the file exists: the `revisionId` you last read. The write fails with `conflict` if the file changed since."
+    )]
     #[serde(default)]
     pub expected_revision_id: Option<String>,
-    /// When the file changed since `expected_revision_id`, apply the edit on
-    /// top of the newer text if the changes do not overlap.
+    #[schemars(
+        description = "When the file changed since `expected_revision_id`, apply the edit on top of the newer text if the changes do not overlap."
+    )]
     #[serde(default)]
     pub merge: bool,
-    /// One-line description, used when creating the file.
+    #[schemars(description = "One-line description, used when creating the file.")]
     #[serde(default)]
     pub description: Option<String>,
-    /// Retrying with the same key returns the first result instead of
-    /// writing twice.
+    #[schemars(
+        description = "Retrying with the same key returns the first result instead of writing twice."
+    )]
     #[serde(default)]
     pub idempotency_key: Option<String>,
 }
@@ -139,10 +144,12 @@ pub struct MemoryWriteReq {
 pub struct MemoryHistoryReq {
     #[serde(default)]
     pub scope: Option<ScopeArg>,
-    /// File path, such as `/topics/testing.md`. Give this or `memory_id`.
+    #[schemars(description = "File path, such as `/topics/testing.md`. Give this or `memory_id`.")]
     #[serde(default)]
     pub path: Option<String>,
-    /// File id (`mem_...`), stable across renames and needed for trashed files.
+    #[schemars(
+        description = "File id (`mem_...`), stable across renames and needed for trashed files."
+    )]
     #[serde(default)]
     pub memory_id: Option<String>,
 }
@@ -152,15 +159,19 @@ pub struct MemoryHistoryReq {
 pub struct MemoryUndoReq {
     #[serde(default)]
     pub scope: Option<ScopeArg>,
-    /// File path, such as `/topics/testing.md`. Give this or `memory_id`.
+    #[schemars(description = "File path, such as `/topics/testing.md`. Give this or `memory_id`.")]
     #[serde(default)]
     pub path: Option<String>,
-    /// File id (`mem_...`), stable across renames and needed for trashed files.
+    #[schemars(
+        description = "File id (`mem_...`), stable across renames and needed for trashed files."
+    )]
     #[serde(default)]
     pub memory_id: Option<String>,
-    /// The current `revisionId`; fails with `conflict` if the file changed.
+    #[schemars(
+        description = "The current `revisionId`; fails with `conflict` if the file changed."
+    )]
     pub expected_revision_id: String,
-    /// Restore this revision's text. Defaults to the one before the head.
+    #[schemars(description = "Restore this revision's text. Defaults to the one before the head.")]
     #[serde(default)]
     pub target_revision_id: Option<String>,
 }
@@ -170,18 +181,22 @@ pub struct MemoryUndoReq {
 pub struct MemoryUpdateMetadataReq {
     #[serde(default)]
     pub scope: Option<ScopeArg>,
-    /// File path, such as `/topics/testing.md`. Give this or `memory_id`.
+    #[schemars(description = "File path, such as `/topics/testing.md`. Give this or `memory_id`.")]
     #[serde(default)]
     pub path: Option<String>,
-    /// File id (`mem_...`), stable across renames and needed for trashed files.
+    #[schemars(
+        description = "File id (`mem_...`), stable across renames and needed for trashed files."
+    )]
     #[serde(default)]
     pub memory_id: Option<String>,
-    /// The current `revisionId`; fails with `conflict` if the file changed.
+    #[schemars(
+        description = "The current `revisionId`; fails with `conflict` if the file changed."
+    )]
     pub expected_revision_id: String,
-    /// New one-line description. An empty string clears it.
+    #[schemars(description = "New one-line description. An empty string clears it.")]
     #[serde(default)]
     pub description: Option<String>,
-    /// New display name shown in the directory.
+    #[schemars(description = "New display name shown in the directory.")]
     #[serde(default)]
     pub display_name: Option<String>,
 }
@@ -191,13 +206,17 @@ pub struct MemoryUpdateMetadataReq {
 pub struct MemoryDeleteReq {
     #[serde(default)]
     pub scope: Option<ScopeArg>,
-    /// File path, such as `/topics/testing.md`. Give this or `memory_id`.
+    #[schemars(description = "File path, such as `/topics/testing.md`. Give this or `memory_id`.")]
     #[serde(default)]
     pub path: Option<String>,
-    /// File id (`mem_...`), stable across renames and needed for trashed files.
+    #[schemars(
+        description = "File id (`mem_...`), stable across renames and needed for trashed files."
+    )]
     #[serde(default)]
     pub memory_id: Option<String>,
-    /// The current `revisionId`; fails with `conflict` if the file changed.
+    #[schemars(
+        description = "The current `revisionId`; fails with `conflict` if the file changed."
+    )]
     pub expected_revision_id: String,
 }
 
@@ -206,10 +225,12 @@ pub struct MemoryDeleteReq {
 pub struct MemoryRestoreReq {
     #[serde(default)]
     pub scope: Option<ScopeArg>,
-    /// File path, such as `/topics/testing.md`. Give this or `memory_id`.
+    #[schemars(description = "File path, such as `/topics/testing.md`. Give this or `memory_id`.")]
     #[serde(default)]
     pub path: Option<String>,
-    /// File id (`mem_...`), stable across renames and needed for trashed files.
+    #[schemars(
+        description = "File id (`mem_...`), stable across renames and needed for trashed files."
+    )]
     #[serde(default)]
     pub memory_id: Option<String>,
 }
@@ -219,31 +240,34 @@ pub struct MemoryRestoreReq {
 pub struct MemoryForgetReq {
     #[serde(default)]
     pub scope: Option<ScopeArg>,
-    /// File path, such as `/topics/testing.md`. Leave both out with
-    /// `text` to forget that text everywhere in the scope.
+    #[schemars(
+        description = "File path, such as `/topics/testing.md`. Leave both out with `text` to forget that text everywhere in the scope."
+    )]
     #[serde(default)]
     pub path: Option<String>,
-    /// File id (`mem_...`), stable across renames and needed for trashed files.
+    #[schemars(
+        description = "File id (`mem_...`), stable across renames and needed for trashed files."
+    )]
     #[serde(default)]
     pub memory_id: Option<String>,
-    /// Forget one entry (from `memory_read` with `include_entries`).
+    #[schemars(description = "Forget one entry (from `memory_read` with `include_entries`).")]
     #[serde(default)]
     pub entry_id: Option<String>,
-    /// Forget every occurrence of this exact text.
+    #[schemars(description = "Forget every occurrence of this exact text.")]
     #[serde(default)]
     pub text: Option<String>,
 }
 
-/// One message or passage of a conversation.
 #[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(description = "One message or passage of a conversation.")]
 #[serde(deny_unknown_fields)]
 pub struct EpisodeArg {
-    /// Unique within the source. Defaults to its position.
+    #[schemars(description = "Unique within the source. Defaults to its position.")]
     #[serde(default)]
     pub id: Option<String>,
     #[serde(default)]
     pub speaker: Option<String>,
-    /// When it happened: RFC 3339 or `YYYY-MM-DD`.
+    #[schemars(description = "When it happened: RFC 3339 or `YYYY-MM-DD`.")]
     #[serde(default)]
     pub occurred_at: Option<String>,
     pub text: String,
@@ -254,38 +278,40 @@ pub struct EpisodeArg {
 pub struct KnowledgeIngestReq {
     #[serde(default)]
     pub scope: Option<ScopeArg>,
-    /// Stable id. Ingesting the same id again adds only new episodes.
-    /// Defaults to a digest of the content.
+    #[schemars(
+        description = "Stable id. Ingesting the same id again adds only new episodes. Defaults to a digest of the content."
+    )]
     #[serde(default)]
     pub source_id: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
-    /// Shelf in the book index, such as `decisions` or `docs`. Defaults to
-    /// `general`.
+    #[schemars(
+        description = "Shelf in the book index, such as `decisions` or `docs`. Defaults to `general`."
+    )]
     #[serde(default)]
     pub collection: Option<String>,
-    /// `document` or `conversation`. Defaults to `document` for `text` and
-    /// `conversation` for `episodes`.
+    #[schemars(
+        description = "`document` or `conversation`. Defaults to `document` for `text` and `conversation` for `episodes`."
+    )]
     #[serde(default)]
     pub kind: Option<String>,
-    /// A document's text. Give this or `episodes`.
+    #[schemars(description = "A document's text. Give this or `episodes`.")]
     #[serde(default)]
     pub text: Option<String>,
-    /// When `text` was written: RFC 3339 or `YYYY-MM-DD`.
+    #[schemars(description = "When `text` was written: RFC 3339 or `YYYY-MM-DD`.")]
     #[serde(default)]
     pub occurred_at: Option<String>,
-    /// Conversation turns. Give this or `text`.
+    #[schemars(description = "Conversation turns. Give this or `text`.")]
     #[serde(default)]
     pub episodes: Option<Vec<EpisodeArg>>,
-    /// Small string map returned with every citation from this source, such
-    /// as a host's document URL or id. At most 16 keys of up to 64 bytes,
-    /// values up to 1024 bytes.
+    #[schemars(
+        description = "Small string map returned with every citation from this source, such as a host's document URL or id. At most 16 keys of up to 64 bytes, values up to 1024 bytes."
+    )]
     #[serde(default)]
     pub metadata: Option<BTreeMap<String, String>>,
-    /// Replace an existing source with this revision: if its text, episodes
-    /// or metadata differ, the old content and everything derived only from
-    /// it is erased and the new content stored in one step. Without it,
-    /// changed content under the same `source_id` is a conflict.
+    #[schemars(
+        description = "Replace an existing source with this revision: if its text, episodes or metadata differ, the old content and everything derived only from it is erased and the new content stored in one step. Without it, changed content under the same `source_id` is a conflict."
+    )]
     #[serde(default)]
     pub replace: bool,
 }
@@ -296,25 +322,26 @@ pub struct KnowledgeSearchReq {
     #[serde(default)]
     pub scope: Option<ScopeArg>,
     pub query: String,
-    /// Most results, default 10.
+    #[schemars(description = "Most results, default 10.")]
     #[serde(default)]
     pub limit: Option<usize>,
-    /// Evidence token budget, at most 8000. Defaults to 2000.
+    #[schemars(description = "Evidence token budget, at most 8000. Defaults to 2000.")]
     #[serde(default)]
     pub budget_tokens: Option<usize>,
-    /// Only what Keep had learned by then: RFC 3339 or `YYYY-MM-DD`.
+    #[schemars(description = "Only what Keep had learned by then: RFC 3339 or `YYYY-MM-DD`.")]
     #[serde(default)]
     pub as_of: Option<String>,
-    /// Only facts true at that time: RFC 3339 or `YYYY-MM-DD`.
+    #[schemars(description = "Only facts true at that time: RFC 3339 or `YYYY-MM-DD`.")]
     #[serde(default)]
     pub valid_at: Option<String>,
-    /// Only results derived from these source ids. An empty list matches
-    /// nothing. At most 1000 ids.
+    #[schemars(
+        description = "Only results derived from these source ids. An empty list matches nothing. At most 1000 ids."
+    )]
     #[serde(default)]
     pub source_ids: Option<Vec<String>>,
-    /// Only results derived from sources in these collections. Combined
-    /// with `source_ids`, a source must match both. An empty list matches
-    /// nothing.
+    #[schemars(
+        description = "Only results derived from sources in these collections. Combined with `source_ids`, a source must match both. An empty list matches nothing."
+    )]
     #[serde(default)]
     pub collections: Option<Vec<String>>,
 }
@@ -324,7 +351,7 @@ pub struct KnowledgeSearchReq {
 pub struct KnowledgeFetchReq {
     #[serde(default)]
     pub scope: Option<ScopeArg>,
-    /// A search hit's `item.id`: `chunk_...` or `fact_...`.
+    #[schemars(description = "A search hit's `item.id`: `chunk_...` or `fact_...`.")]
     pub id: String,
     #[serde(default)]
     pub budget_tokens: Option<usize>,
@@ -332,13 +359,14 @@ pub struct KnowledgeFetchReq {
     pub as_of: Option<String>,
     #[serde(default)]
     pub valid_at: Option<String>,
-    /// Only results derived from these source ids. An empty list matches
-    /// nothing. At most 1000 ids.
+    #[schemars(
+        description = "Only results derived from these source ids. An empty list matches nothing. At most 1000 ids."
+    )]
     #[serde(default)]
     pub source_ids: Option<Vec<String>>,
-    /// Only results derived from sources in these collections. Combined
-    /// with `source_ids`, a source must match both. An empty list matches
-    /// nothing.
+    #[schemars(
+        description = "Only results derived from sources in these collections. Combined with `source_ids`, a source must match both. An empty list matches nothing."
+    )]
     #[serde(default)]
     pub collections: Option<Vec<String>>,
 }
@@ -348,28 +376,30 @@ pub struct KnowledgeFetchReq {
 pub struct KnowledgeIndexReq {
     #[serde(default)]
     pub scope: Option<ScopeArg>,
-    /// 0 lists collections, 1 lists the sources and entities of one
-    /// collection (or all), 2 lists entities by name.
+    #[schemars(
+        description = "0 lists collections, 1 lists the sources and entities of one collection (or all), 2 lists entities by name."
+    )]
     #[serde(default)]
     pub level: u8,
-    /// Collection handle from a level-0 entry, to zoom into at level 1.
+    #[schemars(description = "Collection handle from a level-0 entry, to zoom into at level 1.")]
     #[serde(default)]
     pub collection: Option<String>,
-    /// Name prefix filter at level 2.
+    #[schemars(description = "Name prefix filter at level 2.")]
     #[serde(default)]
     pub prefix: Option<String>,
-    /// `nextCursor` from the previous page.
+    #[schemars(description = "`nextCursor` from the previous page.")]
     #[serde(default)]
     pub cursor: Option<usize>,
     #[serde(default)]
     pub budget_tokens: Option<usize>,
-    /// Only results derived from these source ids. An empty list matches
-    /// nothing. At most 1000 ids.
+    #[schemars(
+        description = "Only results derived from these source ids. An empty list matches nothing. At most 1000 ids."
+    )]
     #[serde(default)]
     pub source_ids: Option<Vec<String>>,
-    /// Only results derived from sources in these collections. Combined
-    /// with `source_ids`, a source must match both. An empty list matches
-    /// nothing.
+    #[schemars(
+        description = "Only results derived from sources in these collections. Combined with `source_ids`, a source must match both. An empty list matches nothing."
+    )]
     #[serde(default)]
     pub collections: Option<Vec<String>>,
 }
@@ -387,7 +417,7 @@ pub struct KnowledgeForgetSourceReq {
 pub struct KnowledgeForgetSourcesReq {
     #[serde(default)]
     pub scope: Option<ScopeArg>,
-    /// Sources to erase, in order. Between 1 and 1000 ids.
+    #[schemars(description = "Sources to erase, in order. Between 1 and 1000 ids.")]
     pub source_ids: Vec<String>,
 }
 
@@ -396,16 +426,18 @@ pub struct KnowledgeForgetSourcesReq {
 pub struct KnowledgeCiteReq {
     #[serde(default)]
     pub scope: Option<ScopeArg>,
-    /// A search hit's `item.id` (`chunk_...` or `fact_...`) or an evidence
-    /// id (`ev_...`).
+    #[schemars(
+        description = "A search hit's `item.id` (`chunk_...` or `fact_...`) or an evidence id (`ev_...`)."
+    )]
     pub id: String,
-    /// Only results derived from these source ids. An empty list matches
-    /// nothing. At most 1000 ids.
+    #[schemars(
+        description = "Only results derived from these source ids. An empty list matches nothing. At most 1000 ids."
+    )]
     #[serde(default)]
     pub source_ids: Option<Vec<String>>,
-    /// Only results derived from sources in these collections. Combined
-    /// with `source_ids`, a source must match both. An empty list matches
-    /// nothing.
+    #[schemars(
+        description = "Only results derived from sources in these collections. Combined with `source_ids`, a source must match both. An empty list matches nothing."
+    )]
     #[serde(default)]
     pub collections: Option<Vec<String>>,
 }
@@ -415,25 +447,26 @@ pub struct KnowledgeCiteReq {
 pub struct KnowledgeTraverseReq {
     #[serde(default)]
     pub scope: Option<ScopeArg>,
-    /// Starting entity: an entity id, name or alias.
+    #[schemars(description = "Starting entity: an entity id, name or alias.")]
     pub start: String,
-    /// Hops from the start, 1 or 2. Defaults to 1.
+    #[schemars(description = "Hops from the start, 1 or 2. Defaults to 1.")]
     #[serde(default)]
     pub depth: Option<usize>,
-    /// Facts followed per entity, 1 to 25. Defaults to 10.
+    #[schemars(description = "Facts followed per entity, 1 to 25. Defaults to 10.")]
     #[serde(default)]
     pub fanout: Option<usize>,
     #[serde(default)]
     pub as_of: Option<String>,
     #[serde(default)]
     pub valid_at: Option<String>,
-    /// Only results derived from these source ids. An empty list matches
-    /// nothing. At most 1000 ids.
+    #[schemars(
+        description = "Only results derived from these source ids. An empty list matches nothing. At most 1000 ids."
+    )]
     #[serde(default)]
     pub source_ids: Option<Vec<String>>,
-    /// Only results derived from sources in these collections. Combined
-    /// with `source_ids`, a source must match both. An empty list matches
-    /// nothing.
+    #[schemars(
+        description = "Only results derived from sources in these collections. Combined with `source_ids`, a source must match both. An empty list matches nothing."
+    )]
     #[serde(default)]
     pub collections: Option<Vec<String>>,
 }
@@ -441,7 +474,7 @@ pub struct KnowledgeTraverseReq {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct KnowledgeRebuildProjectionReq {
-    /// Selects the user's corpus; every partition in it is re-projected.
+    #[schemars(description = "Selects the user's corpus; every partition in it is re-projected.")]
     #[serde(default)]
     pub scope: Option<ScopeArg>,
 }
@@ -451,9 +484,9 @@ pub struct KnowledgeRebuildProjectionReq {
 pub struct MemoryExportReq {
     #[serde(default)]
     pub scope: Option<ScopeArg>,
-    /// What to do with files named like agent instructions (`AGENTS.md`,
-    /// `.github/...`): `refuse` (default) fails the export, `skip` leaves
-    /// them out, `allow_marked` includes them behind a warning line.
+    #[schemars(
+        description = "What to do with files named like agent instructions (`AGENTS.md`, `.github/...`): `refuse` (default) fails the export, `skip` leaves them out, `allow_marked` includes them behind a warning line."
+    )]
     #[serde(default)]
     pub instruction_files: Option<String>,
 }
@@ -470,28 +503,29 @@ pub struct KnowledgeStatusReq {
 pub struct KnowledgeSummarizeReq {
     #[serde(default)]
     pub scope: Option<ScopeArg>,
-    /// An ingested source readable in this scope. Give this, `text` or
-    /// `episodes`.
+    #[schemars(
+        description = "An ingested source readable in this scope. Give this, `text` or `episodes`."
+    )]
     #[serde(default)]
     pub source_id: Option<String>,
-    /// Text to summarize.
+    #[schemars(description = "Text to summarize.")]
     #[serde(default)]
     pub text: Option<String>,
-    /// Conversation turns to summarize. At most 200.
+    #[schemars(description = "Conversation turns to summarize. At most 200.")]
     #[serde(default)]
     pub episodes: Option<Vec<EpisodeArg>>,
-    /// With `source_id`, the source must be one of these ids, else it is
-    /// not found. An empty list matches nothing. At most 1000 ids.
+    #[schemars(
+        description = "With `source_id`, the source must be one of these ids, else it is not found. An empty list matches nothing. At most 1000 ids."
+    )]
     #[serde(default)]
     pub source_ids: Option<Vec<String>>,
-    /// With `source_id`, the source must belong to one of these
-    /// collections, else it is not found. Combined with `source_ids`, it
-    /// must match both. An empty list matches nothing.
+    #[schemars(
+        description = "With `source_id`, the source must belong to one of these collections, else it is not found. Combined with `source_ids`, it must match both. An empty list matches nothing."
+    )]
     #[serde(default)]
     pub collections: Option<Vec<String>>,
 }
 
-/// One tool, exposed as an MCP tool and as `POST /v1/{area}/{op}`.
 pub struct ToolSpec {
     pub name: &'static str,
     pub description: &'static str,
@@ -501,7 +535,6 @@ pub struct ToolSpec {
 }
 
 impl ToolSpec {
-    /// `memory_write` is served at `/v1/memory/write`.
     pub fn http_path(&self) -> String {
         let (area, op) = self.name.split_once('_').unwrap_or(("", self.name));
         format!("/v1/{area}/{op}")
@@ -711,7 +744,6 @@ pub const TOOLS: &[ToolSpec] = &[
     ),
 ];
 
-/// The error for a tool name that does not exist, the same in every mode.
 pub fn unknown_tool(name: &str) -> ApiError {
     ApiError::not_found(format!("unknown tool {name:?}")).with_reason("UNKNOWN_TOOL")
 }
@@ -720,7 +752,6 @@ pub fn tool(name: &str) -> Option<&'static ToolSpec> {
     TOOLS.iter().find(|t| t.name == name)
 }
 
-/// Requests that name one file by path or id.
 pub trait NamesFile {
     fn path(&self) -> Option<&str>;
     fn memory_id(&self) -> Option<&str>;

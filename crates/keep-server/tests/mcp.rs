@@ -1,5 +1,3 @@
-//! An MCP round trip over stdio against the real `keep` binary.
-
 mod common;
 
 use common::Session;

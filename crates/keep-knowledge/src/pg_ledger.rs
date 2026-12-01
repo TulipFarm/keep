@@ -1,10 +1,3 @@
-//! Postgres ledger. Tables are created by the migrations in `migrations/`
-//! (all prefixed `knowledge_`), applied once per schema on connect.
-//!
-//! Connections go through [`keep_postgres::connect`], which requires TLS for
-//! remote hosts. The ledger holds a single client, reopened if it closes; a
-//! pool is still to come.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
@@ -50,8 +43,6 @@ const DUE_CORPORA: &str = "SELECT DISTINCT corpus FROM knowledge_jobs
      WHERE state IN ('pending', 'retry_scheduled', 'running') AND next_attempt_at <= $1
      ORDER BY corpus LIMIT $2";
 
-// `id = ANY(ARRAY(..))` keeps a primary-key lookup even in a generic plan,
-// where `id IN (..)` may hash-join against a scan of the whole table.
 const PRUNE_SUCCEEDED: &str = "DELETE FROM knowledge_jobs WHERE id = ANY(ARRAY(
        SELECT id FROM knowledge_jobs WHERE state = 'succeeded' AND next_attempt_at < $1
        ORDER BY next_attempt_at LIMIT $2))";
@@ -62,9 +53,6 @@ const PRUNE_FAILED: &str = "DELETE FROM knowledge_jobs WHERE id = ANY(ARRAY(
 pub struct PgLedger {
     url: String,
     client: Mutex<Client>,
-    /// The readiness probe's own connection, opened on first use. The
-    /// shared one is held for a whole transaction, and a probe queued
-    /// behind a long one reads as a ledger that does not answer.
     probe: Mutex<Option<Client>>,
 }
 
@@ -73,8 +61,6 @@ fn db(e: impl std::fmt::Display) -> KnowledgeError {
 }
 
 impl PgLedger {
-    /// Connect and apply pending migrations. The schema is whatever the
-    /// connection's `search_path` selects (e.g. `?options=-csearch_path%3Dx`).
     pub async fn connect(url: &str) -> Result<Self> {
         let mut client = open(url).await?;
         migrate(&mut client).await?;
@@ -85,8 +71,6 @@ impl PgLedger {
         })
     }
 
-    /// The client, reopened first if the server or network closed it
-    /// (for example after a long idle period).
     async fn client(&self) -> Result<tokio::sync::MutexGuard<'_, Client>> {
         let mut c = self.client.lock().await;
         if c.is_closed() {
@@ -277,7 +261,6 @@ async fn load_facts<C: GenericClient>(c: &C, corpus: &str, ids: &[String]) -> Re
             f.evidence.push(evidence_row(&r));
         }
     }
-    // Preserve the caller's order.
     Ok(ids.iter().filter_map(|id| facts.remove(id)).collect())
 }
 
@@ -341,7 +324,6 @@ async fn enqueue_tx<C: GenericClient>(
     }
     let kinds: Vec<&str> = jobs.iter().map(|j| j.kind.as_str()).collect();
     let targets: Vec<&str> = jobs.iter().map(|j| j.target.as_str()).collect();
-    // One statement; ids follow the input order, as they did row by row.
     c.execute(
         "INSERT INTO knowledge_jobs (corpus, kind, target, state, attempts, max_attempts, next_attempt_at)
          SELECT $1, j.kind, j.target, 'pending', 0, $4, $5
@@ -407,7 +389,6 @@ async fn insert_evidence<C: GenericClient>(c: &C, e: &Evidence) -> Result<()> {
     Ok(())
 }
 
-/// `a | b | c` from the query's alphanumeric tokens, safe for `to_tsquery`.
 fn tsquery(query: &str) -> String {
     let mut seen = BTreeSet::new();
     keep_store::lexical::tokenize(query)
@@ -831,9 +812,6 @@ impl Ledger for PgLedger {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
         let corpus = cs.corpus.as_str();
-        // Holding a share lock on the cited episodes makes a concurrent
-        // purge or replacement wait for this transaction, then delete what
-        // it wrote. Content hashes catch a replacement that already ran.
         let mut ids: Vec<&str> = vec![cs.episode_id.as_str()];
         ids.extend(cs.episodes.iter().map(|(id, _)| id.as_str()));
         let found: BTreeMap<String, String> = tx
@@ -1019,7 +997,6 @@ impl Ledger for PgLedger {
             return Ok(Vec::new());
         }
         let c = self.client().await?;
-        // Chunks win over facts for a shared id, as in `projection`.
         let mut found: BTreeMap<String, Projection> = BTreeMap::new();
         for r in c
             .query(
@@ -1276,8 +1253,6 @@ impl Ledger for PgLedger {
     }
 
     async fn prune_jobs(&self, state: JobState, before: Time, limit: usize) -> Result<usize> {
-        // The state is a literal so the planner walks the partial index
-        // `knowledge_jobs_finished` oldest first and stops at the limit.
         let sql = match state {
             JobState::Succeeded => PRUNE_SUCCEEDED,
             JobState::Failed => PRUNE_FAILED,
@@ -1453,7 +1428,6 @@ impl Ledger for PgLedger {
         body: &str,
     ) -> Result<bool> {
         let c = self.client().await?;
-        // Only cache if the generation is still current, atomically.
         let n = c
             .execute(
                 "INSERT INTO knowledge_index_cache (corpus, partition_label, generation, body)
@@ -1501,9 +1475,6 @@ impl Ledger for PgLedger {
         }
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
-        // Share-lock the chunks so a purge running meanwhile either waits
-        // for this insert and then deletes the rows, or has already removed
-        // the chunks and nothing is stored.
         let live: BTreeMap<String, String> = tx
             .query(
                 "SELECT id, source_id FROM knowledge_chunks WHERE corpus = $1 AND id = ANY($2)
@@ -1521,7 +1492,6 @@ impl Ledger for PgLedger {
             .iter()
             .map(|r| (r.get(0), r.get(1)))
             .collect();
-        // One statement per 256 rows rather than a round trip per vector.
         let rows: Vec<(&StoredVector, &String)> = vectors
             .iter()
             .filter_map(|v| live.get(&v.point_id).map(|s| (v, s)))
@@ -1613,7 +1583,6 @@ impl Ledger for PgLedger {
         }
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
-        // Locked in id order so concurrent batches cannot deadlock.
         let found: BTreeMap<String, String> = tx
             .query(
                 "SELECT id, partition_label FROM knowledge_sources
@@ -1696,7 +1665,6 @@ impl Ledger for PgLedger {
     }
 }
 
-/// Re-splice the version chains that deleted facts had changed.
 async fn splice_dead(tx: &Transaction<'_>, corpus: &str, dead: &BTreeSet<String>) -> Result<()> {
     let dead_vec: Vec<String> = dead.iter().cloned().collect();
     let affected: Vec<String> = tx
@@ -1724,7 +1692,6 @@ async fn splice_dead(tx: &Transaction<'_>, corpus: &str, dead: &BTreeSet<String>
     Ok(())
 }
 
-/// Delete entities no fact mentions any more, across the corpus.
 async fn sweep_entities(tx: &Transaction<'_>, corpus: &str) -> Result<()> {
     tx.execute(
         "DELETE FROM knowledge_entities en WHERE en.corpus = $1 AND NOT EXISTS (
@@ -1737,10 +1704,6 @@ async fn sweep_entities(tx: &Transaction<'_>, corpus: &str) -> Result<()> {
     Ok(())
 }
 
-/// Forget whole sources, given in `order` and locked, with `partitions`
-/// mapping each to its partition. One pass for the batch, with the reports
-/// and journal entries purging them one by one in `order` would give: a fact
-/// stated by several of them is deleted by the last and kept by the others.
 async fn purge_sources_tx(
     tx: &Transaction<'_>,
     corpus: &str,
@@ -1814,7 +1777,6 @@ async fn purge_sources_tx(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    // Cascades to episodes, chunks and their evidence.
     tx.execute(
         "DELETE FROM knowledge_sources WHERE corpus = $1 AND id = ANY($2)",
         &[&corpus, &order],
@@ -1906,7 +1868,6 @@ async fn purge_sources_tx(
         .iter()
         .map(|id| reports[id.as_str()].facts_deleted)
         .collect();
-    // One statement; entries follow `order`, as they would one by one.
     tx.execute(
         "INSERT INTO knowledge_erasure_journal
          (corpus_digest, target_kind, target_digest, erased_at, episodes, chunks, facts)
@@ -1936,10 +1897,6 @@ async fn purge_sources_tx(
         .collect())
 }
 
-/// Delete episodes of `src` (with `None`, the whole source) and everything
-/// derived only from them, inside `tx`. With `forget` the source's stored
-/// vectors go at once; otherwise removed chunks' vectors wait out the grace
-/// period.
 async fn purge_tx(
     tx: &Transaction<'_>,
     corpus: &str,
@@ -1992,7 +1949,6 @@ async fn purge_tx(
         .map(|r| r.get(0))
         .collect();
     if only.is_some() {
-        // Cascades to the episodes' chunks and evidence.
         tx.execute(
             "DELETE FROM knowledge_episodes WHERE corpus = $1 AND id = ANY($2)",
             &[&corpus, &episode_ids],
@@ -2000,7 +1956,6 @@ async fn purge_tx(
         .await
         .map_err(db)?;
     } else {
-        // Cascades to episodes, chunks and their evidence.
         tx.execute(
             "DELETE FROM knowledge_sources WHERE corpus = $1 AND id = $2",
             &[&corpus, &src.id],
@@ -2055,8 +2010,6 @@ async fn purge_tx(
     report.point_ids.extend(dead.iter().cloned());
 
     splice_dead(tx, corpus, &dead).await?;
-    // Aliases are recorded per source, not per episode: they stay while
-    // any episode of the source does.
     tx.execute(
         "DELETE FROM knowledge_entity_aliases WHERE corpus = $1 AND source_id = $2
            AND NOT EXISTS (SELECT 1 FROM knowledge_episodes

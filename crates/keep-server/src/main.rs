@@ -13,11 +13,9 @@ use keep_server::{HttpBackend, KeepService, ScopeDefaults, http, tls};
 async fn main() -> anyhow::Result<()> {
     let matches = Cli::command().get_matches();
     let cli = Cli::from_arg_matches(&matches)?;
-    // Logs go to stderr only: in MCP mode stdout carries the protocol.
     match cli.command {
         Command::Mcp(args) if args.server.is_some() => {
             let url = args.server.as_deref().unwrap_or_default();
-            // Only scope flags given explicitly override the daemon's defaults.
             let explicit = |id: &str| {
                 matches!(
                     matches.value_source(id),
@@ -70,7 +68,6 @@ async fn main() -> anyhow::Result<()> {
                 (Some(cert), Some(key)) => Some(tls::server_config(cert, key)?),
                 _ => None,
             };
-            // Fail before opening storage.
             check_bind(
                 &args.bind,
                 !auth.is_open(),

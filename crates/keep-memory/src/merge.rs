@@ -1,20 +1,3 @@
-//! Disjoint-entry merge for stale text edits.
-//!
-//! A client that edited revision `base` while someone else saved `theirs`
-//! gets a version conflict under plain compare-and-swap. When the two sides
-//! touched different entries, the edit can be replayed safely instead:
-//!
-//! 1. apply the client's edit to `base` and align the result with `base`'s
-//!    entries, which says which base entries the client changed, removed, or
-//!    inserted new entries after;
-//! 2. compare `theirs` with `base` by entry id the same way;
-//! 3. if no base entry (or insertion point) is touched by both sides, start
-//!    from `theirs` and apply the client's changes entry by entry.
-//!
-//! Anything else is a [`MemoryError::MergeConflict`] naming the entries, and
-//! nothing is written. The merged text then goes through the normal write
-//! path, so limits, permissions and lineage rules all still apply.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
@@ -24,20 +7,16 @@ use crate::codec::{self, EntryMode};
 use crate::error::{MemoryError, Result};
 use crate::model::Entry;
 
-/// Where an inserted entry goes: after a base entry, or at the start.
 const START: &str = "";
 
 #[derive(Default)]
 struct Changes {
-    /// Base entry ids whose text changed, with the new text.
     modified: BTreeMap<String, String>,
     removed: BTreeSet<String>,
-    /// Texts inserted after each anchor, in order.
     inserted: BTreeMap<String, Vec<String>>,
 }
 
 impl Changes {
-    /// Every base id this side depends on staying as it was.
     fn touched(&self) -> BTreeSet<&str> {
         self.modified
             .keys()
@@ -79,8 +58,6 @@ fn diff(base: &[Entry], side: &[(String, String)]) -> Changes {
     c
 }
 
-/// Merge `ours_text` (the client's edit of `base`) onto `theirs`. Returns the
-/// merged visible text.
 pub fn merge_text(
     base: &[Entry],
     ours_text: &str,
@@ -148,8 +125,6 @@ pub fn merge_text(
         emit_inserts(id, &mut out);
     }
     let merged = codec::render(out.iter().map(String::as_str));
-    // Entries need not end in a newline (the last one of a file, say); if
-    // joining moved a boundary, the result is not a clean replay.
     if codec::render(
         codec::parse(&merged, mode)
             .iter()

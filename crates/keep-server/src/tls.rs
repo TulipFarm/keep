@@ -1,5 +1,3 @@
-//! HTTPS for `keep serve`: rustls with the ring provider, from PEM files.
-
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -15,10 +13,8 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
-/// How long a client gets to finish the handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A server configuration from a PEM certificate chain and private key.
 pub fn server_config(cert: &Path, key: &Path) -> anyhow::Result<Arc<ServerConfig>> {
     let certs = CertificateDer::pem_file_iter(cert)
         .and_then(|it| it.collect::<Result<Vec<_>, _>>())
@@ -40,8 +36,6 @@ pub fn server_config(cert: &Path, key: &Path) -> anyhow::Result<Arc<ServerConfig
     Ok(Arc::new(config))
 }
 
-/// Accepts TCP connections and completes TLS handshakes in their own tasks,
-/// so one slow client cannot hold up the others.
 pub struct TlsListener {
     ready: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
     local: SocketAddr,
@@ -58,14 +52,12 @@ impl TlsListener {
                 let (stream, addr) = match tcp.accept().await {
                     Ok(c) => c,
                     Err(_) => {
-                        // Usually out of file descriptors; back off briefly.
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
                     }
                 };
                 let (tls, tx) = (tls.clone(), tx.clone());
                 tokio::spawn(async move {
-                    // A failed or slow handshake just drops the connection.
                     if let Ok(Ok(s)) =
                         tokio::time::timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await
                     {
@@ -95,7 +87,6 @@ impl axum::serve::Listener for TlsListener {
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         match self.ready.recv().await {
             Some(c) => c,
-            // The acceptor task never drops its sender while running.
             None => std::future::pending().await,
         }
     }

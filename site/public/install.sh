@@ -1,13 +1,4 @@
 #!/bin/sh
-# Keep installer. Usage:
-#   curl -fsSL https://keep.tulipfarm.ai/install.sh | sh
-#   curl -fsSL https://keep.tulipfarm.ai/install.sh | sh -s -- --db vector --yes
-#   KEEP_API_TOKEN=... curl -fsSL https://keep.tulipfarm.ai/install.sh | sh -s -- --server https://keep.example.com --yes
-# Flags:
-#   --db memory|vector|qdrant|external   --port PORT   --server URL   --server-ca PATH
-#   --postgres-url URL   --qdrant-url URL   --postgres-ca PATH   --qdrant-ca PATH
-#   --user NAME   --agents claude,codex,copilot,opencode   --no-agents
-#   --no-service   --skip-build   --yes   --dry-run
 set -eu
 
 REPO="https://github.com/TulipFarm/keep"
@@ -47,19 +38,19 @@ say() { printf '\n==> %s\n' "$*"; }
 run() { if [ "$DRY" = 1 ]; then printf '[dry-run] %s\n' "$*"; else "$@"; fi; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
-ask() { # ask "question" default -> echoes answer
+ask() {
   if [ "$YES" = 1 ] || [ ! -r /dev/tty ]; then echo "$2"; return; fi
   printf '%s ' "$1" >/dev/tty
   read -r a </dev/tty || a=""
   echo "${a:-$2}"
 }
 
-agent_wanted() { # returns 0 if agent $1 is in AGENTS_LIST (or list is empty)
+agent_wanted() {
   [ -z "$AGENTS_LIST" ] && return 0
   case ",$AGENTS_LIST," in *",$1,"*) return 0 ;; *) return 1 ;; esac
 }
 
-port_free() { # returns 0 if 127.0.0.1:$1 is available
+port_free() {
   p="$1"
   if have python3; then
     python3 - "$p" <<'P' >/dev/null 2>&1
@@ -88,7 +79,7 @@ P
   return 0
 }
 
-find_free_port() { # find_free_port <start> -> echoes first free port
+find_free_port() {
   p="$1"
   end=$((p + 50))
   while [ "$p" -le "$end" ]; do
@@ -107,7 +98,6 @@ if [ -n "$REMOTE_URL" ]; then
   URL="$REMOTE_URL"
 fi
 
-# 1. Pick the database (local mode only)
 if [ "$REMOTE" = 0 ]; then
   if [ -z "$DB" ]; then
     printf '\nWhere should Keep store memory?\n' >&2
@@ -133,7 +123,6 @@ if [ "$REMOTE" = 0 ]; then
   fi
 fi
 
-# 2. Install the binary
 if ! have cargo && [ -x "$HOME/.cargo/bin/cargo" ]; then PATH="$HOME/.cargo/bin:$PATH"; fi
 KEEP_BIN=""
 if [ "$SKIP_BUILD" = 1 ]; then
@@ -158,11 +147,9 @@ else
   say "Using existing keep binary: $KEEP_BIN"
 fi
 
-# 3. Database and ports (local mode only)
 run mkdir -p "$HOME_DIR"
 STORAGE=in-memory ; PG_URL="" ; QD_URL="" ; PG_PORT="" ; QD_PORT="" ; KEEP_PORT="$START_PORT"
 if [ "$REMOTE" = 0 ]; then
-  # Pick Keep HTTP port: reuse our existing running Keep port if present, else pick the first free port.
   EXISTING_PORT=""
   if [ -f "$HOME_DIR/env" ]; then
     EXISTING_BIND="$(sed -n 's/^KEEP_BIND=//p' "$HOME_DIR/env" | head -1)"
@@ -184,7 +171,6 @@ if [ "$REMOTE" = 0 ]; then
     run sh -c "curl -fsSL '$RAW/compose.yaml' -o '$HOME_DIR/compose.yaml'"
     profile=postgres-vector; [ "$DB" = qdrant ] && profile=postgres-qdrant
 
-    # Reuse ports if keep-db is already running, else pick free ports.
     PG_PORT=""
     if [ "$DRY" != 1 ] && [ -f "$HOME_DIR/compose.yaml" ]; then
       pg_pub="$(docker compose -p keep-db -f "$HOME_DIR/compose.yaml" port postgres 5432 2>/dev/null | head -1 || true)"
@@ -207,7 +193,6 @@ if [ "$REMOTE" = 0 ]; then
       fi
     fi
 
-    # Patch downloaded compose.yaml if it still has fixed ports, then pass KEEP_PG_PORT/KEEP_QDRANT_PORT.
     if [ "$DRY" != 1 ] && [ -f "$HOME_DIR/compose.yaml" ]; then
       sed -i.bak \
         -e 's/127\.0\.0\.1:15433:5432/127.0.0.1:${KEEP_PG_PORT:-15433}:5432/g' \
@@ -228,7 +213,6 @@ if [ "$REMOTE" = 0 ]; then
   fi
 fi
 
-# 4. Settings, token, background service, and inspect helper
 if [ -z "$USER_ID" ]; then
   USER_ID="$(printf '%s' "${USER:-me}" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-64)"
 fi
@@ -432,7 +416,6 @@ S
   fi
   write_inspect_script
 
-  # Install OS background service so Keep starts automatically on login and restarts on crash.
   if [ "$INSTALL_SERVICE" = 1 ]; then
     if [ "$OS" = Darwin ] && have launchctl; then
       PLIST="$HOME/Library/LaunchAgents/ai.tulipfarm.keep.plist"
@@ -515,7 +498,6 @@ UN
   fi
 fi
 
-# 5. Connect coding agents (personal scope: no --project)
 MCP_ARGS="--user $USER_ID mcp --server $URL"
 connect_claude() {
   have claude || return 1

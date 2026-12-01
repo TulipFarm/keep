@@ -1,20 +1,3 @@
-//! Entry identity alignment.
-//!
-//! When a file is rewritten as Markdown, the new text is parsed into blocks
-//! and each block is matched to an entry of the previous revision so that
-//! identities, annotations and lineage survive ordinary edits:
-//!
-//! 1. a block whose exact text belongs to exactly one unmatched old entry
-//!    keeps that entry's identity;
-//! 2. otherwise a block whose structural key (heading line or first bullet
-//!    line) is unique among both sides keeps that identity;
-//! 3. otherwise, between two matched neighbours, a single unmatched old entry
-//!    and a single unmatched new block of the same kind are paired.
-//!
-//! Everything else becomes a new entry. A new entry inherits the protected
-//! dependencies of every entry removed in the same edit, so rewriting text
-//! can never strip lineage that restricts who may read it.
-
 use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
@@ -25,20 +8,16 @@ use crate::model::{Annotation, Entry, Lineage};
 pub struct AlignCtx<'a> {
     pub now: DateTime<Utc>,
     pub actor: &'a str,
-    /// Produces fresh entry ids.
     pub next_id: &'a mut dyn FnMut() -> String,
-    /// Dependencies attached to every entry written by this operation.
     pub dependencies: &'a BTreeSet<String>,
 }
 
-/// Parse `text` and align the resulting blocks with `old` entries.
 pub fn align(old: &[Entry], text: &str, mode: EntryMode, cx: AlignCtx<'_>) -> Vec<Entry> {
     let blocks = codec::parse(text, mode);
     let frag = |b: &Block| &text[b.start..b.end];
     let mut matched_old: Vec<Option<usize>> = vec![None; old.len()];
     let mut matched_new: Vec<Option<usize>> = vec![None; blocks.len()];
 
-    // 1. Unique exact text.
     let mut old_by_text: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, e) in old.iter().enumerate() {
         old_by_text.entry(e.text.as_str()).or_default().push(i);
@@ -55,7 +34,6 @@ pub fn align(old: &[Entry], text: &str, mode: EntryMode, cx: AlignCtx<'_>) -> Ve
             matched_new[*j] = Some(*i);
         }
     }
-    // Repeated identical fragments pair up in order.
     for (t, js) in &new_by_text {
         if let Some(is) = old_by_text.get(t)
             && js.len() > 1
@@ -70,7 +48,6 @@ pub fn align(old: &[Entry], text: &str, mode: EntryMode, cx: AlignCtx<'_>) -> Ve
         }
     }
 
-    // 2. Unique structural key among unmatched entries.
     let mut old_by_key: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, e) in old.iter().enumerate() {
         if matched_old[i].is_none()
@@ -96,7 +73,6 @@ pub fn align(old: &[Entry], text: &str, mode: EntryMode, cx: AlignCtx<'_>) -> Ve
         }
     }
 
-    // 3. Single-candidate gaps between monotonic anchors.
     let pairs: Vec<(usize, usize)> = matched_new
         .iter()
         .enumerate()
@@ -125,7 +101,6 @@ pub fn align(old: &[Entry], text: &str, mode: EntryMode, cx: AlignCtx<'_>) -> Ve
             matched_new[*j] = Some(*i);
         }
     }
-    // A single leftover on each side is the same entry, wherever it moved.
     let free_old: Vec<usize> = (0..old.len())
         .filter(|i| matched_old[*i].is_none())
         .collect();
@@ -139,7 +114,6 @@ pub fn align(old: &[Entry], text: &str, mode: EntryMode, cx: AlignCtx<'_>) -> Ve
         matched_new[*j] = Some(*i);
     }
 
-    // Lineage of removed entries flows to every new entry.
     let mut inherited: BTreeSet<String> = cx.dependencies.clone();
     for (i, e) in old.iter().enumerate() {
         if matched_old[i].is_none() {
@@ -183,9 +157,6 @@ pub fn align(old: &[Entry], text: &str, mode: EntryMode, cx: AlignCtx<'_>) -> Ve
     out
 }
 
-/// The longest subsequence of `(old, new)` pairs (already sorted by `new`)
-/// whose `old` indices increase. Files hold at most a few hundred entries,
-/// so the quadratic version is fine.
 fn longest_increasing(pairs: &[(usize, usize)]) -> Vec<(usize, usize)> {
     if pairs.is_empty() {
         return Vec::new();
@@ -213,7 +184,6 @@ fn longest_increasing(pairs: &[(usize, usize)]) -> Vec<(usize, usize)> {
 }
 
 fn entry_key(e: &Entry, mode: EntryMode) -> Option<String> {
-    // Re-derive the key from the stored fragment so it matches `parse`.
     codec::parse(&e.text, mode)
         .first()
         .and_then(|b| b.key.clone())
@@ -251,7 +221,6 @@ mod tests {
         assert_eq!(v1.len(), 4);
         assert_eq!(v1[1].kind, EntryKind::Section);
 
-        // Edit B's body, move C before A.
         let v2 = run(
             &v1,
             "intro\n# C\nthree\n# A\none\n# B\ntwo, edited\n",
@@ -269,7 +238,6 @@ mod tests {
             ]
         );
 
-        // Rename a heading and change its body: still paired by position.
         let v3 = run(
             &v2,
             "intro\n# C\nthree\n# A2\nuno\n# B\ntwo, edited\n",
@@ -293,7 +261,6 @@ mod tests {
             &mut n,
         );
         assert!(v1[0].lineage.dependencies.contains("source:restricted"));
-        // Replace everything with unrelated text: the new entry inherits it.
         let v2 = run(&v1, "fresh\n\n# Other\nunrelated\n", &[], &mut n);
         assert!(
             v2.iter()

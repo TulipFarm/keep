@@ -1,10 +1,3 @@
-//! Local ONNX cross-encoder reranking through `fastembed`, so Knowledge
-//! search can reorder its fused candidates without a paid API.
-//!
-//! Model files are fetched and verified exactly like the local embedding
-//! model ([`crate::local_embed`]): a pinned commit, pinned SHA-256 digests
-//! and a disk cache. Nothing is downloaded unless a reranker is loaded.
-
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,24 +15,17 @@ use crate::rerank::Reranker;
 
 #[derive(Clone, Debug)]
 pub struct LocalRerankConfig {
-    /// Hugging Face repository, e.g. `cross-encoder/ms-marco-MiniLM-L6-v2`.
     pub repo: String,
-    /// Full commit hash; branch names are rejected.
     pub revision: String,
-    /// `sha256:<hex>` for each entry of [`crate::local_embed::MODEL_FILES`].
     pub sha256: Vec<String>,
-    /// Query and passage tokens per pair; longer pairs are truncated.
     pub max_length: usize,
     pub cache_dir: PathBuf,
     pub device: LocalDevice,
     pub intra_threads: Option<usize>,
     pub sessions: Option<usize>,
-    /// See [`crate::local_embed::LocalEmbedConfig::allow_spinning`].
     pub allow_spinning: bool,
 }
 
-/// The default local cross-encoder: 22M parameters, trained on MS MARCO
-/// passage ranking.
 pub const MS_MARCO_MINILM_L6_V2_REPO: &str = "cross-encoder/ms-marco-MiniLM-L6-v2";
 pub const MS_MARCO_MINILM_L6_V2_REVISION: &str = "233902d25c440f23af6f7d6e94d2946bac0bee0a";
 const MS_MARCO_MINILM_L6_V2_SHA256: [&str; 5] = [
@@ -51,8 +37,6 @@ const MS_MARCO_MINILM_L6_V2_SHA256: [&str; 5] = [
 ];
 
 impl LocalRerankConfig {
-    /// `cross-encoder/ms-marco-MiniLM-L6-v2` at a pinned commit with pinned
-    /// file digests, cached under `cache_dir`.
     pub fn ms_marco_minilm_l6_v2(cache_dir: PathBuf) -> Self {
         Self {
             repo: MS_MARCO_MINILM_L6_V2_REPO.into(),
@@ -70,9 +54,6 @@ impl LocalRerankConfig {
         }
     }
 
-    /// Apply `KEEP_ONNX_DEVICE`, `KEEP_ONNX_THREADS` and
-    /// `KEEP_ONNX_SESSIONS`, as for local embeddings. None of them changes
-    /// which model runs.
     pub fn with_env_overrides(mut self) -> Result<Self, ProviderError> {
         let e = crate::local_embed::LocalEmbedConfig {
             device: self.device,
@@ -104,10 +85,6 @@ impl LocalRerankConfig {
     }
 }
 
-/// Scores each query and passage pair in its own model run, so a score
-/// depends only on the pair and the model, never on which other pairs
-/// shared the call. Parallelism comes from several sessions taking pairs
-/// from a shared queue.
 pub struct LocalReranker {
     sessions: Vec<Arc<Mutex<TextRerank>>>,
     next_session: AtomicUsize,
@@ -115,7 +92,6 @@ pub struct LocalReranker {
 }
 
 impl LocalReranker {
-    /// Fetch (if needed), verify and load the pinned model.
     pub async fn load(config: LocalRerankConfig) -> Result<Self, ProviderError> {
         let mut files = ensure_pinned(
             &config.repo,
@@ -251,8 +227,6 @@ mod tests {
         ));
     }
 
-    /// Run with `KEEP_MODEL_CACHE=<dir holding the model> cargo test -p
-    /// keep-providers --features local-embeddings`; never downloads.
     #[tokio::test]
     async fn scores_relevant_passages_higher_and_independently_of_grouping() {
         let Some(cache) = std::env::var_os("KEEP_MODEL_CACHE").map(PathBuf::from) else {

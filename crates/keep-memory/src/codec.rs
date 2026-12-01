@@ -1,29 +1,11 @@
-//! Lossless Markdown codec.
-//!
-//! A file's visible Markdown is cut into contiguous blocks that cover every
-//! byte exactly once. Blocks become entries; rendering concatenates their
-//! fragments, so `render(parse(text)) == text` byte for byte for any admitted
-//! input. Nothing is normalised: line endings, trailing spaces, blank lines,
-//! front matter, HTML and unsupported syntax all stay as they were.
-//!
-//! The parser understands only what it needs for stable identities:
-//! ATX headings (`#` to `######`) outside fenced code, a leading `---` front
-//! matter block and, when a file opts in, top-level list items. Everything
-//! else is carried as opaque text inside the surrounding block.
-
 use serde::{Deserialize, Serialize};
 
-/// How finely a file is split into entries.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryMode {
-    /// The whole file is one opaque entry (the raw-text baseline).
     Raw,
-    /// One entry per heading section; text before the first heading and
-    /// front matter are opaque entries. The default.
     #[default]
     Sections,
-    /// Sections, plus one entry per top-level list item.
     SectionsAndBullets,
 }
 
@@ -35,18 +17,14 @@ pub enum EntryKind {
     Opaque,
 }
 
-/// A contiguous byte range of the source text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
     pub kind: EntryKind,
     pub start: usize,
     pub end: usize,
-    /// A structural key used for alignment: the heading line for sections,
-    /// the first line for bullets.
     pub key: Option<String>,
 }
 
-/// Why text cannot be admitted.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum TextError {
     #[error("text is not valid UTF-8")]
@@ -55,7 +33,6 @@ pub enum TextError {
     Nul,
 }
 
-/// Admit raw bytes as Markdown text without altering them.
 pub fn admit_bytes(bytes: &[u8]) -> Result<&str, TextError> {
     let text = std::str::from_utf8(bytes).map_err(|_| TextError::InvalidUtf8)?;
     admit(text)?;
@@ -69,7 +46,6 @@ pub fn admit(text: &str) -> Result<(), TextError> {
     Ok(())
 }
 
-/// Lines with their terminators, plus byte offsets.
 fn lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
     let mut offset = 0;
     text.split_inclusive('\n').map(move |line| {
@@ -84,7 +60,6 @@ fn strip_eol(line: &str) -> &str {
     line.strip_suffix('\r').unwrap_or(line)
 }
 
-/// Up to three leading spaces are allowed before block markers.
 fn after_indent(line: &str) -> Option<&str> {
     let spaces = line.bytes().take_while(|b| *b == b' ').count();
     (spaces <= 3).then(|| &line[spaces..])
@@ -102,14 +77,12 @@ pub(crate) fn heading_level(line: &str) -> Option<usize> {
     }
 }
 
-/// Tracks fenced code so markers inside code are ignored.
 #[derive(Default)]
 struct Fence {
     open: Option<(u8, usize)>,
 }
 
 impl Fence {
-    /// Feed a line; returns true if the line is inside (or delimits) a fence.
     fn feed(&mut self, line: &str) -> bool {
         let body = after_indent(strip_eol(line));
         let marker = body.and_then(|b| {
@@ -170,7 +143,6 @@ fn list_marker(line: &str) -> bool {
     }
 }
 
-/// Split `text` into blocks that cover it exactly.
 pub fn parse(text: &str, mode: EntryMode) -> Vec<Block> {
     if text.is_empty() {
         return Vec::new();
@@ -234,8 +206,6 @@ fn section_or_opaque(start: usize, end: usize, key: Option<String>) -> Block {
     }
 }
 
-/// Split one section or opaque block into its lead-in, top-level list items
-/// and any trailing text.
 fn split_bullets(text: &str, block: Block) -> Vec<Block> {
     if block.key.as_deref() == Some("front-matter") {
         return vec![block];
@@ -245,14 +215,12 @@ fn split_bullets(text: &str, block: Block) -> Vec<Block> {
     let mut seg_start = block.start;
     let mut seg_kind = block.kind;
     let mut seg_key = block.key.clone();
-    // Whether the current segment is a list item still accepting
-    // continuation lines.
     let mut in_item = false;
     let mut fence = Fence::default();
     for (i, (rel, line)) in lines(body).enumerate() {
         let at = block.start + rel;
         if i == 0 && block.kind == EntryKind::Section {
-            continue; // the heading line itself
+            continue;
         }
         let inside_fence = fence.open.is_some();
         let opens_fence = fence.feed(line) && !inside_fence;
@@ -262,7 +230,7 @@ fn split_bullets(text: &str, block: Block) -> Vec<Block> {
         let blank = strip_eol(line).trim().is_empty();
         let indented = line.starts_with(' ') || line.starts_with('\t');
         if in_item && (blank || indented) {
-            continue; // continuation of the item, including indented code
+            continue;
         }
         if !opens_fence && list_marker(line) {
             push(&mut out, seg_start, at, seg_kind, seg_key.take());
@@ -292,15 +260,10 @@ fn push(out: &mut Vec<Block>, start: usize, end: usize, kind: EntryKind, key: Op
     }
 }
 
-/// Render fragments back to text. Exists so callers never reconstruct text
-/// any other way.
 pub fn render<'a>(fragments: impl IntoIterator<Item = &'a str>) -> String {
     fragments.into_iter().collect()
 }
 
-/// Paragraph-sized units inside a block, used for excerpts: runs of
-/// non-blank lines together with the blank lines that follow them. Fenced
-/// code stays in one unit.
 pub fn paragraph_units(text: &str) -> Vec<(usize, usize)> {
     let mut units = Vec::new();
     let mut start = 0;
@@ -311,7 +274,6 @@ pub fn paragraph_units(text: &str) -> Vec<(usize, usize)> {
         let fenced = fence.feed(line);
         let blank = strip_eol(line).trim().is_empty();
         if !fenced_before && !fenced && !blank && seen_text && at > start {
-            // A new paragraph begins after a blank line.
             let prev_blank = text[..at]
                 .strip_suffix('\n')
                 .map(|p| {

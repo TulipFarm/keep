@@ -1,9 +1,3 @@
-//! An optional cap on Knowledge evidence per caller over a rolling window.
-//!
-//! Each `knowledge_search` and `knowledge_fetch` reserves its allowance
-//! before it runs and is charged what it returned. A call's allowance is cut
-//! to what is left; with nothing left it fails with `budget_exceeded`.
-
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -12,15 +6,15 @@ use serde_json::json;
 
 use crate::error::{ApiError, ErrorCode};
 
-/// More callers than this triggers a sweep of idle ones.
 const SWEEP_AT: usize = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum BudgetPer {
-    /// One budget per bearer token (or per process without HTTP tokens).
+    #[value(help = "One budget per bearer token (or per process without HTTP tokens).")]
     Token,
-    /// One budget per session: per `keep mcp` process, or per value of the
-    /// `x-keep-session` header for HTTP clients.
+    #[value(
+        help = "One budget per session: per `keep mcp` process, or per value of the `x-keep-session` header for HTTP clients."
+    )]
     Session,
 }
 
@@ -43,7 +37,6 @@ struct Charge {
     tokens: usize,
 }
 
-/// Tokens set aside for one call; settle it with what the call used.
 #[must_use]
 pub struct Reservation {
     caller: String,
@@ -64,7 +57,6 @@ impl EvidenceBudget {
         self.config
     }
 
-    /// Set aside up to `want` tokens for `caller`.
     pub fn reserve(&self, caller: &str, want: usize) -> Result<Reservation, ApiError> {
         self.reserve_at(caller, want, Instant::now())
     }
@@ -119,7 +111,6 @@ impl EvidenceBudget {
         })
     }
 
-    /// Charge what the call actually used, at most what it reserved.
     pub fn settle(&self, r: Reservation, used: usize) {
         let mut spent = self.spent.lock().expect("budget lock");
         if let Some(q) = spent.get_mut(&r.caller)
@@ -163,9 +154,7 @@ mod tests {
         b.settle(r, 40);
         let e = b.reserve_at("a", 1, t0).err().unwrap();
         assert_eq!(e.code, ErrorCode::BudgetExceeded);
-        // Other callers have their own budget.
         assert_eq!(b.reserve_at("b", 70, t0).unwrap().tokens, 70);
-        // The window rolls.
         let later = t0 + Duration::from_secs(61);
         assert_eq!(b.reserve_at("a", 70, later).unwrap().tokens, 70);
     }

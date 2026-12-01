@@ -1,20 +1,3 @@
-//! Path policy and category inference.
-//!
-//! Paths are rooted POSIX-style logical names ending in `.md`. On top of the
-//! shared [`MemoryPath`] checks this module rejects names that would not
-//! survive a round trip through common filesystems, and derives the default
-//! category and project from the conventional layout:
-//!
-//! | Path | Category |
-//! | --- | --- |
-//! | `/profile.md` | `you` |
-//! | `/you/<slug>.md` | `you` |
-//! | `/topics/<slug>.md` | `topics` |
-//! | `/areas/<slug>.md` | `areas` |
-//! | `/people/<slug>.md` | `people` |
-//! | `/projects/<uuid>/<name>.md` | `projects`, with the project id |
-//! | anything else | uncategorised ("Other") |
-
 use keep_core::memory::MemoryPath;
 
 use crate::error::{LimitKind, MemoryError, Result};
@@ -27,7 +10,6 @@ const WINDOWS_RESERVED: &[&str] = &[
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
-/// Validate a path for storage and portable export.
 pub fn validate_path(raw: &str) -> Result<MemoryPath> {
     if raw.len() > MAX_PATH_BYTES {
         return Err(MemoryError::Limit {
@@ -61,8 +43,6 @@ pub fn validate_path(raw: &str) -> Result<MemoryPath> {
     Ok(path)
 }
 
-/// The key used to detect collisions that would clash on case-insensitive
-/// filesystems.
 pub fn collision_key(path: &str) -> String {
     path.to_lowercase()
 }
@@ -83,8 +63,6 @@ pub fn validate_description(description: &str) -> Result<()> {
     Ok(())
 }
 
-/// Default category id and project id for a path. Errors if a `/projects/`
-/// path does not name a project UUID.
 pub fn infer(path: &MemoryPath) -> Result<(Option<String>, Option<String>)> {
     let segments: Vec<&str> = path.as_str()[1..].split('/').collect();
     let cat = |c: &str| Some(c.to_owned());
@@ -110,7 +88,6 @@ pub fn infer(path: &MemoryPath) -> Result<(Option<String>, Option<String>)> {
     })
 }
 
-/// A readable default display name from the file name.
 pub fn default_display_name(path: &MemoryPath) -> String {
     let name = path
         .as_str()

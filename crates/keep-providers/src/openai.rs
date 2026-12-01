@@ -1,15 +1,3 @@
-//! A client for OpenAI-compatible `/chat/completions` and `/embeddings`
-//! endpoints (vLLM, SGLang, llama.cpp server, hosted APIs and Azure OpenAI).
-//!
-//! Construction needs a [`DispatchPermit`] and every call is charged to a
-//! [`BudgetLedger`] before it is sent. On a failed call the worst-case
-//! reservation stays charged, because the provider may still bill for it.
-//!
-//! When a config pins `served_model`, every reply's `model` field must equal
-//! it. The first mismatch is fatal: the client refuses every later call
-//! without contacting the endpoint, so one wrong deployment cannot mix model
-//! versions into a run.
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,18 +12,12 @@ use crate::dispatch::DispatchPermit;
 use crate::embed::{EmbedResponse, Embedder};
 use crate::ratelimit::{RateLimiter, retry_after_ms};
 
-/// How request URLs are formed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ApiStyle {
-    /// `{base_url}/chat/completions`, with `model` in the body.
     #[default]
     Openai,
-    /// Azure OpenAI v1: `{origin}/openai/v1/chat/completions`, with the
-    /// deployment name as `model`. Needs no `api-version`.
     AzureV1,
-    /// Classic Azure OpenAI:
-    /// `{origin}/openai/deployments/{deployment}/chat/completions?api-version=...`.
     AzureDeployments,
 }
 
@@ -45,24 +27,17 @@ impl ApiStyle {
     }
 }
 
-/// Which header carries the API key.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AuthHeader {
-    /// `Authorization: Bearer <key>`.
     #[default]
     Bearer,
-    /// `api-key: <key>` (Azure OpenAI key authentication).
     ApiKey,
 }
 
 #[derive(Clone, Default)]
 pub struct OpenAiConfig {
-    /// For example `http://127.0.0.1:8000/v1`. For the Azure styles only the
-    /// scheme, host and port are used, so a resource endpoint with or without
-    /// a trailing `/openai/v1` works.
     pub base_url: String,
-    /// Never logged, printed or written to artifacts; `Debug` redacts it.
     pub api_key: Option<String>,
     pub model: String,
     pub revision: String,
@@ -70,20 +45,10 @@ pub struct OpenAiConfig {
     pub timeout: Duration,
     pub api_style: ApiStyle,
     pub auth_header: AuthHeader,
-    /// The `api-version` query parameter, if any.
     pub api_version: Option<String>,
-    /// The Azure deployment to call. Sent as `model` (v1) or in the path
-    /// (classic). `None` sends `model`.
     pub deployment: Option<String>,
-    /// The exact `model` every reply must report, e.g.
-    /// `gpt-4o-mini-2024-07-18`. `None` skips the check.
     pub served_model: Option<String>,
-    /// For reasoning models: sent as `reasoning_effort`, with the output
-    /// allowance sent as `max_completion_tokens` instead of `max_tokens`.
-    /// `temperature` is then sent only with effort `none`, the one setting
-    /// at which these models accept it.
     pub reasoning_effort: Option<String>,
-    /// Shared TPM/RPM pacing for every client on the same deployment.
     pub limiter: Option<Arc<RateLimiter>>,
 }
 
@@ -101,8 +66,6 @@ impl std::fmt::Debug for OpenAiConfig {
     }
 }
 
-/// Where a model was reached, safe to write into artifacts: the host but
-/// never the key or the full URL.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointInfo {
     pub api_style: ApiStyle,
@@ -117,8 +80,6 @@ pub struct EndpointInfo {
 }
 
 impl OpenAiConfig {
-    /// Read the endpoint and key from the named environment variables. The
-    /// key variable may be unset for local servers that need no key.
     pub fn from_env(
         base_url_env: &str,
         api_key_env: Option<&str>,
@@ -155,7 +116,6 @@ impl OpenAiConfig {
         })
     }
 
-    /// The URL for an API path such as `chat/completions`.
     pub fn url(&self, path: &str) -> Result<String, ProviderError> {
         let mut url = match self.api_style {
             ApiStyle::Openai => format!("{}/{path}", self.base_url.trim().trim_end_matches('/')),
@@ -181,7 +141,6 @@ impl OpenAiConfig {
         Ok(url)
     }
 
-    /// The `model` value to send in request bodies, if any.
     fn body_model(&self) -> Option<&str> {
         match self.api_style {
             ApiStyle::AzureDeployments => None,
@@ -189,7 +148,6 @@ impl OpenAiConfig {
         }
     }
 
-    /// The endpoint's host and pins, for artifacts.
     pub fn endpoint(&self) -> EndpointInfo {
         let host = reqwest::Url::parse(self.base_url.trim())
             .ok()
@@ -211,13 +169,11 @@ struct Http {
     client: reqwest::Client,
     ledger: Arc<BudgetLedger>,
     descriptor: ProviderDescriptor,
-    /// The first fatal error; once set, every call is refused unsent.
     halted: Mutex<Option<ProviderError>>,
 }
 
 impl Http {
     fn new(config: OpenAiConfig, ledger: Arc<BudgetLedger>) -> Result<Self, ProviderError> {
-        // Fail on a malformed endpoint before any call is reserved.
         config.url("chat/completions")?;
         let client = reqwest::Client::builder()
             .timeout(config.timeout)
@@ -247,7 +203,6 @@ impl Http {
         }
     }
 
-    /// Compare the reply's `model` with the pin. A mismatch halts the client.
     fn check_served(&self, served: Option<&str>) -> Result<(), ProviderError> {
         let Some(expected) = &self.config.served_model else {
             return Ok(());
@@ -377,13 +332,10 @@ impl ChatModel for OpenAiCompatibleChat {
             body["seed"] = json!(seed);
         }
         if let Some(l) = &self.http.config.limiter {
-            // Azure counts the prompt plus the whole output allowance.
             l.acquire(reservation.input_tokens() + u64::from(request.max_output_tokens))
                 .await;
         }
         let value = self.http.post("chat/completions", &body).await?;
-        // Settle first: a reply from the wrong model was still billed.
-        // Without reported usage, keep the worst case for output.
         let usage = parse_usage(
             &value,
             request.estimated_input_tokens,
@@ -412,10 +364,6 @@ impl ChatModel for OpenAiCompatibleChat {
     }
 }
 
-/// Input tokens to reserve for a prompt the caller counted as `estimated`.
-/// Chat framing adds a few tokens per message that a plain tokenizer count
-/// misses, so reserve 5% plus 16 tokens more and settle to the reported
-/// usage afterwards.
 pub fn reserved_input_tokens(estimated: u64) -> u64 {
     estimated + estimated.div_ceil(20) + 16
 }
@@ -523,8 +471,6 @@ mod tests {
     use crate::dispatch::DispatchPolicy;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// A one-shot HTTP server on loopback that returns a canned reply. No
-    /// external endpoint is contacted.
     async fn canned_server(status: &'static str, body: &'static str) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -566,8 +512,6 @@ mod tests {
 
     const SECRET: &str = "sk-test-secret-never-logged";
 
-    /// A loopback server that answers `replies.len()` requests in order and
-    /// hands back each raw request (request line, headers and body).
     async fn recording_server(
         replies: Vec<(&'static str, String)>,
     ) -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
@@ -579,7 +523,6 @@ mod tests {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut raw = Vec::new();
                 let mut buf = vec![0u8; 65536];
-                // Read until the headers and the declared body are in.
                 loop {
                     let n = socket.read(&mut buf).await.unwrap();
                     raw.extend_from_slice(&buf[..n]);
@@ -687,7 +630,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_429_reports_retry_after_and_pauses_the_shared_limiter() {
-        // The status line carries an extra header line for this test.
         let (origin, _rx) = recording_server(vec![(
             "429 Too Many Requests\r\nretry-after-ms: 1500",
             r#"{"error":{"code":"429"}}"#.into(),
@@ -739,7 +681,6 @@ mod tests {
     #[tokio::test]
     async fn budget_refusal_happens_before_any_network_call() {
         let ledger = Arc::new(BudgetLedger::new(BudgetCaps::default()));
-        // An unroutable address: the call must fail on budget, not transport.
         let chat =
             OpenAiCompatibleChat::new(config("http://192.0.2.1:9/v1".into()), &permit(), ledger)
                 .unwrap();
@@ -818,8 +759,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_wrong_served_model_halts_the_client_and_is_still_charged() {
-        // One reply only: a second request would hang, so the test also
-        // proves the halted client never sends again.
         let (origin, mut rx) =
             recording_server(vec![("200 OK", reply("gpt-4o-mini-2025-01-01"))]).await;
         let ledger = Arc::new(BudgetLedger::new(caps()));
@@ -884,7 +823,6 @@ mod tests {
         assert!(matches!(err, ProviderError::Http { status: 401, .. }));
         assert!(!err.to_string().contains(SECRET));
         assert!(!serde_json::to_string(&err).unwrap().contains(SECRET));
-        // A transport failure names neither the key nor the URL.
         let mut down = azure("http://127.0.0.1:1".into(), ApiStyle::AzureV1);
         down.timeout = Duration::from_secs(2);
         let ledger = Arc::new(BudgetLedger::new(caps()));

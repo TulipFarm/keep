@@ -1,9 +1,3 @@
-//! Keyed digests for idempotency receipts.
-//!
-//! Receipts store an HMAC-SHA256 of the canonical request instead of the
-//! request, so a receipt never holds memory text and cannot be used to
-//! confirm a guess about forgotten text without the server key.
-
 use sha2::{Digest, Sha256};
 
 const BLOCK: usize = 64;

@@ -1,5 +1,3 @@
-//! Deterministic offline chat models.
-
 use async_trait::async_trait;
 
 use crate::ProviderDescriptor;
@@ -8,9 +6,6 @@ use crate::tokenizer::{ApproxTokenizer, Tokenizer};
 
 type Responder = dyn Fn(&ChatRequest) -> Result<String, ProviderError> + Send + Sync;
 
-/// A chat model whose reply is computed by a pure function of the request.
-/// Usage is estimated with [`ApproxTokenizer`] and marked as not
-/// provider-reported.
 pub struct FnChat {
     descriptor: ProviderDescriptor,
     respond: Box<Responder>,
@@ -51,7 +46,6 @@ impl ChatModel for FnChat {
         let mut text = text;
         let mut finish = "stop";
         if output > u64::from(request.max_output_tokens) {
-            // Mirror a real server: cut the reply at the output allowance.
             let keep_chars = request.max_output_tokens as usize * 4;
             text = text.chars().take(keep_chars).collect();
             output = u64::from(request.max_output_tokens);

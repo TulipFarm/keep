@@ -1,6 +1,3 @@
-//! Keep's server: one [`KeepService`] over the Memory and Knowledge
-//! engines, served to coding agents over MCP (stdio) and a JSON HTTP API.
-
 pub mod api;
 pub mod auth;
 pub mod backend;

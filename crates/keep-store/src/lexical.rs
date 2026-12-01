@@ -1,11 +1,8 @@
-//! Plain BM25 over an in-memory corpus.
-
 use std::collections::{BTreeMap, HashMap};
 
 use crate::vector::ScoredId;
 
 pub trait LexicalIndex {
-    /// Tokenizer and scoring declaration recorded in artifacts.
     fn method(&self) -> String;
     fn search(&self, query: &str, k: usize) -> Vec<ScoredId>;
 }
@@ -22,8 +19,6 @@ impl Default for Bm25Params {
     }
 }
 
-/// Lower-cased alphanumeric terms; no stemming and no stop-word list, so the
-/// baseline stays plain and reproducible.
 pub fn tokenize(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())

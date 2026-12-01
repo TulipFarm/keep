@@ -70,7 +70,6 @@ async fn export_round_trips_byte_for_byte_and_previews_unchanged() {
         "{preview:#?}"
     );
 
-    // Exporting into a non-empty folder is refused rather than overwriting.
     assert!(matches!(
         export(&f.svc, TREE, &out, &opts).await,
         Err(MemoryError::InvalidRequest(_))
@@ -130,7 +129,6 @@ async fn instruction_files_are_refused_unless_marked() {
             .unwrap()
             .contains("\"instructionFile\": true")
     );
-    // The marker is stripped again on import.
     let preview = preview_import(&f.svc, TREE, &c).await.unwrap();
     assert_eq!(
         preview.count(|a| matches!(a, ImportAction::Unchanged { .. })),
@@ -149,7 +147,6 @@ async fn import_previews_changes_conflicts_and_rejections_then_applies_with_cas(
     };
     export(&f.svc, TREE, &out, &opts).await.unwrap();
 
-    // Folder edits.
     fs::write(
         out.join("profile.md"),
         "# Prompt essentials\nPrefers imperial units.\n",
@@ -165,7 +162,6 @@ async fn import_previews_changes_conflicts_and_rejections_then_applies_with_cas(
     std::os::unix::fs::symlink("/etc/hosts", out.join("topics/link.md")).unwrap();
     fs::remove_file(out.join("people/ana-lima.md")).unwrap();
 
-    // Meanwhile the cycling file changes in memory.
     let cycling = f
         .svc
         .view_by_path(TREE, "/topics/cycling.md")
@@ -237,7 +233,6 @@ async fn import_previews_changes_conflicts_and_rejections_then_applies_with_cas(
     assert!(profile_diff.contains("- Prefers metric units."));
     assert!(profile_diff.contains("+ Prefers imperial units."));
 
-    // A preview never writes.
     assert_eq!(
         f.svc
             .view_by_path(TREE, "/profile.md")
@@ -247,8 +242,6 @@ async fn import_previews_changes_conflicts_and_rejections_then_applies_with_cas(
         "# Prompt essentials\nPrefers metric units.\n"
     );
 
-    // The profile changes again after the preview: applying must not
-    // overwrite it.
     let profile = f.svc.view_by_path(TREE, "/profile.md").await.unwrap();
     f.svc
         .edit(
@@ -286,7 +279,6 @@ async fn import_previews_changes_conflicts_and_rejections_then_applies_with_cas(
             .text(),
         "Sold the bike.\n"
     );
-    // Nothing was deleted.
     assert!(
         f.svc
             .view_by_path(TREE, "/people/ana-lima.md")
@@ -305,7 +297,6 @@ async fn manifest_ids_detect_moves() {
         ..Default::default()
     };
     export(&f.svc, TREE, &out, &opts).await.unwrap();
-    // Move the file on disk and update the sidecar path as a tool would.
     fs::rename(out.join("topics/cycling.md"), out.join("topics/bikes.md")).unwrap();
     let manifest = fs::read_to_string(out.join(".memory/manifest.json"))
         .unwrap()

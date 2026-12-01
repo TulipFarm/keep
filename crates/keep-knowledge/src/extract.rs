@@ -1,13 +1,3 @@
-//! Fact extraction.
-//!
-//! Extractors propose [`Claim`]s from one episode. They are deliberately
-//! conservative: a claim must quote an exact span of the episode, name its
-//! subject (pronouns other than the speaker's "I" are not resolved), and use
-//! a known predicate. Anything else is dropped. The rule-based extractor is
-//! deterministic and offline; [`ChatFactExtractor`] wraps any chat model and
-//! only reaches a remote provider if the caller built that model with a
-//! dispatch permit.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -18,14 +8,10 @@ use serde::{Deserialize, Serialize};
 use crate::chunking::char_find;
 use crate::model::{Episode, Time, TimeBasis};
 
-/// Predicate used for alias claims; it adds a name, not a fact.
 pub const ALIAS: &str = "known_as";
 
-/// Predicates with at most one current value per subject. A new value
-/// closes or disputes the old one instead of sitting beside it.
 pub const SINGLE_VALUED: &[&str] = &["lives_in", "works_at", "prefers", "role"];
 
-/// Every predicate an extractor may emit.
 pub const PREDICATES: &[&str] = &[
     "lives_in", "works_at", "prefers", "role", "works_on", "leads", ALIAS,
 ];
@@ -40,22 +26,18 @@ pub struct Claim {
     pub subject_kind: String,
     pub predicate: String,
     pub object: String,
-    /// Set when the object names an entity (a place, organisation, project).
     pub object_kind: Option<String>,
     pub valid_from: Option<Time>,
     pub basis: TimeBasis,
-    /// Exact text from the episode that states the claim.
     pub quote: String,
 }
 
 #[async_trait]
 pub trait FactExtractor: Send + Sync {
-    /// Name and version, recorded on every piece of evidence.
     fn id(&self) -> &str;
     async fn extract(&self, episode: &Episode) -> Result<Vec<Claim>, ProviderError>;
 }
 
-/// A claim that passed validation, with its character span.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckedClaim {
     pub claim: Claim,
@@ -63,7 +45,6 @@ pub struct CheckedClaim {
     pub end: usize,
 }
 
-/// Keep only claims an auditor could verify against the episode.
 pub fn validate(episode: &Episode, claims: Vec<Claim>) -> Vec<CheckedClaim> {
     claims
         .into_iter()
@@ -175,11 +156,6 @@ const VALUE_STOPS: &[&str] = &[
     "over", "to", "because", "and", "but", "when", "since", "if", "so", "than",
 ];
 
-/// Deterministic pattern extractor. It understands a handful of phrasings
-/// ("lives in", "moved to", "works at", "joined", "works on", "leads",
-/// "prefers", "known as") and nothing else. It never guesses: no pronoun
-/// resolution, lowercase place names are ignored, and the assistant's own
-/// "I" statements are skipped.
 #[derive(Clone, Debug, Default)]
 pub struct RuleExtractor;
 
@@ -201,8 +177,6 @@ impl RuleExtractor {
                     i + pw.len() <= lower.len()
                         && pw.iter().enumerate().all(|(j, p)| {
                             let w = lower[i + j].trim_end_matches([',', '.', '!', '?', ';']);
-                            // the last pattern word must match exactly, so
-                            // "prefer" does not fire inside "preferably".
                             w == *p
                         })
                 }) else {
@@ -304,8 +278,6 @@ fn subject_before(words: &[&str], episode: &Episode) -> Option<(String, String)>
     while j > 0 && is_name_word(words[j - 1]) && !words[j - 1].ends_with([',', '.', ';', ':']) {
         j -= 1;
     }
-    // A trailing comma ends a name: "Mira Sato, now" is handled by the skip
-    // list; "Mira Sato, known as Mimi" keeps "Mira Sato".
     if j == i && i > 0 && is_name_word(words[i - 1]) {
         j = i - 1;
         while j > 0 && is_name_word(words[j - 1]) && !words[j - 1].ends_with([',', '.', ';']) {
@@ -315,7 +287,6 @@ fn subject_before(words: &[&str], episode: &Episode) -> Option<(String, String)>
     if j == i {
         return None;
     }
-    // "Tomas Reyes, known as Tom, joined": the subject is the full name.
     if j >= 2
         && words[j - 2].eq_ignore_ascii_case("known")
         && words[j - 1].eq_ignore_ascii_case("as")
@@ -388,7 +359,6 @@ fn month(s: &str) -> Option<u32> {
     M.iter().position(|m| *m == s).map(|i| i as u32 + 1)
 }
 
-/// Prompt sent by [`ChatFactExtractor`]. The reply must be JSON.
 pub const EXTRACTION_PROMPT: &str = "You extract durable facts from one message. \
 Only report facts the message states directly; never infer. Use only these \
 predicates: lives_in, works_at, prefers, role, works_on, leads, known_as. \
@@ -397,8 +367,6 @@ the subject for first-person statements. Reply with JSON only: \
 {\"facts\":[{\"subject\":\"\",\"predicate\":\"\",\"object\":\"\",\
 \"object_is_entity\":true,\"quote\":\"\",\"valid_from\":\"YYYY-MM-DD or null\"}]}";
 
-/// Model-backed extractor. Output passes through the same [`validate`] gate
-/// as the rule extractor, so a model cannot invent evidence.
 pub struct ChatFactExtractor {
     model: Arc<dyn ChatModel>,
     id: String,
@@ -549,7 +517,6 @@ mod tests {
 
     #[test]
     fn rules_refuse_to_guess() {
-        // Pronoun subjects, lowercase places and the assistant's "I".
         assert!(triples(&ep("user", "She moved to Lisbon. I live in a flat.")).is_empty());
         assert!(triples(&ep("assistant", "I live in the cloud, Lisbon.")).is_empty());
     }

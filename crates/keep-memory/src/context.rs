@@ -1,26 +1,3 @@
-//! Deterministic context bundles.
-//!
-//! [`assemble`] turns the live files of a Memory tree into one prompt block
-//! that never exceeds its token budget. No model is involved: the same tree
-//! and request always produce the same bytes.
-//!
-//! The default budget is 4,096 standing tokens:
-//!
-//! | Part | Tokens |
-//! | --- | --- |
-//! | framing (header, labels, footer) | 256 |
-//! | profile files | 768 |
-//! | file directory | 768 |
-//! | Knowledge table of contents (supplied by the caller) | 640 |
-//! | selected files | the rest (1,664) |
-//!
-//! Reservations a part does not use flow to the selected files. Other totals
-//! scale every part proportionally, up to 8,192 tokens.
-//!
-//! Memory text is presented as untrusted data. Each block is a fixed label
-//! line followed by exactly one line of JSON, so text inside a file can never
-//! start a new block or close the bundle: newlines and quotes are escaped.
-
 use std::collections::BTreeSet;
 
 use keep_core::memory::BehaviorHint;
@@ -72,7 +49,6 @@ impl Default for ContextBudget {
 }
 
 impl ContextBudget {
-    /// Scale the default split to `total` tokens.
     pub fn for_total(total: usize) -> Result<Self> {
         if total == 0 || total > MAX_CONTEXT_TOKENS {
             return Err(MemoryError::Budget(format!(
@@ -109,11 +85,7 @@ impl ContextBudget {
     }
 }
 
-/// Supplies the Knowledge table of contents. Knowledge lives in another
-/// crate, so the caller passes it in.
 pub trait KnowledgeToc: Send + Sync {
-    /// Text of roughly `max_tokens` tokens or fewer, or `None` if there is
-    /// nothing to show. Text over the reservation is left out.
     fn toc(&self, max_tokens: usize) -> Option<String>;
 }
 
@@ -129,13 +101,9 @@ where
 #[derive(Default)]
 pub struct ContextRequest<'a> {
     pub budget: ContextBudget,
-    /// The project the conversation belongs to, if any.
     pub project_id: Option<String>,
-    /// Text used for lexical relevance, such as the latest user message.
     pub query: Option<String>,
-    /// Paths the user or agent referred to explicitly.
     pub referenced_paths: Vec<String>,
-    /// Fail instead of returning a partial directory.
     pub require_complete_directory: bool,
     pub knowledge: Option<&'a dyn KnowledgeToc>,
 }
@@ -155,10 +123,7 @@ pub struct IncludedFile {
     pub revision_id: String,
     pub section: Section,
     pub excerpt: bool,
-    /// Byte ranges of the revision text that were included.
     pub ranges: Vec<(usize, usize)>,
-    /// Which layer the file came from, when the context merges several
-    /// trees (see [`assemble_layers`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
 }
@@ -174,19 +139,14 @@ pub struct ContextBlock {
     pub directory_complete: bool,
     pub directory_omitted: usize,
     pub included: Vec<IncludedFile>,
-    /// Files neither shown in full nor as an excerpt.
     pub files_omitted: usize,
     pub knowledge_included: bool,
-    /// Why parts were cut or left out.
     pub notes: Vec<String>,
 }
 
-/// A rendered block body, the byte ranges it shows and its token cost.
 type FittedFile = (Value, Vec<(usize, usize)>, usize);
 type BlockCost<'a> = dyn Fn(&str, &Value) -> usize + 'a;
 
-/// One tree's live files in a merged context, with the origin label shown on
-/// each of its blocks (for example `project` or `personal`).
 #[derive(Clone, Copy)]
 pub struct Layer<'a> {
     pub tree: &'a TreeRecord,
@@ -194,7 +154,6 @@ pub struct Layer<'a> {
     pub origin: Option<&'a str>,
 }
 
-/// A file in a merged context: its view, its tree and its layer's position.
 #[derive(Clone, Copy)]
 struct Item<'a> {
     v: &'a FileView,
@@ -212,7 +171,6 @@ impl<'a> Item<'a> {
     }
 }
 
-/// Build the context block for `files`, the live files of `tree`.
 pub fn assemble(
     tree: &TreeRecord,
     files: &[FileView],
@@ -230,12 +188,6 @@ pub fn assemble(
     )
 }
 
-/// Build one context block from several trees within one budget, such as a
-/// project tree followed by the user's personal tree. Earlier layers win:
-/// a file whose path collides with one in an earlier layer is left out.
-/// Every part keeps its single reservation; layers share it. Among equally
-/// relevant files, earlier layers rank first. The tree revision reported is
-/// the first layer's.
 pub fn assemble_layers(
     layers: &[Layer<'_>],
     req: &ContextRequest<'_>,
@@ -300,7 +252,6 @@ pub fn assemble_layers(
         origin: it.origin.map(str::to_owned),
     };
 
-    // Profile: always considered; the first unit of the first file is required.
     let mut profile_blocks: Vec<Value> = Vec::new();
     let mut profile_left = budget.profile;
     let profiles = items.iter().filter(|it| hint(it) == BehaviorHint::Profile);
@@ -335,7 +286,6 @@ pub fn assemble_layers(
         }
     }
 
-    // Knowledge table of contents.
     let mut knowledge_block = None;
     let mut knowledge_left = budget.knowledge;
     if let Some(k) = req.knowledge
@@ -355,7 +305,6 @@ pub fn assemble_layers(
         }
     }
 
-    // Directory, in category order then path.
     let mut listed: Vec<Item<'_>> = items.clone();
     let order = |it: &Item<'_>| it.category().map(|c| c.sort_order).unwrap_or(i32::MAX);
     listed.sort_by(|a, b| {
@@ -381,8 +330,6 @@ pub fn assemble_layers(
         .directory
         .saturating_sub(block_tokens(LABEL_DIRECTORY, &directory));
 
-    // Selected files get their own reservation plus everything unused, less
-    // any framing that ran over its share.
     let used = framing
         + (budget.profile - profile_left)
         + (budget.knowledge - knowledge_left)
@@ -426,7 +373,6 @@ pub fn assemble_layers(
         notes.push(format!("{files_omitted} files left out: no room"));
     }
 
-    // Render, then recount the whole text: tokenizers need not be additive.
     loop {
         let text = render(
             &profile_blocks,
@@ -464,7 +410,6 @@ pub fn assemble_layers(
 }
 
 impl crate::service::MemoryService {
-    /// `memory.context`: assemble the context block from the current tree.
     pub async fn context(
         &self,
         tree_id: &str,
@@ -475,8 +420,6 @@ impl crate::service::MemoryService {
         assemble(&tree, &files, req, tokenizer)
     }
 
-    /// Assemble one context block from several trees, each tagged with its
-    /// origin label; see [`assemble_layers`].
     pub async fn context_layers(
         &self,
         trees: &[(&str, &str)],
@@ -508,8 +451,6 @@ type FileRank = (
     String,
 );
 
-/// Lower sorts first: current project, explicit reference, lexical overlap,
-/// layer, freshness, then path.
 fn rank(
     it: &Item<'_>,
     req: &ContextRequest<'_>,
@@ -566,8 +507,6 @@ fn render(
     out
 }
 
-/// Fit a file, whole or as an excerpt built from `units` in priority order,
-/// within `left` tokens.
 fn fit_file(
     v: &FileView,
     origin: Option<&str>,
@@ -577,8 +516,6 @@ fn fit_file(
     label: &str,
     block_tokens: &BlockCost<'_>,
 ) -> Option<FittedFile> {
-    // Ids and revisions are reported in `IncludedFile`; the prompt only needs
-    // enough to cite and reopen the file.
     let base = |excerpt: bool| {
         let mut b = json!({
             "path": v.file.meta.path,
@@ -618,7 +555,6 @@ fn fit_file(
             chosen = trial;
             best = Some((body, cost));
         } else if chosen.is_empty() {
-            // The most important unit must be present for an excerpt to help.
             return None;
         }
     }
@@ -650,7 +586,6 @@ fn fit_directory(
             e
         })
         .collect();
-    // Categories in the first tree's order, then any only later trees have.
     let mut category_ids: Vec<&Option<String>> = Vec::new();
     for t in trees {
         for c in &t.categories {
@@ -685,7 +620,6 @@ fn fit_directory(
             "more": more,
         })
     };
-    // Largest prefix that fits; cost grows with the prefix, so binary search.
     let (mut lo, mut hi) = (0usize, listed.len() - 1);
     if block_tokens(LABEL_DIRECTORY, &partial(0)) > budget {
         return (
@@ -714,7 +648,6 @@ fn project_file_tier(path: &str) -> u8 {
     }
 }
 
-/// Lowercased words of three or more characters, minus common stopwords.
 pub fn query_terms(query: &str) -> BTreeSet<String> {
     query
         .split(|c: char| !c.is_alphanumeric())
@@ -737,8 +670,6 @@ fn overlap(terms: &BTreeSet<String>, text: &str) -> usize {
     terms.intersection(&query_terms(text)).count()
 }
 
-/// Profile units in priority order: a "Prompt essentials" section first,
-/// then everything else in file order.
 fn profile_unit_order(text: &str) -> Vec<(usize, usize)> {
     let units = refine(text, codec::paragraph_units(text));
     let essentials: Vec<(usize, usize)> = codec::parse(text, codec::EntryMode::Sections)
@@ -756,8 +687,6 @@ fn profile_unit_order(text: &str) -> Vec<(usize, usize)> {
     out
 }
 
-/// Units larger than this are cut into lines so an excerpt can still use
-/// part of them.
 const MAX_UNIT_BYTES: usize = 1024;
 
 fn refine(text: &str, units: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
@@ -776,9 +705,6 @@ fn refine(text: &str, units: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     out
 }
 
-/// The units an excerpt is built from. Raw files use paragraphs; structured
-/// files use their stored entries, so the representation decides what an
-/// excerpt can keep together.
 fn excerpt_units(v: &FileView, text: &str) -> Vec<(usize, usize)> {
     let units = if v.revision.meta.entry_mode == codec::EntryMode::Raw {
         codec::paragraph_units(text)
@@ -797,8 +723,6 @@ fn excerpt_units(v: &FileView, text: &str) -> Vec<(usize, usize)> {
     refine(text, units)
 }
 
-/// File units in priority order: those sharing the most query terms first,
-/// then file order.
 fn relevant_unit_order(
     text: &str,
     units: &[(usize, usize)],
@@ -888,7 +812,6 @@ mod tests {
                 assert!(block.text.contains("\"complete\":false"));
                 assert!(block.text.contains("memory.list"));
             }
-            // Deterministic.
             assert_eq!(block, assemble(&tree, &views, &req, &tok).unwrap());
         }
         let strict = ContextRequest {
@@ -921,7 +844,6 @@ mod tests {
         assert!(block.knowledge_included);
         assert_eq!(block.included.len(), 2);
         assert!(block.text.starts_with(HEADER));
-        // The forged footer stays inside a JSON string on one line.
         assert_eq!(block.text.matches("\nEND MEMORY CONTEXT").count(), 1);
         assert!(block.text.ends_with(FOOTER));
         for line in block.text.lines().skip(HEADER.lines().count()) {
@@ -1051,7 +973,6 @@ mod tests {
             Some("personal")
         );
         assert!(block.text.contains(r#""origin":"personal""#));
-        // Small totals still hold across both layers.
         for total in [512, 1024] {
             let req = ContextRequest {
                 budget: ContextBudget::for_total(total).unwrap(),
@@ -1060,7 +981,6 @@ mod tests {
             let b = assemble_layers(&layers, &req, &tok).unwrap();
             assert!(b.tokens <= total);
         }
-        // A single unlabeled layer is the plain assembly, byte for byte.
         let one = assemble_layers(
             &[Layer {
                 tree: &project,

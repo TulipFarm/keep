@@ -1,9 +1,3 @@
-//! Opt-in phase timings for finding slow paths.
-//!
-//! Off unless `KEEP_TIMINGS=1` is set or [`set_enabled`] is called. Only
-//! phase names, call counts, item counts and durations are kept; never any
-//! text. When off, a [`span`] costs one relaxed atomic load.
-
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -50,7 +44,6 @@ pub fn record(phase: &'static str, elapsed: Duration, items: u64) {
     s.total += elapsed;
 }
 
-/// Times from creation to drop and records under `phase`.
 #[must_use = "a span records when it is dropped"]
 pub struct Span {
     phase: &'static str,
@@ -59,7 +52,6 @@ pub struct Span {
 }
 
 impl Span {
-    /// Number of items (texts, rows, points) this call handled.
     pub fn items(mut self, n: usize) -> Self {
         self.items = n as u64;
         self
@@ -82,13 +74,11 @@ pub fn span(phase: &'static str) -> Span {
     }
 }
 
-/// Every phase recorded since the last [`take`], sorted by name.
 pub fn take() -> Vec<(&'static str, Stat)> {
     let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
     std::mem::take(&mut *stats).into_iter().collect()
 }
 
-/// One line per phase: calls, items, total and per-item time.
 pub fn render(stats: &[(&'static str, Stat)]) -> String {
     let mut out = String::new();
     for (phase, s) in stats {

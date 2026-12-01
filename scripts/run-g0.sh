@@ -1,10 +1,4 @@
 #!/usr/bin/env bash
-# Run the G0 canonical manifests against Azure OpenAI.
-#
-# Reads credentials from ~/.keep/env (override with KEEP_ENV_FILE), which must
-# be readable by its owner only. Prints the dry-run estimate and the spend
-# ledger, asks for confirmation, then runs each manifest in turn. Values of
-# the variables are never printed. See docs/benchmarks/running-g0.md.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."

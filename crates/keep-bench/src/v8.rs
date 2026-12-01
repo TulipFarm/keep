@@ -1,20 +1,5 @@
-//! Version 8: rank conversation excerpts by what a question asks.
-//!
-//! In a long two-person history nearly every turn by one speaker names the
-//! other ("Wow, Caroline! ..."). Searching with the question as written
-//! ("What did Caroline research?") then fills the excerpts with short
-//! replies that match only the name. The `focus` option searches the
-//! excerpts with the participant names taken out, and adds the asked
-//! participant's own turns as one more fused list, so what they said
-//! rises without hiding what others said about them.
-//!
-//! The companion `verbatim_first` option (in `knowledge_arm`) leaves out
-//! facts whose source turns the excerpts already show word for word, so
-//! the excerpts get that room.
-
 use std::collections::BTreeSet;
 
-/// Words too common to search on by themselves.
 const FILLER: &[&str] = &[
     "a", "an", "and", "are", "at", "be", "did", "do", "does", "for", "from", "had", "has", "have",
     "he", "her", "his", "how", "in", "is", "it", "of", "on", "or", "she", "that", "the", "their",
@@ -22,7 +7,6 @@ const FILLER: &[&str] = &[
     "why", "with",
 ];
 
-/// The words that name `people`: every word of each name, lowercased.
 fn name_words(people: &[String]) -> BTreeSet<String> {
     people
         .iter()
@@ -32,7 +16,6 @@ fn name_words(people: &[String]) -> BTreeSet<String> {
         .collect()
 }
 
-/// A token's word without surrounding punctuation or a possessive ending.
 fn core(token: &str) -> String {
     let t = token.trim_matches(|c: char| !c.is_alphanumeric());
     let t = t
@@ -42,9 +25,6 @@ fn core(token: &str) -> String {
     t.to_lowercase()
 }
 
-/// `question` without the participant names in it, for ranking excerpts.
-/// `None` when it names no participant, or when too little would be left
-/// to search on, so the caller keeps the question as written.
 pub fn focus_query(question: &str, people: &[String]) -> Option<String> {
     let names = name_words(people);
     if names.is_empty() {
@@ -93,12 +73,9 @@ mod tests {
 
     #[test]
     fn questions_without_names_or_content_are_kept() {
-        // No participant named: LongMemEval's user and assistant have no names.
         assert_eq!(focus_query("What did I buy last week?", &people()), None);
         assert_eq!(focus_query("What did I buy last week?", &[]), None);
-        // Only the name would be left to search on.
         assert_eq!(focus_query("Who is Caroline?", &people()), None);
-        // Names inside other words stay.
         assert_eq!(focus_query("What did Carolinesque mean?", &people()), None);
     }
 }

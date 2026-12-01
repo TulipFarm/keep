@@ -1,6 +1,3 @@
-//! Server settings persisted next to a Postgres deployment's data: the
-//! embedder each vector collection was built with, and the receipt key.
-
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -9,14 +6,11 @@ use keep_store::{StoreError, VectorIndex};
 use serde::{Deserialize, Serialize};
 use tokio_postgres::Client;
 
-/// A small key-value table, `keep_server_settings`.
 pub struct Settings {
     client: Client,
 }
 
 impl Settings {
-    /// Connect and create the table if needed. `url` already selects the
-    /// schema through its search path, if any.
     pub async fn connect(url: &str, schema: Option<&str>) -> anyhow::Result<Self> {
         let client = keep_postgres::connect(url)
             .await
@@ -53,8 +47,6 @@ impl Settings {
             .map(|r| r.get(0)))
     }
 
-    /// Store `value` unless the key exists, and return what is stored, so
-    /// concurrent first starts agree.
     pub async fn get_or_insert(&self, key: &str, value: &str) -> anyhow::Result<String> {
         self.client
             .execute(
@@ -69,7 +61,6 @@ impl Settings {
     }
 }
 
-/// What built a collection's vectors.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmbedderRecord {
     pub provider: String,
@@ -106,9 +97,6 @@ fn rebuild_hint(collection: &str) -> String {
     )
 }
 
-/// Refuse to serve a collection built with another embedder. The first
-/// start records `ours`; later starts must match it. A collection that
-/// predates the record is checked by its vector size.
 pub async fn check_embedder(
     settings: &Settings,
     index: Option<&Arc<dyn VectorIndex>>,
@@ -153,7 +141,6 @@ pub async fn check_embedder(
     Ok(())
 }
 
-/// Bytes in a generated receipt key.
 const RECEIPT_KEY_BYTES: usize = 32;
 
 fn new_receipt_key() -> String {
@@ -175,8 +162,6 @@ fn decode_receipt_key(text: &str, from: &str) -> anyhow::Result<Vec<u8>> {
     Ok(key)
 }
 
-/// The deployment's receipt key, stored in the settings table so every
-/// server on the same database signs receipts alike.
 pub async fn database_receipt_key(settings: &Settings) -> anyhow::Result<Vec<u8>> {
     let stored = settings
         .get_or_insert("receipt_key", &new_receipt_key())
@@ -184,8 +169,6 @@ pub async fn database_receipt_key(settings: &Settings) -> anyhow::Result<Vec<u8>
     decode_receipt_key(&stored, "the stored receipt key")
 }
 
-/// The receipt key in `path`, created on first use with owner-only
-/// permissions. Concurrent first starts agree on one key.
 pub fn file_receipt_key(path: &std::path::Path) -> anyhow::Result<Vec<u8>> {
     match std::fs::read_to_string(path) {
         Ok(text) => {
@@ -199,7 +182,6 @@ pub fn file_receipt_key(path: &std::path::Path) -> anyhow::Result<Vec<u8>> {
     create_private_dir(dir)?;
     let tmp = dir.join(format!(".receipt.key.{}", std::process::id()));
     write_private(&tmp, new_receipt_key().as_bytes())?;
-    // A hard link fails if another process created the key first.
     let linked = std::fs::hard_link(&tmp, path);
     let _ = std::fs::remove_file(&tmp);
     match linked {

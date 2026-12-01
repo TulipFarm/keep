@@ -1,11 +1,3 @@
-//! Qdrant adapter over the REST API.
-//!
-//! Qdrant holds only derived vectors and the minimum payload needed to filter
-//! by namespace and map hits back to caller ids. It is never the authority for
-//! records, permissions or deletion; that stays in the Postgres ledger.
-//! Searches request exact (non-HNSW) scoring so baseline results are
-//! reproducible.
-
 use async_trait::async_trait;
 use keep_store::{Distance, ScoredId, StoreError, VectorCapabilities, VectorIndex, VectorPoint};
 use serde_json::{Value, json};
@@ -18,10 +10,7 @@ pub struct QdrantIndex {
     base_url: String,
     api_key: Option<String>,
     client: reqwest::Client,
-    /// Vector sizes of collections seen to exist, so upserts and searches
-    /// skip a lookup per call. Forgotten when a request on it fails.
     known_dims: std::sync::Mutex<std::collections::HashMap<String, usize>>,
-    /// Collections whose payload indexes this process has ensured.
     indexed: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
@@ -29,8 +18,6 @@ fn backend(e: impl std::fmt::Display) -> StoreError {
     StoreError::Backend(e.to_string())
 }
 
-/// Deterministic point id: a UUID-shaped digest of namespace and caller id,
-/// so re-upserting the same point overwrites rather than duplicates it.
 pub fn point_id(namespace: &str, id: &str) -> String {
     let mut h = Sha256::new();
     h.update(namespace.as_bytes());
@@ -51,7 +38,6 @@ fn namespace_filter(namespace: &str) -> Value {
     json!({"must": [{"key": "ns", "match": {"value": namespace}}]})
 }
 
-/// Points in `namespace` carrying at least one of `tags`.
 fn tagged_filter(namespace: &str, tags: &[String]) -> Value {
     json!({"must": [
         {"key": "ns", "match": {"value": namespace}},
@@ -64,9 +50,6 @@ impl QdrantIndex {
         Self::connect(base_url, api_key, None).expect("a client without extra roots always builds")
     }
 
-    /// A client for `base_url`, also trusting the PEM certificates in
-    /// `ca_pem` (for a Qdrant behind a private CA). Every request has a
-    /// deadline, so an unreachable Qdrant fails instead of hanging.
     pub fn connect(
         base_url: &str,
         api_key: Option<String>,
@@ -160,7 +143,6 @@ impl QdrantIndex {
         }
     }
 
-    /// Drop a whole collection; a missing one is not an error.
     pub async fn delete_collection(&self, collection: &str) -> Result<(), StoreError> {
         check_name(collection)?;
         self.forget(collection);
@@ -192,7 +174,6 @@ impl QdrantIndex {
         self.indexed_lock().remove(collection);
     }
 
-    /// Exact nearest neighbours among the points matching `filter`.
     async fn query(
         &self,
         collection: &str,
@@ -304,8 +285,6 @@ impl VectorIndex for QdrantIndex {
         if self.indexed_lock().contains(collection) {
             return Ok(());
         }
-        // Creating an existing payload index is a no-op, so collections made
-        // before tags existed gain the index too.
         for field in ["ns", "tags"] {
             self.ok(
                 reqwest::Method::PUT,
@@ -429,7 +408,6 @@ mod tests {
         let a = point_id("conv-1", "turn-1");
         assert_eq!(a, point_id("conv-1", "turn-1"));
         assert_ne!(a, point_id("conv-2", "turn-1"));
-        // Separator prevents ("ab","c") colliding with ("a","bc").
         assert_ne!(point_id("ab", "c"), point_id("a", "bc"));
         assert_eq!(a.len(), 36);
         assert_eq!(a.matches('-').count(), 4);

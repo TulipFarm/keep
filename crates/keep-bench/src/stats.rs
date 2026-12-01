@@ -1,19 +1,9 @@
-//! Paired statistics for comparing arms on the same questions.
-//!
-//! Questions that share a history are correlated, so the bootstrap resamples
-//! whole histories (clusters) with replacement and keeps each question's two
-//! arms paired. Seeds are averaged inside each question first, so repeated
-//! seeds narrow per-question noise without being treated as independent
-//! questions. Multiple comparisons are controlled with Holm's step-down
-//! procedure.
-
 use std::collections::BTreeMap;
 
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use serde::{Deserialize, Serialize};
 
-/// One question's paired scores, each already averaged over seeds.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Paired {
     pub cluster: String,
@@ -27,12 +17,10 @@ pub struct Bootstrap {
     pub clusters: usize,
     pub candidate_mean: f64,
     pub baseline_mean: f64,
-    /// Candidate minus baseline, as a proportion (0.02 = 2 points).
     pub delta: f64,
     pub ci_low: f64,
     pub ci_high: f64,
     pub confidence: f64,
-    /// One-sided p-value for "delta <= 0", with the +1 correction.
     pub p_one_sided: f64,
     pub resamples: usize,
     pub seed: u64,
@@ -41,13 +29,11 @@ pub struct Bootstrap {
 }
 
 impl Bootstrap {
-    /// One-sided lower bound at significance `alpha` (percentile method).
     pub fn lower_bound(&self, alpha: f64) -> f64 {
         quantile(&self.replicates, alpha)
     }
 }
 
-/// Linear-interpolated quantile of sorted data.
 pub fn quantile(sorted: &[f64], q: f64) -> f64 {
     assert!(!sorted.is_empty(), "quantile of empty data");
     let pos = q.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
@@ -64,7 +50,6 @@ pub fn paired_cluster_bootstrap(
 ) -> anyhow::Result<Bootstrap> {
     anyhow::ensure!(!pairs.is_empty(), "no paired questions to compare");
     anyhow::ensure!(resamples > 0, "resamples must be positive");
-    // Per cluster: (sum of candidate - baseline, count).
     let mut by_cluster: BTreeMap<&str, (f64, f64, usize)> = BTreeMap::new();
     for p in pairs {
         let e = by_cluster.entry(p.cluster.as_str()).or_default();
@@ -112,15 +97,11 @@ pub fn paired_cluster_bootstrap(
 pub struct HolmDecision {
     pub name: String,
     pub p: f64,
-    /// Position in ascending p order (0-based).
     pub rank: usize,
-    /// Significance level Holm assigns at this rank: alpha / (m - rank).
     pub level: f64,
     pub rejected: bool,
 }
 
-/// Holm step-down: sort by p; reject while p <= alpha / (m - i); once one
-/// comparison fails, all later ones fail too.
 pub fn holm(pvalues: &[(String, f64)], alpha: f64) -> Vec<HolmDecision> {
     let m = pvalues.len();
     let mut order: Vec<usize> = (0..m).collect();
@@ -149,19 +130,15 @@ pub fn holm(pvalues: &[(String, f64)], alpha: f64) -> Vec<HolmDecision> {
         .collect()
 }
 
-/// A candidate-versus-comparator result with its Holm-adjusted lower bound.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Comparison {
     pub candidate: String,
     pub comparator: String,
     pub bootstrap: Bootstrap,
     pub holm: HolmDecision,
-    /// One-sided lower bound at the Holm level for this comparison.
     pub adjusted_lower_bound: f64,
 }
 
-/// Run every comparison and attach Holm-adjusted lower bounds, with one Holm
-/// family for these comparisons alone.
 pub fn compare_all(
     candidate: &str,
     comparisons: Vec<(String, Vec<Paired>)>,
@@ -179,15 +156,9 @@ pub fn compare_all(
     Ok(groups.pop().unwrap_or_default())
 }
 
-/// Named paired outcomes for each comparator, grouped by storage profile.
 pub type ComparisonGroups = Vec<(String, Vec<(String, Vec<Paired>)>)>;
-/// Bootstrapped comparisons, grouped by storage profile.
 pub type BootstrapGroups = Vec<(String, Vec<(String, Bootstrap)>)>;
 
-/// Run every comparison of every group (one group per storage profile) and
-/// adjust them all as **one** Holm family, as G2 preregisters: with two
-/// comparators in two profiles the family has four tests. Returns the
-/// comparisons per group, in input order.
 pub fn compare_family(
     candidate: &str,
     groups: ComparisonGroups,
@@ -213,9 +184,6 @@ pub fn compare_family(
     Ok(adjust_family(candidate, boots, confidence))
 }
 
-/// Holm-adjust already bootstrapped comparisons as one family across all
-/// groups. A test is named `group/comparator` (just `comparator` when the
-/// group name is empty).
 pub fn adjust_family(
     candidate: &str,
     groups: BootstrapGroups,
@@ -262,13 +230,11 @@ pub struct Check {
     pub detail: String,
 }
 
-/// Superiority criteria for one storage profile's comparisons.
 pub fn superiority_checks(comparisons: &[Comparison], min_gain_pp: f64) -> Vec<Check> {
     comparisons
         .iter()
         .map(|c| {
             let gain_pp = c.bootstrap.delta * 100.0;
-            // Holm is step-down: once a smaller p fails, every later test fails.
             let passed =
                 gain_pp >= min_gain_pp && c.holm.rejected && c.adjusted_lower_bound > 0.0;
             Check {
@@ -324,7 +290,6 @@ mod tests {
 
     #[test]
     fn consistent_gain_is_detected_and_ci_brackets_the_estimate() {
-        // Candidate wins one extra question in most histories.
         let p = pairs(40, 5, |c, i| {
             let base = f64::from(u8::from(i < 2));
             let cand = if i == 2 && c % 5 != 0 { 1.0 } else { base };
@@ -335,23 +300,17 @@ mod tests {
         assert!(b.ci_low > 0.0 && b.ci_low < b.delta && b.delta < b.ci_high);
         assert!(b.p_one_sided < 0.001);
         assert_eq!(b.clusters, 40);
-        // Deterministic for a fixed seed.
         let again = paired_cluster_bootstrap(&p, 4000, 11, 0.95).unwrap();
         assert_eq!(b.ci_low, again.ci_low);
     }
 
     #[test]
     fn clustering_widens_intervals_for_correlated_questions() {
-        // Whole histories either all win or all tie: few effective samples.
         let correlated = pairs(10, 20, |c, _| if c < 3 { (1.0, 0.0) } else { (0.0, 0.0) });
         let b = paired_cluster_bootstrap(&correlated, 4000, 3, 0.95).unwrap();
-        // An iid bootstrap over 200 questions would put the lower bound near
-        // 0.24; resampling 10 histories must be far wider.
         assert!(b.ci_low < 0.1, "ci_low {}", b.ci_low);
     }
 
-    /// A bootstrap whose replicates put `share_at_or_below_zero` of the
-    /// mass at or below zero, with a 3-point mean gain.
     fn boot(share_at_or_below_zero: f64) -> Bootstrap {
         let n = 10_000;
         let low = (share_at_or_below_zero * n as f64).round() as usize;
@@ -374,7 +333,6 @@ mod tests {
 
     #[test]
     fn one_holm_family_spans_every_comparator_in_every_profile() {
-        // p = 0.02 for each of 2 comparators in 2 profiles.
         let group = |name: &str| {
             (
                 name.to_string(),
@@ -384,7 +342,6 @@ mod tests {
                 ],
             )
         };
-        // Adjusted per profile (families of 2), every test passes ...
         for g in [group("a"), group("b")] {
             let per_profile = adjust_family("cand", vec![g], 0.95);
             let first = per_profile[0].iter().find(|c| c.holm.rank == 0).unwrap();
@@ -395,7 +352,6 @@ mod tests {
                     .all(|c| c.passed)
             );
         }
-        // ... but the preregistered family of four fails them all.
         let family = adjust_family("cand", vec![group("a"), group("b")], 0.95);
         let decisions: Vec<&HolmDecision> = family.iter().flatten().map(|c| &c.holm).collect();
         assert_eq!(decisions.len(), 4);
@@ -422,7 +378,6 @@ mod tests {
             ("c".to_string(), 0.03),
         ];
         let d = holm(&ps, 0.05);
-        // Sorted: a 0.01 <= 0.0167 yes; c 0.03 <= 0.025 no; b stops.
         assert!(d[0].rejected);
         assert!(!d[2].rejected && (d[2].level - 0.025).abs() < 1e-12);
         assert!(!d[1].rejected && (d[1].level - 0.05).abs() < 1e-12);
@@ -454,7 +409,6 @@ mod tests {
         .unwrap();
         let checks = superiority_checks(&cmp, 2.0);
         assert!(checks[0].passed, "{}", checks[0].detail);
-        // Gain of 0.5 pp is real but below the 2 pp minimum.
         assert!(!checks[1].passed, "{}", checks[1].detail);
         assert!(cmp[1].adjusted_lower_bound > 0.0);
     }

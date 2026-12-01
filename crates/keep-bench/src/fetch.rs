@@ -1,5 +1,3 @@
-//! Download public datasets into the git-ignored data directory.
-
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -31,7 +29,6 @@ pub fn file_sha256(path: &Path) -> anyhow::Result<String> {
     Ok(hex::encode(h.finalize()))
 }
 
-/// Datasets to fetch: those named, or every default one.
 pub fn selection(kinds: &[DatasetKind]) -> Vec<&'static DatasetSource> {
     if kinds.is_empty() {
         SOURCES.iter().filter(|s| s.default).collect()
