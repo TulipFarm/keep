@@ -1,15 +1,3 @@
-//! One short model-written summary per session.
-//!
-//! Facts ([`crate::session_extract`]) answer "what is X?" well but lose
-//! how things in one session hang together: who did what with whom, and
-//! which events belong to the same occasion. A few sentences per session
-//! keep that, and help questions that join several sessions.
-//!
-//! The session is rendered exactly as for fact extraction, so the content
-//! hash matches; replies are cached in the same on-disk cache under their
-//! own prompt version, so a summary and a fact extraction of one session
-//! never collide.
-
 use std::sync::Arc;
 
 use keep_providers::{ChatModel, ChatRequest, Message, ProviderError, Usage};
@@ -18,10 +6,8 @@ use crate::session_extract::{
     CachedReply, ExtractionCache, SessionInput, cache_key, render_session, session_hash,
 };
 
-/// Bumped whenever the prompt or the session rendering changes.
 pub const SUMMARY_PROMPT_VERSION: &str = "session-summary-v1";
 
-/// Summaries longer than this many characters are cut.
 pub const MAX_SUMMARY_CHARS: usize = 1_200;
 
 pub const SUMMARY_PROMPT: &str = "You read one dated conversation session and write a short summary of it \
@@ -33,18 +19,14 @@ Attribute every point to the person it is about; never merge two people's experi
 Skip greetings and general advice. If the session says nothing about the people, reply: \
 Nothing about the people.";
 
-/// Bumped whenever [`DOCUMENT_SUMMARY_PROMPT`] changes.
 pub const DOCUMENT_SUMMARY_PROMPT_VERSION: &str = "document-summary-v1";
 
-/// For material that is not a conversation between people, such as a
-/// document a host application ingested.
 pub const DOCUMENT_SUMMARY_PROMPT: &str = "You read some source material (a document or the \
 turns of a conversation) and write a short summary of it for a reader who has not seen it.\n\
 Write 2 to 6 plain sentences, at most 150 words, with no heading or list. Keep the main \
 points and the specifics: names, titles, places, numbers and dates. Use only what the \
 material says; never add outside facts or advice. Reply with the summary only.";
 
-/// What one session produced.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionSummary {
     pub text: String,
@@ -53,12 +35,10 @@ pub struct SessionSummary {
     pub ai_credits: Option<f64>,
 }
 
-/// The chat request for `session`.
 pub fn summary_request(session: &SessionInput, max_output_tokens: u32) -> ChatRequest {
     summary_request_with(SUMMARY_PROMPT, session, max_output_tokens)
 }
 
-/// The chat request for `session` under the system `prompt`.
 pub fn summary_request_with(
     prompt: &str,
     session: &SessionInput,
@@ -75,8 +55,6 @@ pub fn summary_request_with(
     }
 }
 
-/// A reply as one line of text: whitespace collapsed, cut at
-/// [`MAX_SUMMARY_CHARS`]. Empty when the session had nothing to say.
 pub fn clean_reply(reply: &str) -> String {
     let text = reply.split_whitespace().collect::<Vec<_>>().join(" ");
     let text = text.trim_matches('"').trim();
@@ -95,8 +73,6 @@ pub fn clean_reply(reply: &str) -> String {
     }
 }
 
-/// Summarises whole sessions through a chat model, with an optional
-/// on-disk reply cache shared with fact extraction.
 pub struct SessionSummarizer {
     model: Option<Arc<dyn ChatModel>>,
     model_id: String,
@@ -107,8 +83,6 @@ pub struct SessionSummarizer {
 }
 
 impl SessionSummarizer {
-    /// `model_id` keys the cache; without a model only cached replies are
-    /// served.
     pub fn new(
         model: Option<Arc<dyn ChatModel>>,
         model_id: impl Into<String>,
@@ -125,8 +99,6 @@ impl SessionSummarizer {
         }
     }
 
-    /// Summarise with [`DOCUMENT_SUMMARY_PROMPT`] instead of the
-    /// people-focused session prompt.
     pub fn for_documents(mut self) -> Self {
         self.prompt = DOCUMENT_SUMMARY_PROMPT;
         self.prompt_version = DOCUMENT_SUMMARY_PROMPT_VERSION;
@@ -141,7 +113,6 @@ impl SessionSummarizer {
         self.model.is_some()
     }
 
-    /// Label recorded in context methods.
     pub fn label(&self) -> String {
         format!("session:{}:{}", self.model_id, self.prompt_version)
     }
@@ -156,14 +127,11 @@ impl SessionSummarizer {
             .is_some_and(|c| c.get(&self.key(session)).is_some())
     }
 
-    /// The summary from the cache alone; `None` on a miss.
     pub fn cached(&self, session: &SessionInput) -> Option<String> {
         let hit = self.cache.as_ref()?.get(&self.key(session))?;
         Some(clean_reply(&hit.text))
     }
 
-    /// The summary from the cache when present, else from the model (and
-    /// then cached). Without a model a cache miss is an error.
     pub async fn summarize(&self, session: &SessionInput) -> Result<SessionSummary, ProviderError> {
         if let Some(text) = self.cached(session) {
             return Ok(SessionSummary {
@@ -274,11 +242,9 @@ mod tests {
         assert!(second.cached);
         assert_eq!(first.text, second.text);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        // Same model and session, different prompt version: no collision.
         let facts = SessionExtractor::new(None, "mock/m@1", Some(ExtractionCache::new(&dir)), 200);
         assert_ne!(facts.key(&s), x.key(&s));
         assert!(!facts.is_cached(&s));
-        // Cache-only: the hit is served, a miss is refused.
         let offline =
             SessionSummarizer::new(None, "mock/m@1", Some(ExtractionCache::new(&dir)), 200);
         assert_eq!(offline.cached(&s).as_deref(), Some(first.text.as_str()));

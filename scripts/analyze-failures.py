@@ -8,7 +8,6 @@ import argparse
 import collections
 import json
 
-
 def analyze(records, subset=None):
     groups = collections.defaultdict(list)
     arms = set()
@@ -19,7 +18,6 @@ def analyze(records, subset=None):
         message = messages[-1].get("content", "") if messages else ""
         question = (message.rsplit("\nQuestion:", 1)[-1].split("\nAnswer:", 1)[0].strip()
                     if "\nQuestion:" in message else None)
-        # answer-v6 replies carry working notes; review the scored answer.
         final = r.get("final_answer")
         r = {k: r.get(k) for k in (
             "question_id", "seed", "arm", "category", "gold", "outcome",
@@ -95,7 +93,6 @@ def analyze(records, subset=None):
         "all_arms_wrong": suspects,
     }
 
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("records", help="One run's records.jsonl (read only)")
@@ -108,7 +105,6 @@ def main():
     with open(args.records) as f:
         result = analyze((json.loads(line) for line in f if line.strip()), subset)
     print(json.dumps(result, indent=2, ensure_ascii=False))
-
 
 if __name__ == "__main__":
     main()

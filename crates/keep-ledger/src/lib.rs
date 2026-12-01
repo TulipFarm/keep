@@ -1,22 +1,3 @@
-//! Postgres storage for Keep's MEMORY primitive.
-//!
-//! [`PgMemoryLedger`] implements [`MemoryLedger`] on Postgres. Each
-//! transaction is a real database transaction: the tree row is locked with
-//! `SELECT … FOR UPDATE`, so concurrent writers to one tree queue behind each
-//! other and compare-and-swap checks see committed state.
-//!
-//! Revisions are stored in `memory_revisions` with their canonical entries
-//! in `memory_entries`; deleting a revision cascades to its entries. Trashed
-//! files keep `deleted_at` and are exposed by the `memory_trash` view.
-//!
-//! [`PgErasureJournal`] keeps content-free forget records. Point it at a
-//! different database (or at least a different backup schedule) from the
-//! ledger if it must survive a ledger restore, and say so with
-//! `independent = true`.
-//!
-//! Migrations are embedded and applied on connect. Every table name starts
-//! with `memory_`.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -50,16 +31,12 @@ fn decode(e: serde_json::Error) -> MemoryError {
 
 struct Conn {
     client: Client,
-    /// A transaction was left open by a dropped handle and must be rolled
-    /// back before the next one starts.
     open: bool,
     statements: HashMap<String, Statement>,
 }
 
 type PgResult<T> = std::result::Result<T, tokio_postgres::Error>;
 
-/// Open a connection, optionally pinned to `schema` (created if missing),
-/// and apply `migrations`.
 async fn connect(url: &str, schema: Option<&str>, migrations: &[(&str, &str)]) -> Result<Client> {
     let client = keep_postgres::connect(url)
         .await
@@ -98,7 +75,6 @@ async fn migrate(client: &Client, migrations: &[(&str, &str)]) -> Result<()> {
     for (version, sql) in migrations {
         client.batch_execute("BEGIN").await.map_err(db)?;
         let result = async {
-            // Serialise concurrent migrators of the same schema.
             client
                 .execute(
                     "SELECT pg_advisory_xact_lock(hashtext(current_schema() || '/keep-memory'))",
@@ -132,8 +108,6 @@ async fn migrate(client: &Client, migrations: &[(&str, &str)]) -> Result<()> {
     Ok(())
 }
 
-/// The Postgres ledger. One connection; transactions are serialised
-/// through it.
 #[derive(Clone)]
 pub struct PgMemoryLedger {
     conn: Arc<Mutex<Conn>>,
@@ -142,12 +116,10 @@ pub struct PgMemoryLedger {
 }
 
 impl PgMemoryLedger {
-    /// Connect and apply migrations in the connection's default schema.
     pub async fn connect(url: &str) -> Result<Self> {
         Self::connect_in_schema(url, None).await
     }
 
-    /// Connect using `schema` for every table, creating it if needed.
     pub async fn connect_in_schema(url: &str, schema: Option<&str>) -> Result<Self> {
         let client = connect(url, schema, LEDGER_MIGRATIONS).await?;
         Ok(Self {
@@ -166,9 +138,6 @@ impl PgMemoryLedger {
 impl MemoryLedger for PgMemoryLedger {
     async fn begin(&self) -> Result<Box<dyn LedgerTx + '_>> {
         let mut conn = self.conn.clone().lock_owned().await;
-        // Reopen a connection the server or network closed, so the ledger
-        // recovers after a database outage. Prepared statements and any
-        // open transaction died with the old connection.
         if conn.client.is_closed() {
             conn.client = connect(&self.url, self.schema.as_deref(), LEDGER_MIGRATIONS).await?;
             conn.statements.clear();
@@ -190,8 +159,6 @@ struct PgTx {
 
 impl Drop for PgTx {
     fn drop(&mut self) {
-        // Roll back an uncommitted transaction now if a runtime is available;
-        // otherwise `begin` does it before the next transaction.
         if let Some(mut conn) = self.conn.take()
             && conn.open
             && let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -206,8 +173,6 @@ impl Drop for PgTx {
 }
 
 impl PgTx {
-    /// Prepare `sql` once per connection and reuse it: every prepare is a
-    /// round trip.
     async fn stmt(&mut self, sql: &str) -> std::result::Result<Statement, tokio_postgres::Error> {
         let conn = self.conn.as_mut().expect("transaction is live");
         if let Some(s) = conn.statements.get(sql) {
@@ -294,8 +259,6 @@ impl PgTx {
             .collect::<Result<_>>()?;
         let ids: Vec<String> = out.iter().map(|r| r.revision_id.clone()).collect();
         let mut entries = self.load_entries(&ids).await?.into_iter().peekable();
-        // Both lists are needed in revision order; entries come sorted by
-        // revision id, so index revisions by id.
         let mut index: Vec<usize> = (0..out.len()).collect();
         index.sort_by(|a, b| out[*a].revision_id.cmp(&out[*b].revision_id));
         for i in index {
@@ -569,13 +532,11 @@ impl LedgerTx for PgTx {
     async fn commit(mut self: Box<Self>) -> Result<()> {
         let mut conn = self.conn.take().expect("transaction is live");
         let result = conn.client.batch_execute("COMMIT").await;
-        // After COMMIT, success or failure, the transaction is over.
         conn.open = false;
         result.map_err(db)
     }
 }
 
-/// Erasure journal on Postgres.
 pub struct PgErasureJournal {
     client: Mutex<Client>,
     independent: bool,
@@ -584,8 +545,6 @@ pub struct PgErasureJournal {
 }
 
 impl PgErasureJournal {
-    /// `independent` should be true only when this database is backed up and
-    /// restored separately from the ledger's.
     pub async fn connect(url: &str, schema: Option<&str>, independent: bool) -> Result<Self> {
         Ok(Self {
             client: Mutex::new(connect(url, schema, JOURNAL_MIGRATIONS).await?),
@@ -595,7 +554,6 @@ impl PgErasureJournal {
         })
     }
 
-    /// The client, reopened first if it was closed.
     async fn client(&self) -> Result<tokio::sync::MutexGuard<'_, Client>> {
         let mut c = self.client.lock().await;
         if c.is_closed() {
@@ -608,7 +566,6 @@ impl PgErasureJournal {
 #[async_trait]
 impl ErasureJournal for PgErasureJournal {
     async fn append(&self, record: ErasureRecord) -> Result<u64> {
-        // The stored record's own seq is ignored; the column is authoritative.
         let row = self
             .client()
             .await?

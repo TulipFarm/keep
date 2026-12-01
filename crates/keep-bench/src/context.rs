@@ -1,9 +1,3 @@
-//! Rendering histories and packing context bundles under token budgets.
-//!
-//! Every baseline produces a [`ContextBundle`]: the text placed in the answer
-//! prompt, its token count, which chunks and turns it contains, and an
-//! explicit truncation report whenever something visible was left out.
-
 use chrono::{DateTime, Utc};
 use keep_providers::Tokenizer;
 use serde::{Deserialize, Serialize};
@@ -29,13 +23,10 @@ pub fn render_turn(t: &Turn) -> String {
 pub struct Visibility {
     pub sessions: usize,
     pub turns: usize,
-    /// Sessions without a parseable date, kept visible and disclosed.
     pub undated_sessions: usize,
-    /// Sessions dated after the question and therefore withheld.
     pub future_sessions: usize,
 }
 
-/// The complete history visible at question time, in order.
 pub fn render_full_history(
     history: &History,
     asked_at: Option<DateTime<Utc>>,
@@ -64,15 +55,12 @@ pub fn render_full_history(
     (out, vis)
 }
 
-/// A retrievable unit cut from visible history.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Chunk {
     pub id: String,
-    /// Position in chronological order, for stable re-ordering.
     pub order: usize,
     pub session_id: String,
     pub turn_ids: Vec<String>,
-    /// Text that is indexed and placed in context.
     pub text: String,
 }
 
@@ -130,44 +118,30 @@ pub struct ContextBundle {
     pub text: String,
     pub tokens: usize,
     pub budget_tokens: Option<usize>,
-    /// Retrieval method declaration, e.g. the BM25 parameters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
-    /// Ids returned by retrieval, in rank order, before budget packing.
     pub retrieved_ids: Vec<String>,
-    /// Chunk ids actually placed in context.
     pub included_ids: Vec<String>,
-    /// Turn ids actually placed in context (for evidence recall).
     pub included_turn_ids: Vec<String>,
     pub visibility: Visibility,
-    /// Present whenever visible material was left out. Retrieval arms always
-    /// leave material out by design, so for them this records how much.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncation: Option<Truncation>,
-    /// Token cost of each block of a Keep context, in prompt order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocks: Vec<BlockTokens>,
 }
 
-/// Which allowance a context block is charged to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Slot {
-    /// The standing context injected before every turn (`standing_tokens`).
     Standing,
-    /// Evidence retrieved for this question (`evidence_tokens`).
     Evidence,
 }
 
-/// Tokens one block of a Keep context costs. Standing blocks together never
-/// exceed `standing_tokens`; evidence blocks never exceed `evidence_tokens`
-/// plus one separator per hit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockTokens {
     pub name: String,
     pub slot: Slot,
     pub tokens: usize,
-    /// The reservation this block was cut to fit.
     pub budget_tokens: usize,
 }
 
@@ -182,16 +156,12 @@ impl BlockTokens {
     }
 }
 
-/// Total tokens charged to `slot`, or `None` if no block uses it.
 pub fn slot_tokens(blocks: &[BlockTokens], slot: Slot) -> Option<usize> {
     let mut it = blocks.iter().filter(|b| b.slot == slot).peekable();
     it.peek()?;
     Some(it.map(|b| b.tokens).sum())
 }
 
-/// Greedily take chunks in rank order while they fit the budget (skipping a
-/// chunk that does not fit and trying the next), then present the selected
-/// chunks in chronological order.
 pub fn pack_ranked(
     ranked: &[&Chunk],
     total_visible: &[Chunk],
@@ -202,7 +172,6 @@ pub fn pack_ranked(
     let mut used = 0;
     let mut chosen: Vec<&Chunk> = Vec::new();
     for c in ranked {
-        // One newline separator per chunk.
         let cost = tokenizer.count(&c.text) + 1;
         if used + cost <= budget {
             used += cost;
@@ -292,7 +261,6 @@ mod tests {
         let h = history();
         let all = chunks(&h, None, Chunking::Turn);
         let tok = ApproxTokenizer;
-        // Rank the last chunk first.
         let ranked: Vec<&Chunk> = vec![&all[3], &all[0], &all[1], &all[2]];
         let budget = tok.count(&all[3].text) + tok.count(&all[0].text) + 2;
         let (text, ids, turns, tokens, trunc) = pack_ranked(&ranked, &all, budget, &tok, "budget");

@@ -5,6 +5,7 @@
 ```sh
 cargo fmt --all                                         # format
 cargo fmt --all --check
+python3 scripts/check-comments.py                       # no-comments ratchet
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy -p keep-server --all-targets --locked --features local-embeddings -- -D warnings
 cargo test --workspace --locked                         # offline
@@ -73,9 +74,19 @@ Release with `scripts/release.sh [auto|patch|minor|major|X.Y.Z]`; see
 - `fixtures/` — synthetic datasets and manifests used by tests.
 - `manifests/` — templates for real-data runs.
 - `docs/benchmarks/` — methodology; `docs/memory.md` — the Memory model;
-  `docs/knowledge.md` — Knowledge design; `docs/server.md` — the server.
+  `docs/knowledge.md` — Knowledge design; `docs/server.md` — the server;
+  `docs/adr/` — architecture decision records.
 
 ## Rules
+
+- No non-directive code comments in `.rs`, `.sh`, `.py`, `.ts`, `.js`, or `.mjs`
+  source files (including Rust `///`, `//!`, `//`, and `/* ... */`). Enforced
+  by `python3 scripts/check-comments.py` against `scripts/comment-ratchet.json`
+  in CI. Only shebangs (`#!`) and compiler/linter directives (`shellcheck`,
+  `noqa`, `type: ignore`, `@ts-expect-error`, etc.) are allowed; use
+  `#[schemars(description = ...)]` and `#[arg(help = ...)]` / `#[command(about = ...)]`
+  for runtime metadata, and record non-obvious architectural decisions in
+  `docs/adr/`.
 
 - Tests never download data or call real models. Use `fixtures/` and the mock
   providers.

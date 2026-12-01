@@ -1,43 +1,26 @@
-//! Scopes: who a call is for and which project it belongs to.
-//!
-//! A scope is a user plus an optional project. It maps onto the engines'
-//! own boundaries:
-//!
-//! - **Memory**: one tree per scope. A user scope and each of that user's
-//!   project scopes are separate trees, so projects never see each other's
-//!   files.
-//! - **Knowledge**: one corpus per user (the hard boundary), with one
-//!   visibility partition per scope. A project scope writes to its own
-//!   partition and reads its own plus the user's personal partition; a user
-//!   scope reads and writes only the personal partition.
-//!
-//! Agents that pass the same scope share the same Memory and Knowledge.
-
 use keep_knowledge::Access;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ApiError;
 
-/// Long enough for composite host ids such as `ws-<uuid>-m-<uuid>`.
 pub const MAX_ID_LEN: usize = 128;
 const USER_PARTITION: &str = "user";
 
-/// Who the call is for. Omitted fields fall back to the server's defaults.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(description = "Who the call is for. Omitted fields fall back to the server's defaults.")]
 #[serde(deny_unknown_fields)]
 pub struct ScopeArg {
-    /// User id, such as `alex`. Letters, digits, `.`, `_` and `-`.
+    #[schemars(description = "User id, such as `alex`. Letters, digits, `.`, `_` and `-`.")]
     #[serde(default)]
     pub user: Option<String>,
-    /// Project id, such as `billing-api`. Omit (and set no server default)
-    /// for the user's personal scope. Pass an empty string to force the
-    /// personal scope when the server has a default project.
+    #[schemars(
+        description = "Project id, such as `billing-api`. Omit (and set no server default) for the user's personal scope. Pass an empty string to force the personal scope when the server has a default project."
+    )]
     #[serde(default)]
     pub project: Option<String>,
 }
 
-/// A validated scope.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Scope {
     pub user: String,
@@ -54,7 +37,6 @@ impl Scope {
         Ok(Self { user, project })
     }
 
-    /// Apply a call's scope argument over the server defaults.
     pub fn resolve(arg: Option<&ScopeArg>, defaults: &Scope) -> Result<Self, ApiError> {
         let arg = arg.cloned().unwrap_or_default();
         let user = arg.user.unwrap_or_else(|| defaults.user.clone());
@@ -73,7 +55,6 @@ impl Scope {
         }
     }
 
-    /// The owning-scope label stored on the Memory tree.
     pub fn memory_scope(&self) -> String {
         match &self.project {
             Some(p) => format!("user:{}/project:{p}", self.user),
@@ -85,7 +66,6 @@ impl Scope {
         format!("user:{}", self.user)
     }
 
-    /// The partition this scope writes Knowledge into.
     pub fn partition(&self) -> String {
         match &self.project {
             Some(p) => format!("project:{p}"),
@@ -93,7 +73,6 @@ impl Scope {
         }
     }
 
-    /// The partitions this scope may read.
     pub fn access(&self) -> Access {
         match &self.project {
             Some(_) => Access::to([self.partition(), USER_PARTITION.into()]),

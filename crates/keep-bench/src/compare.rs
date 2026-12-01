@@ -1,17 +1,3 @@
-//! Compare a candidate arm with comparator arms from saved runs and evaluate
-//! the superiority gate.
-//!
-//! Comparisons are paired by question id. Against the full-context arm, only
-//! questions that fit full context are compared: the frozen fit mask decides
-//! when one is pinned; otherwise the questions where the full-context arm
-//! was available. Records are grouped by storage profile and the gate needs
-//! every required profile to pass on its own.
-//!
-//! Non-canonical runs (Copilot CLI or other development-track runs) are
-//! refused unless the caller opts in with [`CompareOptions::allow_non_canonical`].
-//! An opted-in report is stamped [`INTERNAL_NOTICE`] in every output and
-//! never passes the gate.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -63,22 +49,16 @@ pub struct ProfileResult {
     pub checks: Vec<Check>,
 }
 
-/// Heads every report built from non-canonical runs.
 pub const INTERNAL_NOTICE: &str = "INTERNAL / NON-CANONICAL: internal comparison of non-canonical runs; not comparable to published numbers and never a gate pass";
 
-/// Options for [`evaluate_with`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CompareOptions {
-    /// Let non-canonical runs into the comparison. Every run must then be
-    /// non-canonical, and the report is stamped [`INTERNAL_NOTICE`].
     pub allow_non_canonical: bool,
 }
 
-/// The stamp on a report built from non-canonical runs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InternalStamp {
     pub notice: String,
-    /// The distinct non-canonical labels carried by the runs.
     pub labels: Vec<String>,
     pub answer_model: String,
     pub judge_model: String,
@@ -86,7 +66,6 @@ pub struct InternalStamp {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GateReport {
-    /// Present only for internal comparisons of non-canonical runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub internal_non_canonical: Option<InternalStamp>,
     pub candidate: String,
@@ -116,8 +95,6 @@ fn usable(r: &QuestionRecord) -> bool {
     )
 }
 
-/// Pair the candidate with one comparator. Returns the pairs and how many
-/// candidate questions had no comparator partner.
 pub fn pair(
     records: &[&QuestionRecord],
     candidate: &str,
@@ -159,8 +136,6 @@ pub fn pair(
             }
         })
         .collect();
-    // Candidate failures and unavailability count as incorrect; exclusions
-    // drop the question from both sides.
     let cand: Vec<&QuestionRecord> = cand
         .into_iter()
         .filter(|r| !matches!(r.outcome, Outcome::Excluded { .. }))
@@ -195,8 +170,6 @@ fn completion(records: &[&QuestionRecord], arm: &str) -> Option<f64> {
     })
 }
 
-/// Provider, model, revision, reasoning effort and prompt version: what
-/// must match for two runs' accuracies to be comparable.
 pub fn model_identity(m: &ModelSpec) -> String {
     let provider = serde_json::to_value(m.provider)
         .ok()
@@ -222,7 +195,6 @@ fn non_canonical_label(r: &LoadedRun) -> Option<&str> {
         .or(r.manifest.non_canonical_label())
 }
 
-/// [`evaluate_with`] with default options: non-canonical runs are refused.
 pub fn evaluate(
     runs: &[LoadedRun],
     candidate: &str,
@@ -323,9 +295,6 @@ pub fn evaluate_with(
 
     let mut results = Vec::new();
     let mut global = Vec::new();
-    // Every comparator in every storage profile is one superiority test, and
-    // all of them form a single Holm family (G2: 2 comparators x 2 profiles
-    // = 4 tests). A single-profile comparison is a family of its comparators.
     let mut families = Vec::new();
     let mut unpaired_by_profile = Vec::new();
     for (key, group) in &profiles {

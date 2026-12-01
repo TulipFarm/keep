@@ -1,7 +1,3 @@
-//! Where tool calls run: in this process ([`KeepService`]) or on a shared
-//! `keep serve` daemon ([`HttpBackend`]). The MCP front end talks to either
-//! through [`Backend`], so both expose the same tools and error codes.
-
 use std::path::Path;
 use std::time::Duration;
 
@@ -13,13 +9,10 @@ use crate::api::{tool, unknown_tool};
 use crate::error::{ApiError, ErrorCode};
 use crate::service::KeepService;
 
-/// Header carrying a random id per client process, so a daemon can tell
-/// sessions apart (for example for per-session evidence budgets).
 pub const SESSION_HEADER: &str = "x-keep-session";
 
 #[async_trait]
 pub trait Backend: Send + Sync {
-    /// Run one tool. `args` is the tool's JSON arguments, or `null`.
     async fn call(&self, tool: &str, args: Value) -> Result<Value, ApiError>;
 }
 
@@ -30,8 +23,6 @@ impl Backend for KeepService {
     }
 }
 
-/// Default scope fields a client fills in when a call leaves them out.
-/// Unset fields fall through to the daemon's own defaults.
 #[derive(Clone, Debug, Default)]
 pub struct ScopeDefaults {
     pub user: Option<String>,
@@ -59,8 +50,6 @@ impl ScopeDefaults {
     }
 }
 
-/// Forwards every call to `POST {base}/v1/{area}/{op}` on a `keep serve`
-/// daemon, and turns its error bodies back into [`ApiError`]s.
 pub struct HttpBackend {
     client: reqwest::Client,
     base: String,
@@ -70,9 +59,6 @@ pub struct HttpBackend {
 }
 
 impl HttpBackend {
-    /// `base` is the daemon's URL, such as `http://127.0.0.1:7357`.
-    /// `ca_pem` adds a trusted root, for a daemon with a private
-    /// certificate.
     pub fn new(
         base: &str,
         token: Option<String>,
@@ -119,7 +105,6 @@ impl HttpBackend {
         req
     }
 
-    /// `GET /v1/health`: the daemon's storage, scope defaults and version.
     pub async fn health(&self) -> Result<Value, ApiError> {
         let res = self
             .request(reqwest::Method::GET, "/v1/health")

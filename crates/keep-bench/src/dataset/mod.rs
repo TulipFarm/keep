@@ -1,11 +1,3 @@
-//! One normalised conversation/question schema for every benchmark.
-//!
-//! Loaders separate what an agent may see (the [`History`]: sessions and
-//! turns, with no labels) from what only the scorer may see (each
-//! [`Question`]'s gold answer and evidence ids). Baselines receive histories
-//! and a [`Query`], never a `Question`, so gold answers and evidence flags
-//! cannot leak into ingestion or retrieval by construction.
-
 pub mod annotations;
 pub mod locomo;
 pub mod longmemeval;
@@ -40,7 +32,6 @@ impl DatasetKind {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Turn {
-    /// Deterministic, dataset-scoped id, e.g. `conv-1:D1:3`.
     pub id: String,
     pub session_id: String,
     pub role: Role,
@@ -55,16 +46,12 @@ pub struct Session {
     pub turns: Vec<Turn>,
 }
 
-/// An independent history: one LoCoMo conversation, or one LongMemEval
-/// question's haystack. It is the unit of reset, isolation and bootstrap
-/// resampling.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct History {
     pub id: String,
     pub sessions: Vec<Session>,
 }
 
-/// What a baseline may see about a question.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Query {
     pub id: String,
@@ -73,23 +60,16 @@ pub struct Query {
     pub asked_at: Option<DateTime<Utc>>,
 }
 
-/// Scorer-only data for one question.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Question {
     pub id: String,
     pub history_id: String,
     pub query: Query,
-    /// Gold answer as the dataset states it, converted to text.
     pub answer: String,
-    /// Normalised category label, e.g. `temporal-reasoning` or `cat-2`.
     pub category: String,
-    /// True when the correct behaviour is to say the answer is unknown.
     pub abstention: bool,
-    /// Turn ids the dataset marks as evidence. Never shown to baselines
-    /// except the explicitly labelled oracle diagnostic.
     pub evidence_turn_ids: Vec<String>,
     pub evidence_session_ids: Vec<String>,
-    /// LoCoMo adversarial questions carry a plausible wrong answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distractor: Option<String>,
 }
@@ -100,7 +80,6 @@ pub struct Dataset {
     pub source_hash: ContentHash,
     pub histories: Vec<History>,
     pub questions: Vec<Question>,
-    /// Non-fatal oddities found while loading, kept for the report.
     pub warnings: Vec<String>,
 }
 
@@ -148,9 +127,6 @@ impl Dataset {
 }
 
 impl History {
-    /// Sessions known at question time. Sessions dated after the question are
-    /// withheld; sessions with unknown dates are kept and counted so the
-    /// report can disclose them.
     pub fn visible_sessions(&self, asked_at: Option<DateTime<Utc>>) -> (Vec<&Session>, usize) {
         let mut undated = 0;
         let visible = self
@@ -169,12 +145,10 @@ impl History {
     }
 }
 
-/// Parse a dataset timestamp. Datasets give local wall-clock times without a
-/// zone; they are stored as UTC so ordering is preserved.
 pub fn parse_timestamp(raw: &str) -> Option<DateTime<Utc>> {
     const FORMATS: &[&str] = &[
-        "%Y/%m/%d (%a) %H:%M",   // LongMemEval
-        "%I:%M %p on %d %B, %Y", // LoCoMo
+        "%Y/%m/%d (%a) %H:%M",
+        "%I:%M %p on %d %B, %Y",
         "%Y-%m-%dT%H:%M:%S",
         "%Y-%m-%d %H:%M:%S",
     ];
@@ -185,7 +159,6 @@ pub fn parse_timestamp(raw: &str) -> Option<DateTime<Utc>> {
         .map(|n| n.and_utc())
 }
 
-/// Convert a JSON answer (string, number or list) to text.
 pub fn answer_text(value: &serde_json::Value) -> Option<String> {
     match value {
         serde_json::Value::String(s) => Some(s.clone()),

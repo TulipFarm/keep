@@ -1,11 +1,3 @@
-//! In-process snapshots of a corpus for visibility-first search.
-//!
-//! [`crate::engine::LexicalMode::Bm25`] ranks only items the reader may see
-//! at the requested time. It loads every chunk and fact of a corpus once per
-//! partition generation, keeps a few corpora in memory, and builds a BM25
-//! index per distinct visible set, so a question asked before later sessions
-//! were recorded never loses candidates to items it cannot see.
-
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -14,28 +6,20 @@ use keep_store::{Bm25Index, Bm25Params};
 use crate::model::{Access, Chunk, Fact};
 use crate::temporal::{AsOf, chunk_visible, fact_as_of};
 
-/// Corpora kept loaded at once.
 const SNAPSHOTS: usize = 8;
-/// BM25 indexes kept per corpus, one per distinct visible set.
 const INDEXES: usize = 16;
 
 pub(crate) struct Snapshot {
-    /// Partitions and generations the snapshot was loaded at.
     pub key: Vec<(String, i64)>,
     pub chunks: Vec<Chunk>,
     pub facts: Vec<Fact>,
-    /// Facts by partition, subject and predicate, for restricted reads.
     groups: HashMap<(String, String, String), Vec<usize>>,
     indexes: Mutex<VecDeque<(Vec<u32>, Arc<Bm25Index>)>>,
 }
 
-/// What one reader may see in a snapshot: indexes into `chunks` (first) and
-/// `facts` (offset by the chunk count), in snapshot order.
 pub(crate) struct Visible {
     pub items: Vec<u32>,
-    /// Point id to position in `items`.
     pub by_id: HashMap<String, u32>,
-    /// Items in readable partitions that this reader cannot see yet.
     pub hidden: usize,
 }
 
@@ -67,8 +51,6 @@ impl Snapshot {
         }
     }
 
-    /// `f` as a read limited to `allowed` sources sees it; see
-    /// [`crate::resolve::restrict`].
     pub fn restricted(&self, f: &Fact, allowed: &BTreeSet<String>) -> Option<Fact> {
         let key = (f.partition.clone(), f.subject.clone(), f.predicate.clone());
         let group: Vec<&Fact> = self
@@ -79,8 +61,6 @@ impl Snapshot {
         crate::resolve::restrict(f, allowed, &group)
     }
 
-    /// With `sources`, only chunks of those sources and facts with evidence
-    /// from them (judged on that evidence alone) are visible.
     pub fn visible(
         &self,
         parts: &[String],
@@ -127,8 +107,6 @@ impl Snapshot {
         }
     }
 
-    /// BM25 over the visible chunks as a hit shows them (date, speaker and
-    /// text, so questions that name a speaker match) and facts' claims.
     pub fn bm25(&self, params: Bm25Params, visible: &Visible) -> Arc<Bm25Index> {
         let mut cache = self.indexes.lock().expect("snapshot lock");
         if let Some((_, idx)) = cache.iter().find(|(k, _)| *k == visible.items) {
@@ -153,7 +131,6 @@ impl Snapshot {
     }
 }
 
-/// The most recently used corpus snapshots.
 #[derive(Default)]
 pub(crate) struct Snapshots(Mutex<VecDeque<(String, Arc<Snapshot>)>>);
 

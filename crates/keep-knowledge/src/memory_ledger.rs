@@ -1,7 +1,3 @@
-//! In-process ledger for tests, dry runs and small embedded uses. It follows
-//! exactly the same contract as the Postgres ledger (the conformance suite
-//! runs against both) but keeps nothing across restarts.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
@@ -18,7 +14,6 @@ use crate::model::{
     JobState, NewJob, Source, Time, digest_hex,
 };
 
-/// How long a claimed job stays leased before another worker may take it.
 pub const LEASE_SECONDS: i64 = 300;
 
 type Key = (String, String);
@@ -33,7 +28,6 @@ struct State {
     episodes: BTreeMap<Key, Episode>,
     chunks: BTreeMap<Key, Chunk>,
     entities: BTreeMap<Key, Entity>,
-    /// (corpus, entity id) -> alias -> sources that stated it.
     aliases: BTreeMap<Key, BTreeMap<String, BTreeSet<String>>>,
     facts: BTreeMap<Key, Fact>,
     jobs: Vec<Job>,
@@ -42,7 +36,6 @@ struct State {
     generations: BTreeMap<Key, i64>,
     index_cache: BTreeMap<Key, (i64, String)>,
     journal: Vec<ErasureEntry>,
-    /// (corpus, chunk id) -> stored vector.
     vectors: BTreeMap<Key, Kept>,
 }
 
@@ -76,15 +69,11 @@ impl State {
         }
     }
 
-    /// Delete a source and everything derived only from it.
     fn purge(&mut self, corpus: &str, source_id: &str, now: Time) -> Option<PurgeReport> {
         let src = self.sources.remove(&key(corpus, source_id))?;
         Some(self.purge_episodes(corpus, &src, None, true, now))
     }
 
-    /// Delete episodes of `src` (all of them with `None`) and everything
-    /// derived only from them. With `forget` the source's stored vectors go
-    /// at once; otherwise removed chunks' vectors wait out the grace period.
     fn purge_episodes(
         &mut self,
         corpus: &str,
@@ -159,8 +148,6 @@ impl State {
             splice_versions(f, &dead);
         }
 
-        // Aliases are recorded per source, not per episode: they stay while
-        // any episode of the source does.
         if !survivors {
             for (_, m) in s.aliases.iter_mut().filter(|((c, _), _)| c == corpus) {
                 for srcs in m.values_mut() {
@@ -211,7 +198,6 @@ impl State {
         self.entity_with_aliases_from(e, None)
     }
 
-    /// Aliases of `e`; with `sources`, only those stated by one of them.
     fn aliases_of(&self, e: &Entity, sources: Option<&[String]>) -> BTreeSet<String> {
         self.aliases
             .get(&key(&e.corpus, &e.id))
@@ -254,7 +240,6 @@ impl MemoryLedger {
     }
 }
 
-/// Whether a fact has evidence from one of `sources` (any fact without a filter).
 fn supported_by(f: &Fact, sources: Option<&[String]>) -> bool {
     sources.is_none_or(|ids| f.evidence.iter().any(|e| ids.contains(&e.source_id)))
 }
@@ -295,7 +280,6 @@ impl Ledger for MemoryLedger {
         let mut fresh = BTreeSet::new();
         for e in &batch.episodes {
             match s.episodes.get(&key(corpus, &e.id)) {
-                // Purged below before the new revision is inserted.
                 Some(old) if old.source_id == src.id && purging(&e.id) => {
                     fresh.insert(e.id.clone());
                 }
@@ -574,7 +558,6 @@ impl Ledger for MemoryLedger {
             let f = s.facts.get_mut(&key(corpus, &e.fact_id)).expect("checked");
             if !f.evidence.iter().any(|x| x.id == e.id) {
                 f.evidence.push(e.clone());
-                // Same order as the Postgres ledger.
                 f.evidence
                     .sort_by(|a, b| (a.recorded_at, &a.id).cmp(&(b.recorded_at, &b.id)));
             }
@@ -1105,9 +1088,6 @@ impl Ledger for MemoryLedger {
     }
 }
 
-/// Remove the effects of deleted facts on surviving version chains. A
-/// version caused by a deleted fact is dropped and the version before it
-/// becomes current again; if it was the first version, it is reopened.
 pub fn splice_versions(f: &mut Fact, dead: &BTreeSet<String>) {
     let mut i = 0;
     while i < f.versions.len() {

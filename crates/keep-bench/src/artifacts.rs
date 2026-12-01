@@ -1,8 +1,3 @@
-//! Per-question records and run directories.
-//!
-//! One JSON line per (arm, seed, question). Every outcome is an explicit
-//! state: a question that was not answered says why.
-
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -16,18 +11,11 @@ use crate::metrics::AnswerMetrics;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Outcome {
-    /// The model returned an answer (it may still be wrong).
     Answered,
-    /// The arm cannot serve this question by design, e.g. full context that
-    /// exceeds the model's window.
     Unavailable { reason: String },
-    /// The arm is declared but not implemented in this build.
     NotRun { reason: String },
-    /// Removed by the corrected gold track.
     Excluded { reason: String },
-    /// Context building or the answer call failed.
     Failed { error: String },
-    /// A dry run: nothing was dispatched.
     Estimated,
 }
 
@@ -47,17 +35,9 @@ impl Outcome {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum JudgeOutcome {
-    Judged {
-        correct: bool,
-    },
-    /// The judge replied without a parseable verdict. Counted as incorrect
-    /// and reported separately.
-    Malformed {
-        reply: String,
-    },
-    Failed {
-        error: String,
-    },
+    Judged { correct: bool },
+    Malformed { reply: String },
+    Failed { error: String },
     Skipped,
 }
 
@@ -65,7 +45,6 @@ pub enum JudgeOutcome {
 pub struct PromptRecord {
     pub version: String,
     pub sha256: ContentHash,
-    /// Full messages unless the manifest asks for hashes only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub messages: Option<Vec<Message>>,
     pub input_tokens: usize,
@@ -86,10 +65,8 @@ pub struct CallRecord {
     pub finish_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
-    /// Harness billing (AI credits, hidden overhead tokens) when reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub billing: Option<keep_providers::Billing>,
-    /// The model the endpoint reported for this call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -135,8 +112,6 @@ impl ContextRecord {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QuestionRecord {
     pub run_id: String,
-    /// The run's non-canonical banner, repeated on every record so no line
-    /// can be quoted without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub non_canonical: Option<String>,
     pub manifest_hash: ContentHash,
@@ -148,10 +123,8 @@ pub struct QuestionRecord {
     pub history_id: String,
     pub category: String,
     pub abstention: bool,
-    /// Gold answer used for scoring on this run's track.
     pub gold: String,
     pub gold_corrected: bool,
-    /// Whether full context fits per the frozen fit mask, when one is pinned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fits_full_context: Option<bool>,
     pub outcome: Outcome,
@@ -164,12 +137,8 @@ pub struct QuestionRecord {
     pub judge: JudgeOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judge_call: Option<CallRecord>,
-    /// How the verdict was reached when the manifest asks for judge
-    /// consistency: its cache key, whether it was reused, and the votes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judge_consistency: Option<crate::judge::JudgeConsistencyRecord>,
-    /// The scored answer, when the prompt asks for working notes before a
-    /// final answer line (answer-v6, answer-v7). `answer.text` keeps the whole reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_answer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -177,7 +146,6 @@ pub struct QuestionRecord {
 }
 
 impl QuestionRecord {
-    /// 1 when judged correct; 0 for every other state that counts.
     pub fn correct(&self) -> bool {
         matches!(self.judge, JudgeOutcome::Judged { correct: true })
     }
@@ -206,7 +174,6 @@ pub fn read_records(path: &Path) -> anyhow::Result<Vec<QuestionRecord>> {
         .collect()
 }
 
-/// Create a fresh run directory; refuses to reuse an existing one.
 pub fn create_run_dir(root: &Path, run_id: &str) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(root)?;
     let dir = root.join(run_id);

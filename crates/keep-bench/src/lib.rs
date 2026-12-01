@@ -1,10 +1,3 @@
-//! Keep's research harness.
-//!
-//! Everything here runs offline by default. Remote model calls need an
-//! explicit manifest switch, the `--allow-model-calls` flag, pinned models
-//! and non-zero budget caps; otherwise they are refused before any request
-//! is built.
-
 pub mod ablation;
 pub mod artifacts;
 pub mod baselines;

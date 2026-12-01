@@ -1,5 +1,3 @@
-//! Load and check everything a manifest pins before any arm runs.
-
 use std::collections::HashSet;
 
 use keep_core::ContentHash;
@@ -19,7 +17,6 @@ pub struct Prepared {
     pub subset_size: Option<usize>,
 }
 
-/// Load the full dataset and verify its pinned hash (no split applied).
 pub fn load_dataset(m: &LoadedManifest) -> anyhow::Result<Dataset> {
     let spec = &m.manifest.dataset;
     let bytes = m.read_pinned(&crate::manifest::PinnedFile {
@@ -33,9 +30,6 @@ pub fn prepare(m: &LoadedManifest, unseal: bool) -> anyhow::Result<Prepared> {
     prepare_scoped(m, unseal, false)
 }
 
-/// [`prepare`] for a run that may consume the holdout when the manifest's
-/// protocol asks for the full set. Also applies the protocol's question
-/// filter, after the split and subset.
 pub fn prepare_scoped(
     m: &LoadedManifest,
     unseal: bool,
@@ -75,8 +69,6 @@ pub fn prepare_scoped(
     }
     let mut dataset = load_dataset(m)?;
 
-    // The split is defined over the whole dataset, so it is applied before
-    // any subset narrows the question list.
     let split = holdout::apply_scoped(&m.manifest, &mut dataset, unseal, consume_holdout)?;
 
     let mut subset_size = None;
@@ -145,8 +137,6 @@ pub fn prepare_scoped(
     })
 }
 
-/// The commitment string for a manifest's holdout definition over its
-/// pinned dataset.
 pub fn seal(m: &LoadedManifest) -> anyhow::Result<(ContentHash, usize, usize)> {
     let ds = load_dataset(m)?;
     let h = &m.manifest.holdout;
@@ -158,9 +148,6 @@ pub fn seal(m: &LoadedManifest) -> anyhow::Result<(ContentHash, usize, usize)> {
     ))
 }
 
-/// Structural validation plus every check that needs the pinned files:
-/// dataset hash, holdout commitment, subset, annotations, fit mask and
-/// prompt versions. Does not unseal anything.
 pub fn check(m: &LoadedManifest) -> Vec<crate::manifest::Issue> {
     use crate::manifest::Issue;
     let mut issues = m.manifest.validate();
@@ -240,9 +227,6 @@ pub fn check(m: &LoadedManifest) -> Vec<crate::manifest::Issue> {
     issues
 }
 
-/// Length-only full-context fit mask over the whole pinned dataset
-/// (development and holdout), computed from prompt lengths alone so it can
-/// be frozen before any answer is seen.
 pub fn compute_fit_mask(m: &LoadedManifest) -> anyhow::Result<FitMask> {
     let full = load_dataset(m)?;
     let a = &m.manifest.models.answer;

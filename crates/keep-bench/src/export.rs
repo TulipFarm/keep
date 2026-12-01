@@ -1,27 +1,3 @@
-//! Export an arm's retrieval for external evaluation harnesses.
-//!
-//! `keep-bench export` builds each arm's context for every question (no
-//! answer or judge model is called) and writes it in the per-question
-//! format of Mem0's open `memory-benchmarks` harness, so that harness can
-//! answer and judge it unmodified with `--evaluate-only`. `keep-bench
-//! hypotheses` turns a finished run's answers into the hypothesis file of
-//! the official LongMemEval evaluation script.
-//!
-//! Layout written under the output directory:
-//!
-//! ```text
-//! export.json                       what was exported, hashes, commands
-//! id_map.json                       Keep question id -> harness ids
-//! dataset.json                      reference data for the harness
-//! <arm>/predicted_<project>/*.json  one retrieval file per question
-//! ```
-//!
-//! For LoCoMo, `dataset.json` holds the exported conversations in their
-//! original order with `qa` narrowed to the exported questions, so the
-//! harness's `conv{i}_q{j}` indices match. For LongMemEval it holds the
-//! exported question entries without `haystack_sessions`, which neither
-//! harness reads when evaluating saved retrieval.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -37,14 +13,10 @@ use crate::runner::{Mode, RunOptions, Selection, run_selected};
 
 pub const EXPORT_SCHEMA: &str = "keep-export-v1";
 
-/// One question as the harness will see it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IdMapEntry {
     pub keep_question_id: String,
-    /// The harness's question id (`conv{i}_q{j}` for LoCoMo, the dataset's
-    /// own id for LongMemEval).
     pub harness_question_id: String,
-    /// LoCoMo: indices in the original dataset file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_conversation_idx: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,10 +28,6 @@ pub struct ArmExport {
     pub arm: String,
     pub output_dir: String,
     pub written: usize,
-    /// Questions with no retrieval file because the arm could not build a
-    /// context (for example full context larger than the answer window).
-    /// The harness refuses to evaluate until they exist, so the gap is
-    /// never silently scored.
     pub missing: BTreeMap<String, String>,
 }
 
@@ -80,7 +48,6 @@ pub struct ExportReport {
     pub reference_file: String,
     pub reference_sha256: ContentHash,
     pub arms: Vec<ArmExport>,
-    /// Shell commands that evaluate this export with the external harness.
     pub commands: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub non_canonical: Option<String>,
@@ -89,13 +56,10 @@ pub struct ExportReport {
 pub struct ExportRequest {
     pub out: PathBuf,
     pub project: String,
-    /// Export each context as one undated memory instead of segmenting it.
     pub single_memory: bool,
     pub selection: Selection,
 }
 
-/// Retrieval results in the shape of Mem0's `format_search_results`:
-/// ranked by descending score, with ids that name the arm and question.
 pub fn search_results(arm: &str, question_id: &str, memories: &[Memory]) -> Vec<Value> {
     let n = memories.len().max(1) as f64;
     memories
@@ -283,8 +247,6 @@ fn outcome_reason(o: &Outcome) -> String {
     }
 }
 
-/// `(conversation index, qa index)` from a Keep LoCoMo question id
-/// (`{sample_id}:q{qa index}`) and the original file.
 fn locomo_position(raw: &Value, keep_id: &str) -> anyhow::Result<(usize, usize)> {
     let (sample, q) = keep_id
         .rsplit_once(":q")
@@ -369,7 +331,6 @@ fn longmemeval_reference(
     Ok((Value::Array(out), map))
 }
 
-/// Python's `str()` of a JSON answer, as the harnesses apply it.
 fn py_str(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -415,7 +376,6 @@ fn locomo_file(
     }))
 }
 
-/// Mem0's reference date: the raw date of the last session by number.
 fn locomo_reference_date(sample: &Value) -> Value {
     let Some(conv) = sample["conversation"].as_object() else {
         return Value::Null;
@@ -494,16 +454,12 @@ fn commands(
         .collect()
 }
 
-/// One line of the official LongMemEval hypothesis file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Hypothesis {
     pub question_id: String,
     pub hypothesis: String,
 }
 
-/// Hypotheses for one arm and seed of a finished run, in record order.
-/// Questions without an answer get an empty hypothesis so they are scored
-/// (as wrong) rather than dropped; the count is returned beside them.
 pub fn hypotheses(
     records: &[QuestionRecord],
     arm: &str,
@@ -541,7 +497,6 @@ pub fn write_hypotheses(path: &Path, hyps: &[Hypothesis]) -> anyhow::Result<()> 
     crate::artifacts::write_jsonl(path, hyps)
 }
 
-/// Read a hypothesis file back.
 pub fn read_hypotheses(path: &Path) -> anyhow::Result<Vec<Hypothesis>> {
     std::fs::read_to_string(path)?
         .lines()

@@ -1,24 +1,3 @@
-//! Bearer tokens and what each may touch.
-//!
-//! Two sources of tokens, both optional:
-//!
-//! - `KEEP_API_TOKEN`: one administrator token with full access.
-//! - A tokens file (`--tokens-file`), TOML, mapping each token's SHA-256
-//!   hash to the users and projects it may use and its permissions:
-//!
-//! ```toml
-//! [[token]]
-//! name = "laptop-agents"
-//! sha256 = "<64 hex characters from `keep token hash`>"
-//! users = ["alex"]          # or ["*"]
-//! projects = ["api", "web"] # or ["*"]; [] for none
-//! personal = true           # may name the user's personal scope
-//! permissions = ["read", "write"] # and "admin" for administrative tools
-//! ```
-//!
-//! Only hashes are stored. A presented token is hashed and compared with
-//! every entry in constant time.
-
 use std::path::Path;
 
 use serde::Deserialize;
@@ -30,7 +9,6 @@ use crate::api::ToolSpec;
 use crate::error::{ApiError, ErrorCode};
 use crate::scope::{Scope, ScopeArg};
 
-/// Tools that change the whole corpus and need the `admin` permission.
 pub const ADMIN_TOOLS: &[&str] = &["knowledge_rebuild_projection"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -61,7 +39,6 @@ impl Permission {
     }
 }
 
-/// A list of ids, or `*` for any.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ids {
     Any,
@@ -103,7 +80,6 @@ impl Ids {
     }
 }
 
-/// What one token may do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Grant {
     pub name: String,
@@ -122,13 +98,10 @@ impl Grant {
             }
     }
 
-    /// The user to use when a call names none, if the grant implies one.
     fn default_user(&self) -> Option<&str> {
         self.users.single()
     }
 
-    /// The project to use when a call names none: `Some(None)` for the
-    /// personal scope, if that is the only scope the grant allows.
     fn default_project(&self) -> Option<Option<&str>> {
         match (self.projects.single(), self.personal) {
             (Some(p), false) => Some(Some(p)),
@@ -138,18 +111,14 @@ impl Grant {
     }
 }
 
-/// Who made a request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Principal {
-    /// No authentication is configured (loopback only).
     Open,
-    /// The `KEEP_API_TOKEN` administrator.
     Admin,
     Token(Grant),
 }
 
 impl Principal {
-    /// A stable, non-secret label for budgets and logs.
     pub fn label(&self) -> &str {
         match self {
             Principal::Open => "open",
@@ -158,10 +127,6 @@ impl Principal {
         }
     }
 
-    /// Check `spec` may run with `args`, and pin the call's scope: a
-    /// missing user or project is filled from the grant when it allows only
-    /// one, otherwise from the server's defaults, and the result is written
-    /// back so the service sees exactly the scope that was checked.
     pub fn authorize(
         &self,
         spec: &ToolSpec,
@@ -222,7 +187,6 @@ fn denied(message: String) -> ApiError {
     ApiError::new(ErrorCode::PermissionDenied, message).with_reason("SCOPE_NOT_ALLOWED")
 }
 
-/// Every configured token.
 #[derive(Clone, Debug, Default)]
 pub struct Auth {
     admin: Option<[u8; 32]>,
@@ -230,7 +194,6 @@ pub struct Auth {
 }
 
 impl From<Option<String>> for Auth {
-    /// Only an administrator token, or none.
     fn from(admin: Option<String>) -> Self {
         Self::new(admin.as_deref(), Vec::new())
     }
@@ -264,8 +227,6 @@ impl Auth {
         }
     }
 
-    /// No token is needed: neither an administrator token nor a tokens
-    /// file is configured.
     pub fn is_open(&self) -> bool {
         self.admin.is_none() && self.tokens.is_empty()
     }
@@ -274,7 +235,6 @@ impl Auth {
         self.tokens.len()
     }
 
-    /// Load a tokens file, with `admin` as the administrator token.
     pub fn load(admin: Option<&str>, path: &Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("reading tokens file {}: {e}", path.display()))?;
@@ -329,8 +289,6 @@ impl Auth {
         Ok(out)
     }
 
-    /// Who presented `token`, or `None` if it matches nothing. Every entry
-    /// is compared, in constant time, whatever matches.
     pub fn identify(&self, token: Option<&str>) -> Option<Principal> {
         if self.is_open() {
             return Some(Principal::Open);
@@ -362,12 +320,10 @@ pub fn digest(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
-/// The hex SHA-256 of a token, as written in a tokens file.
 pub fn hash_hex(token: &str) -> String {
     hex::encode(digest(token))
 }
 
-/// A new random token: 32 bytes from the OS, hex encoded.
 pub fn new_token() -> String {
     use rand::TryRng;
     let mut bytes = [0u8; 32];
@@ -506,8 +462,6 @@ permissions = ["read", "write", "admin"]
         assert_eq!(out["scope"]["user"], "alex");
         let out = run("t-mine", "memory_read", Value::Null).unwrap();
         assert_eq!(out["scope"], json!({ "user": "alex", "project": "" }));
-        // Ambiguous: falls back to the server default user `local`, which
-        // the reader may use, in the personal scope.
         let out = run("t-reader", "memory_read", json!({})).unwrap();
         assert_eq!(out["scope"], json!({ "user": "local", "project": "" }));
     }

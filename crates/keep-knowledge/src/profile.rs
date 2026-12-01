@@ -1,13 +1,3 @@
-//! Ready-made storage profiles.
-//!
-//! - `in-memory`: everything in process; for tests and dry runs.
-//! - `postgres-vector`: Postgres ledger plus a pgvector projection in the
-//!   same database.
-//! - `postgres-qdrant`: Postgres ledger plus a Qdrant projection.
-//!
-//! In every profile the ledger is the only authority. Vector points can be
-//! dropped and rebuilt with [`Knowledge::rebuild_projection`].
-
 use std::sync::Arc;
 
 use keep_postgres::PgVectorIndex;
@@ -43,8 +33,6 @@ pub async fn postgres_qdrant(
     postgres_qdrant_with_ca(postgres_url, qdrant_url, qdrant_api_key, None).await
 }
 
-/// [`postgres_qdrant`], also trusting the PEM certificates in `qdrant_ca`
-/// for an `https://` Qdrant behind a private CA.
 pub async fn postgres_qdrant_with_ca(
     postgres_url: &str,
     qdrant_url: &str,

@@ -1,61 +1,4 @@
 #!/usr/bin/env bash
-# Run the canonical G2 manifests against the pinned gpt-6-luna deployment on
-# Azure OpenAI. See docs/benchmarks/running-g2.md.
-#
-#   scripts/run-g2-azure.sh --estimate-only
-#   scripts/run-g2-azure.sh --set v2 --estimate-only
-#   scripts/run-g2-azure.sh --max-usd 250
-#   scripts/run-g2-azure.sh --max-usd 300 --phase confirmation
-#   scripts/run-g2-azure.sh --max-usd 300 --smoke questions.txt --smoke-usd 1
-#
-# Every invocation first validates and dry-runs each manifest it would run
-# (no model or database call) and prints the estimates. --estimate-only stops
-# there. Otherwise --max-usd is required: the hard cap on committed spend
-# across every G2 run in the G2 spend ledger. Each run reserves its
-# manifest's budget.max_cost_usd before its first call, and the harness
-# refuses any run that would take the ledger past the cap.
-#
-# Options:
-#   --max-usd N          hard spend cap in USD (required unless --estimate-only)
-#   --phase P            development (default) or confirmation; confirmation
-#                        reads and scores the sealed holdout and asks you to
-#                        type "unseal" before even estimating it
-#   --set S              manifest set (default $KEEP_G2_SET or v1): v1 runs
-#                        manifests/g2/<dataset>[-confirmation][-pgvector].toml
-#                        (candidate keep-mk7, keep-mk6 reported); v2 runs the
-#                        same names ending -v2 (candidate keep-mk8, keep-mk7
-#                        reported). Both use full-context-v7 and dense-6k-v7
-#   --candidate ARM      the frozen candidate (default $KEEP_G2_CANDIDATE or
-#                        the set's); the one setting to change to swap it. It
-#                        must be an arm of every manifest run, and must equal
-#                        [confirmation].frozen_candidate for confirmation runs
-#   --datasets LIST      comma-separated (default longmemeval-s,locomo)
-#   --profiles LIST      comma-separated storage profiles (default
-#                        postgres-qdrant,postgres-vector; the gate needs both)
-#   --capacity UNITS     the deployment's capacity if raised above the 100
-#                        units (100,000 tokens/min) the manifests assume;
-#                        paces calls at 95% of UNITS x 1,000 tokens and
-#                        UNITS x 6 requests per minute. Pacing does not
-#                        change what is measured; run.json records it
-#   --concurrency N      calls in flight at once (questions answered and
-#                        judged, sessions extracted or summarised), in
-#                        place of the manifests' dispatch.concurrency (4);
-#                        16 suits capacity 2000. Like pacing it does not
-#                        change what is measured or the manifest hash;
-#                        run.json records it
-#   --smoke FILE         development only: run just the candidate on the
-#                        question ids in FILE (one per line),
-#                        on the first dataset and profile, to check the
-#                        deployment, the version pin and the pacing first
-#   --smoke-usd N        hold the smoke run to N USD (default 5); --max-usd
-#                        stays the cap on all G2 spend
-#   --estimate-only      print the dry runs and stop
-#
-# Reads credentials from ~/.keep/env (override with KEEP_ENV_FILE), which
-# must be readable by its owner only; values are never printed. Runs are
-# sequential: the pacer that keeps calls under the deployment's quota is
-# per process, so never start two G2 runs against the same deployment at
-# once.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -95,8 +38,6 @@ while (($#)); do
 done
 
 [[ "$phase" == development || "$phase" == confirmation ]] || die "--phase must be development or confirmation"
-# Each set is frozen with its arms: the default candidate and the arms
-# reported beside the gate. The gate's two comparators are the same in both.
 case "$set_name" in
 v1) suffix="" default_candidate=keep-mk7 reported=(keep-mk6) ;;
 v2) suffix="-v2" default_candidate=keep-mk8 reported=(keep-mk7) ;;

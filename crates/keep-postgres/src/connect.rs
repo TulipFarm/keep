@@ -1,20 +1,3 @@
-//! Opening Postgres connections, locally or to a remote managed database.
-//!
-//! Every Keep crate that talks to Postgres connects through [`connect`], so
-//! one TLS policy applies everywhere:
-//!
-//! - `sslmode=disable`: plaintext. Use it only on a private network, such as
-//!   a Compose network.
-//! - `sslmode=prefer`: TLS if the server offers it, else plaintext. Honoured
-//!   only for loopback hosts and Unix sockets; for any other host it is
-//!   treated as `require`, so a remote connection is never downgraded.
-//! - `sslmode=require`, `verify-ca`, `verify-full`: TLS is required.
-//!
-//! Without `sslmode`, loopback hosts and Unix sockets use `prefer` and every
-//! other host `require`. Whenever TLS is used the server certificate and host
-//! name are verified, unlike libpq's `require`. Trusted roots are the
-//! Mozilla set plus, if given, the PEM file in `sslrootcert`.
-
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -50,8 +33,6 @@ pub enum Tls {
     Require,
 }
 
-/// A connection URL split into what tokio-postgres understands and Keep's
-/// TLS settings.
 #[derive(Debug)]
 pub struct Target {
     pub config: Config,
@@ -59,8 +40,6 @@ pub struct Target {
     pub root_cert: Option<PathBuf>,
 }
 
-/// Parse `url` and decide the TLS policy. Accepts `postgres://` URLs and
-/// libpq key=value strings.
 pub fn target(url: &str) -> Result<Target, ConnectError> {
     let (rest, mode, root_cert) = take_tls_params(url)?;
     let config =
@@ -84,8 +63,6 @@ pub fn target(url: &str) -> Result<Target, ConnectError> {
     })
 }
 
-/// Connect with Keep's TLS policy. The connection runs on its own task until
-/// the client is dropped; connection errors surface on the next query.
 pub async fn connect(url: &str) -> Result<Client, ConnectError> {
     let Target {
         mut config,
@@ -157,8 +134,6 @@ fn is_local(config: &Config) -> bool {
         })
 }
 
-/// Remove `sslmode` and `sslrootcert` from `url`, returning them separately,
-/// because tokio-postgres rejects `verify-*` modes and `sslrootcert`.
 fn take_tls_params(url: &str) -> Result<(String, Option<String>, Option<PathBuf>), ConnectError> {
     let mut mode = None;
     let mut root = None;

@@ -1,11 +1,3 @@
-//! Provider contracts for chat models, embedders and tokenizers.
-//!
-//! Every path that can reach a remote model needs a [`dispatch::DispatchPermit`].
-//! A permit is only granted when the run manifest *and* the operator both opt
-//! in, and every remote call is charged against a [`budget::BudgetLedger`]
-//! before it is sent. The [`mock`] module provides deterministic offline
-//! stand-ins for tests and dry runs; their output is never a benchmark result.
-
 pub mod budget;
 pub mod chat;
 pub mod copilot;
@@ -37,14 +29,10 @@ pub use tokenizer::{
     ApproxTokenizer, TiktokenEncoding, TiktokenTokenizer, Tokenizer, tokenizer_for,
 };
 
-/// Identifies the implementation behind a provider so artifacts can say
-/// exactly what produced a number.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProviderDescriptor {
     pub provider: String,
     pub model: String,
     pub revision: String,
-    /// True for offline stand-ins. Results from mock providers are plumbing
-    /// checks, not measurements.
     pub mock: bool,
 }

@@ -1,6 +1,3 @@
-//! Opt-in test against a real Postgres with pgvector.
-//! Set KEEP_TEST_POSTGRES_URL (see compose.yaml) to run it.
-
 use keep_postgres::PgVectorIndex;
 use keep_store::{VectorIndex, VectorPoint};
 
@@ -51,7 +48,6 @@ async fn pgvector_round_trip_with_namespace_isolation() {
         ["a1", "a2"]
     );
     assert!(hits[0].score > hits[1].score);
-    // The tag filter applies before the limit: the farther point is found.
     let tagged = idx
         .search_tagged(&col, "conv-a", &[0.9, 0.1, 0.0], 1, &["s2".into()])
         .await
@@ -66,7 +62,6 @@ async fn pgvector_round_trip_with_namespace_isolation() {
             .unwrap()
             .is_empty()
     );
-    // Re-upserting replaces the tags.
     idx.upsert(
         &col,
         "conv-a",

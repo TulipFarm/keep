@@ -1,18 +1,3 @@
-//! The book-style index: a table of contents at three zoom levels.
-//!
-//! - Level 0 is always small enough for a standing context slot (640 tokens
-//!   by default): one line per collection with counts and date span.
-//! - Level 1 lists the sources in one collection (or every collection),
-//!   with their top entities, paged by cursor.
-//! - Level 2 is a back-of-book index: entities and aliases with pointers to
-//!   the sources that mention them.
-//!
-//! Each visibility partition is indexed separately and only the partitions
-//! a caller may read are merged, so a restricted source's title, its counts
-//! and even its existence never shape another caller's view. A partition's
-//! index is tagged with the ledger generation it was built from; any write
-//! or purge bumps the generation, and a stale copy is rebuilt before use.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
@@ -28,15 +13,10 @@ pub const LEVEL2_TOKENS: usize = 1_500;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexRequest {
-    /// 0, 1 or 2.
     pub level: u8,
-    /// Collection handle from a level-0 entry, to zoom into at level 1.
     pub collection: Option<String>,
-    /// Name prefix filter at level 2.
     pub prefix: Option<String>,
-    /// Entry offset returned as `next_cursor` by the previous page.
     pub cursor: Option<usize>,
-    /// Override the level's token budget (never above it).
     pub budget_tokens: Option<usize>,
 }
 
@@ -51,8 +31,6 @@ pub struct Coverage {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IndexEntry {
-    /// Opaque handle to zoom in or fetch: a collection handle, source id or
-    /// entity id.
     pub handle: String,
     pub kind: String,
     pub label: String,
@@ -62,7 +40,6 @@ pub struct IndexEntry {
     pub first_at: Option<Time>,
     pub last_at: Option<Time>,
     pub aliases: Vec<String>,
-    /// Source ids this entry points to (level 2).
     pub pointers: Vec<String>,
 }
 
@@ -72,20 +49,14 @@ pub struct IndexView {
     pub text: String,
     pub tokens: usize,
     pub entries: Vec<IndexEntry>,
-    /// Digest of the generations of every partition in view; changes after
-    /// any write the caller could see.
     pub generation: String,
     pub coverage: Coverage,
     pub generated_at: Time,
-    /// Latest episode time covered.
     pub content_through: Option<Time>,
     pub truncated: bool,
     pub next_cursor: Option<usize>,
 }
 
-/// Optional prose summaries for collections. Off by default; nothing in the
-/// index depends on it, and any implementation must be given only one
-/// partition's entries at a time.
 #[async_trait]
 pub trait IndexSummarizer: Send + Sync {
     async fn summarize(&self, label: &str, entries: &[IndexEntry]) -> Option<String>;
@@ -100,7 +71,6 @@ impl IndexSummarizer for DisabledSummarizer {
     }
 }
 
-/// Canonical order so builds are byte-identical for the same ledger state.
 pub fn normalize(mut inputs: IndexInputs) -> IndexInputs {
     inputs.sources.sort_by(|a, b| {
         a.collection
@@ -143,7 +113,6 @@ fn plural(n: impl Into<i64>, word: &str) -> String {
     format!("{n} {word}{}", if n == 1 { "" } else { "s" })
 }
 
-/// Merge the accessible partitions into one view.
 pub fn render(
     corpus: &str,
     parts: &[(String, IndexInputs)],
@@ -203,7 +172,6 @@ pub fn render(
     let (header, entries, lines): (String, Vec<IndexEntry>, Vec<String>) = match level {
         0 | 1 if req.collection.is_none() || level == 0 => {
             let mut list: Vec<IndexEntry> = collections.into_values().collect();
-            // Most recent activity first, then by name.
             list.sort_by(|a, b| b.last_at.cmp(&a.last_at).then(a.label.cmp(&b.label)));
             let lines = list
                 .iter()
@@ -356,7 +324,6 @@ pub fn render(
     let mut shown = Vec::new();
     let mut i = start;
     while i < lines.len() {
-        // Leave room for the "+N more" footer.
         let more = format!(
             "\n+{} more; zoom in or page with cursor {i}.",
             lines.len() - i

@@ -1,19 +1,8 @@
-//! Sealed holdout.
-//!
-//! Each independent history is assigned to the development or holdout split
-//! by hashing a preregistered salt with its id, so membership is fixed before
-//! anyone looks at results. The manifest records a commitment (the hash of
-//! the sorted holdout ids); validation recomputes it, so a changed dataset,
-//! salt or fraction is caught. Development runs drop holdout histories and
-//! their questions before anything else happens. Confirmation runs need an
-//! explicit unseal flag and a named frozen candidate.
-
 use keep_core::{ContentHash, sha256_hex};
 
 use crate::dataset::Dataset;
 use crate::manifest::{Manifest, Phase};
 
-/// True when a history belongs to the sealed holdout.
 pub fn in_holdout(salt: &str, fraction: f64, history_id: &str) -> bool {
     let digest = sha256_hex(format!("{salt}\u{0}{history_id}").as_bytes());
     let bucket = u64::from_str_radix(&digest[..16], 16).expect("hex digest");
@@ -62,26 +51,19 @@ pub enum SealError {
     Empty(&'static str),
 }
 
-/// Which histories a run may touch.
 #[derive(Debug)]
 pub struct Split {
     pub phase: Phase,
     pub history_ids: Vec<String>,
     pub holdout_count: usize,
     pub development_count: usize,
-    /// A full-set parity run: holdout histories are included.
     pub consumes_holdout: bool,
 }
 
-/// Apply the sealed split to a dataset in place, keeping only the histories
-/// and questions this phase may use.
 pub fn apply(manifest: &Manifest, dataset: &mut Dataset, unseal: bool) -> Result<Split, SealError> {
     apply_scoped(manifest, dataset, unseal, false)
 }
 
-/// [`apply`], honouring the protocol's split scope. A `full` split keeps
-/// every history, holdout included, and is refused unless
-/// `consume_holdout` is set.
 pub fn apply_scoped(
     manifest: &Manifest,
     dataset: &mut Dataset,

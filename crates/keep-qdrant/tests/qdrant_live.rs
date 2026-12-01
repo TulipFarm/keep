@@ -1,7 +1,3 @@
-//! Opt-in test against a real Qdrant. Set KEEP_TEST_QDRANT_URL (see
-//! compose.yaml) to run it, and KEEP_TEST_QDRANT_API_KEY and
-//! KEEP_TEST_QDRANT_CA for one behind an API key and a private CA.
-
 use keep_qdrant::QdrantIndex;
 use keep_store::{VectorIndex, VectorPoint};
 
@@ -58,7 +54,6 @@ async fn qdrant_round_trip_with_namespace_isolation() {
         hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
         ["a1", "a2"]
     );
-    // The tag filter applies before the limit: the farther point is found.
     let tagged = idx
         .search_tagged(&col, "conv-a", &[0.9, 0.1, 0.0], 1, &["s2".into()])
         .await
@@ -73,7 +68,6 @@ async fn qdrant_round_trip_with_namespace_isolation() {
             .unwrap()
             .is_empty()
     );
-    // Re-upserting replaces the tags.
     idx.upsert(
         &col,
         "conv-a",

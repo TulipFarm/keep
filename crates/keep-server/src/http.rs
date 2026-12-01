@@ -1,12 +1,3 @@
-//! The JSON API over HTTP: a thin adapter from routes to
-//! [`KeepService::call`].
-//!
-//! - `GET  /v1/health`: liveness and configuration, never needs a token.
-//! - `GET  /v1/health/ready`: 200 when storage answers, else 503; no token.
-//! - `GET  /v1/tools`: every operation with its route and input schema.
-//! - `POST /v1/{area}/{op}`: run tool `{area}_{op}` with the JSON body as
-//!   its arguments, such as `POST /v1/memory/write`.
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -34,8 +25,6 @@ struct AppState {
     auth: Auth,
 }
 
-/// The API's routes. `auth` is an [`Auth`], or an `Option<String>` for a
-/// single administrator token.
 pub fn router(service: Arc<KeepService>, auth: impl Into<Auth>, max_body_bytes: usize) -> Router {
     let state = Arc::new(AppState {
         service,
@@ -52,19 +41,14 @@ pub fn router(service: Arc<KeepService>, auth: impl Into<Auth>, max_body_bytes: 
         .with_state(state)
 }
 
-/// How `keep serve` listens.
 pub struct ServeConfig {
     pub bind: SocketAddr,
     pub auth: Auth,
     pub max_body_bytes: usize,
-    /// Serve HTTPS with this configuration, from [`crate::tls::server_config`].
     pub tls: Option<Arc<rustls::ServerConfig>>,
-    /// Allow plain HTTP on a non-loopback address.
     pub insecure_http: bool,
 }
 
-/// Listen until Ctrl-C. Refuses non-loopback addresses without a token, and
-/// without TLS unless `insecure_http` is set.
 pub async fn serve(service: Arc<KeepService>, config: ServeConfig) -> anyhow::Result<()> {
     let ServeConfig {
         bind,
@@ -135,8 +119,6 @@ async fn health(State(state): State<Arc<AppState>>) -> axum::Json<Value> {
     axum::Json(info)
 }
 
-/// 200 when the ledger answers, 503 when it does not. No authentication,
-/// like `/v1/health`, and the same content-free detail.
 async fn ready(State(state): State<Arc<AppState>>) -> Response {
     let (ok, body) = state.service.readiness().await;
     let status = if ok {
@@ -222,10 +204,6 @@ async fn fallback() -> ErrorResponse {
         .into()
 }
 
-/// A server without a token trusts every caller that can reach it, so it
-/// refuses what only a web browser would send: a cross-site page posting to
-/// it (`Origin`), or a DNS-rebound name that resolves to this machine
-/// (`Host`). Requests without a `Host` header come from in-process callers.
 fn guard_open(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
     if !state.auth.is_open() {
         return Ok(());
@@ -248,8 +226,6 @@ fn guard_open(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
     }
 }
 
-/// `localhost`, a loopback IP literal or a bracketed IPv6 one, with an
-/// optional port.
 fn is_loopback_host(host: &str) -> bool {
     let name = if let Some(rest) = host.strip_prefix('[') {
         match rest.split_once(']') {
@@ -265,8 +241,6 @@ fn is_loopback_host(host: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// A body must be declared as JSON. Browsers cannot send that content type
-/// to another site without a CORS preflight, which this server never grants.
 fn require_json(headers: &HeaderMap) -> Result<(), ApiError> {
     let json = headers
         .get(header::CONTENT_TYPE)

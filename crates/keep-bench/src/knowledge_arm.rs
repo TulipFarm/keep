@@ -1,27 +1,3 @@
-//! The Knowledge arms (K0 and K1) of the Keep ablation.
-//!
-//! Each benchmark history becomes one Knowledge corpus: one source per
-//! session and one episode per turn, ingested in date order with the clock
-//! set to the session date, so "what was known when the question was asked"
-//! is an ordinary as-of read. K0 answers from a hybrid search under the
-//! retained-evidence allowance; K1 adds the level-0 table of contents in
-//! the standing-context slot.
-//!
-//! The combined arms reuse both halves: Mk0 is the Memory context
-//! ([`crate::memory_arm`]) followed by K0's evidence; Mk1 also hands the
-//! level-0 table of contents to the Memory context's Knowledge slot through
-//! its callback, so the whole standing context stays within
-//! `standing_tokens` and evidence within `evidence_tokens`.
-//!
-//! The ranked arms use a second engine over the same storage, with
-//! visibility-first BM25 fused with dense search ([`LexicalMode::Bm25`]) and
-//! an optional cross-encoder reranker. K2 fills `evidence_tokens` from that
-//! ranking; Mk2 ranks Memory entries (by BM25 over their lines and by dense
-//! similarity of their source turns) and Knowledge results together and fills
-//! `standing_tokens + evidence_tokens`, the same budget as the 6K retrieval
-//! baselines. Both deduplicate by source turn and prefer whole source turns
-//! over derived text, then present what they kept in conversation order.
-
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -50,12 +26,8 @@ use crate::memory_arm::{MemoryArm, toc_block_tokens};
 
 pub(crate) const PARTITION: &str = "default";
 pub(crate) const COLLECTION: &str = "conversations";
-/// The table of contents never takes more than this, even when the
-/// standing allowance is larger.
 const TOC_TOKENS: usize = 640;
 const SEARCH_LIMIT: usize = 20;
-/// The ranked arms ask for as many results as the 6K retrieval baselines
-/// (`top_k = 200`), from pools four times that size, before filling.
 const RANKED_LIMIT: usize = 200;
 const RANKED_POOL: usize = 4 * RANKED_LIMIT;
 
@@ -74,17 +46,12 @@ pub struct KnowledgeArms {
     tokenizer: Arc<dyn Tokenizer>,
     retrieval: RetrievalSpec,
     run_tag: String,
-    /// History id to corpus, for histories already ingested.
     corpora: HashMap<String, String>,
-    /// The ranked arms' engine: same storage, visibility-first hybrid search.
     ranked: Knowledge,
     reranker: Option<(Arc<dyn Reranker>, usize)>,
-    /// The last ranked search, shared by K2 and Mk2 on the same question.
     last: Option<RankedSearch>,
     embedder: Arc<dyn Embedder>,
-    /// Source-turn vectors for Mk2's dense Memory ranking, by text.
     turn_vectors: HashMap<String, Arc<[f32]>>,
-    /// Extracted session facts for K3 and Mk3, when enabled.
     facts: Option<FactsState>,
 }
 
@@ -92,20 +59,13 @@ struct FactsState {
     extractor: Arc<SessionExtractor>,
     facts_tokens: usize,
     profile_tokens: usize,
-    /// History id to its extracted preferences, oldest session first.
     preferences: HashMap<String, Vec<crate::facts::Preference>>,
-    /// History id to facts corpus, for histories already built.
     corpora: HashMap<String, String>,
-    /// Facts corpus to its facts and subject names, loaded on first use.
     loaded: HashMap<String, Arc<LoadedFacts>>,
-    /// Fact statement vectors, by text.
     vectors: HashMap<String, Arc<[f32]>>,
-    /// Sessions with no cached extraction, over every facts corpus built.
     missing: usize,
-    /// Session summaries for arms with `summaries`, when enabled.
     summarizer: Option<Arc<SessionSummarizer>>,
     summary_tokens: usize,
-    /// History id to its sessions' cached summaries, oldest first.
     summaries: HashMap<String, Arc<Vec<crate::facts::SummaryLine>>>,
     source_times: HashMap<String, HashMap<String, crate::v5::SourceSnippet>>,
 }
@@ -119,33 +79,23 @@ struct RankedSearch {
     key: (String, String, Option<chrono::DateTime<chrono::Utc>>),
     hits: Vec<Hit>,
     method: String,
-    /// Fact id to the turns its evidence cites, filled on first use.
     cites: HashMap<String, Vec<String>>,
 }
 
-/// One candidate for a ranked context.
 struct Unit {
-    /// Reported id: a Knowledge point id, or `turn:<id>` for a Memory entry
-    /// upgraded to its source turn.
     id: String,
-    /// Fusion key: whole source turns share `turn:<id>` whichever side
-    /// found them, so agreement between Memory and Knowledge counts.
     key: String,
     text: String,
-    /// Shorter text to use when `text` does not fit.
     fallback: Option<String>,
     kind: UnitKind,
 }
 
 enum UnitKind {
-    /// The whole source turn.
     Turn(String),
-    /// Part of a long turn, starting at this character.
     Part(String, i32),
     Fact,
 }
 
-/// Where Knowledge keeps its ledger and vectors for a run.
 pub enum KnowledgeStorage {
     InMemory,
     PostgresVector {
@@ -226,9 +176,6 @@ impl KnowledgeArms {
         })
     }
 
-    /// Let K3 and Mk3 run, reading session facts through `extractor`'s
-    /// cache. Warm the cache ([`crate::facts::warm_cache`]) first; sessions
-    /// it lacks contribute no facts and are counted.
     pub fn enable_facts(
         &mut self,
         extractor: Arc<SessionExtractor>,
@@ -251,10 +198,6 @@ impl KnowledgeArms {
         });
     }
 
-    /// Let fact arms with `summaries` read per-session summaries through
-    /// `summarizer`'s cache, within `summary_tokens`. Call after
-    /// [`Self::enable_facts`] and warm the cache first; sessions it lacks
-    /// have no summary.
     pub fn enable_summaries(&mut self, summarizer: Arc<SessionSummarizer>, summary_tokens: usize) {
         if let Some(state) = self.facts.as_mut() {
             state.summarizer = Some(summarizer);
@@ -262,7 +205,6 @@ impl KnowledgeArms {
         }
     }
 
-    /// Sessions that had no cached extraction in the facts corpora built.
     pub fn facts_missing(&self) -> usize {
         self.facts.as_ref().map_or(0, |f| f.missing)
     }
@@ -271,8 +213,6 @@ impl KnowledgeArms {
         format!("bench-{}-{}-x3", self.run_tag, history.id)
     }
 
-    /// Build the facts corpus of every history not built yet, up to
-    /// `concurrency` at a time. Failures are left for first use to retry.
     pub async fn prepare_facts(
         &mut self,
         histories: &[&History],
@@ -367,16 +307,6 @@ impl KnowledgeArms {
         Ok(loaded)
     }
 
-    /// The dated facts block for `query`: facts known when it was asked,
-    /// ranked by BM25 and dense similarity fused with RRF, grouped by
-    /// subject and attribute, whole groups taken in rank order within
-    /// `budget`.
-    ///
-    /// With `opts.temporal` and a time reference in the question, facts
-    /// that started inside its window are a third RRF list, every line
-    /// shows its age at the question, and the block opens with the window.
-    /// With `opts.preferences`, facts the preference profile shows are
-    /// left out.
     async fn facts_block(
         &mut self,
         history: &History,
@@ -440,7 +370,6 @@ impl KnowledgeArms {
             })
             .collect();
         if let Some(p) = prune {
-            // Attributes whose value changed keep their whole history.
             let changed: BTreeSet<(String, String)> = lines
                 .iter()
                 .filter(|l| l.status != keep_knowledge::model::FactStatus::Active)
@@ -500,7 +429,6 @@ impl KnowledgeArms {
             opening = format!("{}\n", crate::facts::grounding_line(g));
         }
         if let Some(w) = window {
-            // In BM25 order, so the window list still prefers relevant facts.
             let inside: Vec<String> = lists[0]
                 .iter()
                 .filter(|id| {
@@ -629,8 +557,6 @@ impl KnowledgeArms {
         Ok((block, method))
     }
 
-    /// The cached summaries of `history`'s sessions, oldest first; sessions
-    /// with no summary, or one with nothing about the people, are left out.
     fn session_summaries(&mut self, history: &History) -> Arc<Vec<crate::facts::SummaryLine>> {
         let state = self.facts.as_mut().expect("facts enabled");
         if let Some(s) = state.summaries.get(&history.id) {
@@ -657,10 +583,6 @@ impl KnowledgeArms {
         lines
     }
 
-    /// The most relevant session summaries for `query` within `budget`:
-    /// sessions on or before the question date, ranked by BM25 and dense
-    /// similarity (and the question's time window, when there is one)
-    /// fused with RRF.
     async fn summaries_block(
         &mut self,
         history: &History,
@@ -738,8 +660,6 @@ impl KnowledgeArms {
         Ok((block, method))
     }
 
-    /// The Memory preference profile for `query`: the history's extracted
-    /// preferences from sessions on or before the question date.
     async fn preference_block(
         &self,
         history: &History,
@@ -767,8 +687,6 @@ impl KnowledgeArms {
             .map_err(anyhow::Error::msg)
     }
 
-    /// Fact ids by the cosine similarity of their statement to the
-    /// question, best first, ties by id. Each statement is embedded once.
     async fn dense_facts(
         &mut self,
         lines: &[crate::facts::FactLine],
@@ -823,10 +741,6 @@ impl KnowledgeArms {
         Ok(corpus)
     }
 
-    /// Ingest every history not ingested yet, up to `concurrency` at a
-    /// time. Corpora are independent and each worker has its own clock, so
-    /// the result is what one-at-a-time ingestion leaves. A history that
-    /// fails here is left for [`Self::corpus`] to retry and report.
     pub async fn prepare(&mut self, histories: &[&History], concurrency: usize) -> Vec<String> {
         let gate = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
         let mut tasks = tokio::task::JoinSet::new();
@@ -865,7 +779,6 @@ impl KnowledgeArms {
         }
     }
 
-    /// The level-0 table of contents cut to `budget` tokens.
     async fn toc(&self, corpus: &str, budget: usize) -> anyhow::Result<String> {
         let _t = timing::span("knowledge.toc").items(1);
         let view = self
@@ -883,7 +796,6 @@ impl KnowledgeArms {
         Ok(view.text)
     }
 
-    /// Hybrid search under the retained-evidence allowance.
     async fn evidence(&self, corpus: &str, query: &Query) -> anyhow::Result<Evidence> {
         let access = Access::to([PARTITION]);
         let as_of = query.asked_at.map_or_else(AsOf::now, AsOf::known_at);
@@ -911,7 +823,6 @@ impl KnowledgeArms {
             text.push_str(&h.text);
             turns.insert(h.citation.episode_id.clone());
             if let ItemRef::Fact(_) = h.item {
-                // A fact carries all of its supporting turns.
                 for c in self.k.cite(corpus, &access, &h.item.point_id()).await? {
                     turns.insert(c.episode_id);
                 }
@@ -991,10 +902,6 @@ impl KnowledgeArms {
         })
     }
 
-    /// The combined arms. Mk0 is the Memory context plus Knowledge evidence;
-    /// Mk1 also offers the level-0 table of contents to the Memory context's
-    /// Knowledge slot, so the TOC is charged to the standing budget and the
-    /// Memory files get whatever it leaves unused.
     pub async fn build_with_memory(
         &mut self,
         path: KeepPath,
@@ -1095,12 +1002,9 @@ impl KnowledgeArms {
         Ok(Built::Ready(bundle))
     }
 
-    /// The largest level-0 table of contents whose block, framing included,
-    /// fits the Memory context's Knowledge slot of `slot` tokens.
     async fn toc_for_slot(&self, corpus: &str, slot: usize) -> anyhow::Result<Option<String>> {
         let overhead = toc_block_tokens("", self.tokenizer.as_ref());
         let mut budget = slot.min(TOC_TOKENS).saturating_sub(overhead);
-        // JSON escaping can push the block over; shrink by the overrun.
         for _ in 0..4 {
             if budget == 0 {
                 break;
@@ -1118,8 +1022,6 @@ impl KnowledgeArms {
         Ok(None)
     }
 
-    /// K2 (no `memory`) or Mk2 (with it): one ranking over every candidate,
-    /// filled to the arm's whole budget.
     pub async fn build_ranked(
         &mut self,
         path: KeepPath,
@@ -1152,7 +1054,6 @@ impl KnowledgeArms {
         }
     }
 
-    /// The ranked engine's results for `query`, reusing the last search.
     async fn ranked_search(
         &mut self,
         corpus: &str,
@@ -1160,8 +1061,6 @@ impl KnowledgeArms {
     ) -> anyhow::Result<&mut RankedSearch> {
         let key = (corpus.to_owned(), query.text.clone(), query.asked_at);
         if self.last.as_ref().is_none_or(|l| l.key != key) {
-            // The allowance only bounds the candidate list; the arm fills
-            // its own budget after deduplication.
             let mut allowance = EvidenceAllowance::new(MAX_EVIDENCE_TOKENS);
             let res = self
                 .ranked
@@ -1186,9 +1085,6 @@ impl KnowledgeArms {
         Ok(self.last.as_mut().expect("just set"))
     }
 
-    /// Memory entries ranked by the cosine similarity of their source turn
-    /// to the question, best first, ties by key. Each source turn is
-    /// embedded once per run.
     async fn dense_memory(
         &mut self,
         entries: &[crate::memory_arm::MemoryEntry],
@@ -1235,8 +1131,6 @@ impl KnowledgeArms {
         Ok(scored.into_iter().map(|(_, k)| k).collect())
     }
 
-    /// K2's or Mk2's ranked fill within `budget` (default: the arm's own),
-    /// with units from inside `window` fused in as an extra list.
     #[allow(clippy::too_many_arguments)]
     async fn try_build_ranked(
         &mut self,
@@ -1255,7 +1149,6 @@ impl KnowledgeArms {
         let (_, visibility) = render_full_history(history, query.asked_at);
         let turns = TurnIndex::new(history);
         let people = participants(history);
-        // `focus`: search the excerpts for what is asked, not for the name.
         let focused = focus
             .then(|| crate::v8::focus_query(&query.text, &people))
             .flatten();
@@ -1362,7 +1255,6 @@ impl KnowledgeArms {
                             .collect();
                         let scores = reranker.score(query_text, &texts).await?;
                         let mut idx: Vec<usize> = (0..head).collect();
-                        // Stable: equal scores keep their fused order.
                         idx.sort_by(|&a, &b| {
                             scores[b]
                                 .partial_cmp(&scores[a])
@@ -1393,7 +1285,6 @@ impl KnowledgeArms {
         };
         let mut focus_method = String::new();
         if focus {
-            // The asked participant's own turns as one more fused list.
             let asked = Grounding::of(&query.text, &people).map(|g| g.asked);
             let ranked: Vec<String> = order.iter().map(usize::to_string).collect();
             let own: Vec<String> = order
@@ -1424,8 +1315,6 @@ impl KnowledgeArms {
         }
         let mut window_method = String::new();
         if let Some(w) = window {
-            // Re-fuse the final order with the units from inside the
-            // question's window, so they rise without hiding the rest.
             let ranked: Vec<String> = order.iter().map(usize::to_string).collect();
             let inside: Vec<String> = order
                 .iter()
@@ -1480,7 +1369,6 @@ impl KnowledgeArms {
         }))
     }
 
-    /// K2's or Mk2's whole budget.
     fn ranked_budget(&self, path: KeepPath) -> usize {
         if path.uses_memory() {
             self.retrieval.standing_tokens + self.retrieval.evidence_tokens
@@ -1489,8 +1377,6 @@ impl KnowledgeArms {
         }
     }
 
-    /// K3 and Mk3: the dated facts block, then K2's or Mk2's ranked fill in
-    /// what the block leaves of the same budget.
     async fn try_build_with_facts(
         &mut self,
         path: KeepPath,
@@ -1503,9 +1389,6 @@ impl KnowledgeArms {
         if opts.assistant_route
             && keep_knowledge::query_intent::asks_about_assistant_replies(&query.text)
         {
-            // Extracted facts cover what the user said; a question about
-            // the assistant's own earlier reply needs that reply verbatim,
-            // so it gets the plain ranked fill over the whole budget.
             let built = self
                 .try_build_ranked(
                     path,
@@ -1541,7 +1424,6 @@ impl KnowledgeArms {
             (true, Some(asked)) => question_window(&query.text, asked.date_naive()),
             _ => None,
         };
-        // The corpus build also collects the preferences the profile needs.
         self.facts_corpus(history).await?;
         let profile = if opts.preferences {
             self.preference_block(history, query, profile_tokens)
@@ -1597,7 +1479,6 @@ impl KnowledgeArms {
                 header.push_str(crate::facts::EVIDENCE_HEADER);
                 header.push('\n');
             }
-            // Joining can merge tokens at the seam; keep a small margin.
             let rest = total.saturating_sub(self.tokenizer.count(&header) + 4);
             let built = self
                 .try_build_ranked(
@@ -1616,8 +1497,6 @@ impl KnowledgeArms {
                 return Ok(built);
             };
             if opts.verbatim_first && prune.is_none() && !facts.fact_ids.is_empty() {
-                // Once more without the facts whose source turns the
-                // excerpts already show whole, so the excerpts get the room.
                 let turns = TurnIndex::new(history);
                 let shown: BTreeSet<String> = b
                     .included_turn_ids
@@ -1713,8 +1592,6 @@ impl KnowledgeArms {
         Ok(Built::Ready(b))
     }
 
-    /// Take units in rank order while they fit, skipping any whose source
-    /// turns are already shown, then present them in conversation order.
     async fn fill(
         &mut self,
         corpus: &str,
@@ -1724,7 +1601,6 @@ impl KnowledgeArms {
         budget: usize,
     ) -> anyhow::Result<Fill> {
         let access = Access::to([PARTITION]);
-        // Turns shown whole, and turns with some part shown.
         let mut whole: BTreeSet<String> = BTreeSet::new();
         let mut partial: BTreeSet<String> = BTreeSet::new();
         let mut texts: std::collections::HashSet<&str> = Default::default();
@@ -1805,8 +1681,6 @@ impl KnowledgeArms {
                 cited,
             });
         }
-        // Joined token counts can exceed the sum of the parts; drop the
-        // lowest-ranked units until the whole context fits.
         loop {
             let mut shown: Vec<&Taken> = taken.iter().collect();
             shown.sort_by_key(|t| t.pos);
@@ -1823,7 +1697,6 @@ impl KnowledgeArms {
         }
     }
 
-    /// Remove every corpus this run created. Returns warnings, never fails.
     pub async fn cleanup(&mut self) -> Vec<String> {
         let mut warnings = Vec::new();
         let facts = self
@@ -1840,19 +1713,12 @@ impl KnowledgeArms {
     }
 }
 
-/// What `verbatim_first` leaves out of the facts block on its second pass.
 struct FactPrune {
-    /// Turns the first pass's excerpts showed whole.
     shown: BTreeSet<String>,
-    /// The facts the first pass showed; no other fact takes the room.
     only: BTreeSet<String>,
 }
 
 impl FactPrune {
-    /// A fact the first pass showed stays when it adds to the excerpts:
-    /// its attribute `changed` value over time, some turn it cites is not
-    /// shown whole, or it carries its age at the question date, which no
-    /// excerpt shows.
     fn keeps(&self, line: &crate::facts::FactLine, changed: bool) -> bool {
         self.only.contains(&line.id)
             && (changed
@@ -1862,8 +1728,6 @@ impl FactPrune {
     }
 }
 
-/// One corpus per history: a source per session and an episode per turn,
-/// ingested in date order with `clock` at the session date.
 async fn ingest_history(
     k: &Knowledge,
     clock: &ManualClock,
@@ -1871,7 +1735,6 @@ async fn ingest_history(
     history: &History,
 ) -> anyhow::Result<()> {
     let _t = timing::span("bench.knowledge_corpus").items(1);
-    // Leftovers from an interrupted run with the same manifest.
     k.delete_corpus(corpus).await?;
     let mut sessions: Vec<_> = history.sessions.iter().collect();
     sessions.sort_by_key(|s| s.date.unwrap_or(chrono::DateTime::UNIX_EPOCH));
@@ -1906,7 +1769,6 @@ async fn ingest_history(
             episodes,
         )
         .await?;
-        // Everything derived from a session is recorded at its date.
         let t = timing::span("knowledge.run_jobs").items(1);
         let run = k.run_jobs(corpus, 50).await?;
         drop(t);
@@ -1917,9 +1779,7 @@ async fn ingest_history(
     Ok(())
 }
 
-/// A unit the fill kept, in the order it was taken.
 struct Taken<'a> {
-    /// Conversation position, then character offset, then rank.
     pos: (usize, i32, usize),
     text: &'a str,
     id: &'a str,
@@ -1933,16 +1793,13 @@ struct Fill {
     included: usize,
 }
 
-/// Where each turn sits in the conversation and how to show it whole.
 struct TurnIndex<'h> {
     turns: HashMap<&'h str, (usize, &'h crate::dataset::Turn, String)>,
     days: HashMap<&'h str, chrono::NaiveDate>,
-    /// Each turn as the dense baselines embed it, so vectors are shared.
     sources: HashMap<&'h str, String>,
 }
 
 impl<'h> TurnIndex<'h> {
-    /// Sessions in date order, as they were ingested.
     fn new(history: &'h History) -> Self {
         let mut sessions: Vec<_> = history.sessions.iter().collect();
         sessions.sort_by_key(|s| s.date.unwrap_or(chrono::DateTime::UNIX_EPOCH));
@@ -1970,7 +1827,6 @@ impl<'h> TurnIndex<'h> {
         }
     }
 
-    /// The date of the session the turn belongs to.
     fn day(&self, turn_id: &str) -> Option<chrono::NaiveDate> {
         self.days.get(turn_id).copied()
     }
@@ -1983,19 +1839,16 @@ impl<'h> TurnIndex<'h> {
         self.turns.get(turn_id).map_or(usize::MAX, |t| t.0)
     }
 
-    /// Who said the turn.
     fn speaker(&self, turn_id: &str) -> Option<&str> {
         self.turns.get(turn_id).map(|(_, t, _)| t.role.label())
     }
 
-    /// The whole turn, rendered exactly as Knowledge renders a chunk.
     fn whole(&self, turn_id: &str) -> Option<String> {
         self.turns
             .get(turn_id)
             .map(|(_, t, date)| format!("[{date}] {}: {}", t.role.label(), t.text.trim()))
     }
 
-    /// A Memory line, dated like the rest of the context.
     fn excerpt(&self, turn_id: &str, line: &str) -> String {
         match self.turns.get(turn_id) {
             Some((_, _, date)) => format!("[{date}] {line}"),
@@ -2043,10 +1896,6 @@ fn knowledge_unit(h: &Hit, turns: &TurnIndex) -> Unit {
     }
 }
 
-/// A Memory entry Knowledge did not rank: its source turn, or the entry
-/// itself when the turn does not fit.
-/// The named speakers of `history`, in order of first appearance. Users
-/// and assistants are not named, so they give no subject grounding.
 fn participants(history: &History) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for t in history.sessions.iter().flat_map(|s| &s.turns) {
@@ -2113,16 +1962,11 @@ mod tests {
             shown: ["D1:1".into(), "D1:2".into()].into(),
             only: ["f1".into(), "f2".into(), "f3".into(), "f4".into()].into(),
         };
-        // Every cited turn shown whole: the excerpt says it already.
         assert!(!prune.keeps(&fact("f1", &["D1:1", "D1:2"], None), false));
-        // One cited turn not shown: the fact adds something.
         assert!(prune.keeps(&fact("f2", &["D1:1", "D2:1"], None), false));
-        // No citation, an age at the question date, or a changed value:
-        // nothing in the excerpts replaces it.
         assert!(prune.keeps(&fact("f3", &[], None), false));
         assert!(prune.keeps(&fact("f4", &["D1:1"], Some(3)), false));
         assert!(prune.keeps(&fact("f1", &["D1:1"], None), true));
-        // A fact the first pass did not show never takes the freed room.
         assert!(!prune.keeps(&fact("f9", &["D9:9"], None), false));
     }
 }

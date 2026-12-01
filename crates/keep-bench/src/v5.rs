@@ -1,5 +1,3 @@
-//! Opt-in retrieval helpers; no dataset labels or scorer data are inputs.
-
 use std::collections::{BTreeSet, HashMap};
 
 use crate::dataset::History;
@@ -20,11 +18,8 @@ pub fn other_fact_ids(
         .collect()
 }
 
-/// Bound the extra searches. Each facet retains the original named subject.
 pub fn facets(question: &str, people: &[String]) -> Vec<String> {
     let mut out = vec![question.to_owned()];
-    // Grounding deliberately returns None when all people are named, so
-    // use whole-token names for facets rather than its contrast rule.
     let words: BTreeSet<_> = question
         .split(|c: char| !c.is_alphanumeric())
         .map(str::to_lowercase)
@@ -54,7 +49,6 @@ pub fn facets(question: &str, people: &[String]) -> Vec<String> {
         for person in &subjects {
             let mut facet = question.to_owned();
             for other in subjects.iter().filter(|p| *p != person) {
-                // Replace whole tokens only, preserving names embedded in other words.
                 facet = facet
                     .split_whitespace()
                     .filter(|w| {
@@ -73,8 +67,6 @@ pub fn facets(question: &str, people: &[String]) -> Vec<String> {
     out
 }
 
-/// Built once per history at fact ingestion, retaining the source date
-/// separately from the event date attached to an extracted claim.
 #[derive(Clone, Debug)]
 pub struct SourceSnippet {
     position: usize,
@@ -158,8 +150,6 @@ pub fn attach_sources(
     }
 }
 
-/// Rank individual facts rather than spending a whole group's budget on
-/// its newest entries. Duplicate restatements never displace another fact.
 pub fn individual_groups(lines: Vec<FactLine>, order: &[String]) -> Vec<FactGroup> {
     let mut by_id: HashMap<_, _> = lines.into_iter().map(|l| (l.id.clone(), l)).collect();
     let mut seen = BTreeSet::new();

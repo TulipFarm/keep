@@ -1,13 +1,3 @@
-//! Postgres adapter.
-//!
-//! In both storage profiles Postgres is the authoritative ledger. In the
-//! `postgres-vector` profile it also stores the derived vector projection with
-//! pgvector. Only that projection exists so far: the research baselines need
-//! dense retrieval, while the ledger tables arrive with the engine prototypes.
-//!
-//! [`connect`] opens every Keep Postgres connection, with TLS for remote
-//! databases; see [`connect`](mod@connect) for the policy.
-
 use async_trait::async_trait;
 use keep_store::{Distance, ScoredId, StoreError, VectorCapabilities, VectorIndex, VectorPoint};
 use pgvector::Vector;
@@ -21,8 +11,6 @@ pub use connect::{ConnectError, connect};
 
 pub struct PgVectorIndex {
     url: String,
-    /// Shared by concurrent calls; replaced when the server or network
-    /// closed it, so the index recovers after a database outage.
     client: RwLock<Arc<Client>>,
 }
 
@@ -30,7 +18,6 @@ fn backend(e: impl std::fmt::Display) -> StoreError {
     StoreError::Backend(e.to_string())
 }
 
-/// Collection names become table-name suffixes, so they are restricted.
 fn table_for(collection: &str) -> Result<String, StoreError> {
     let ok = !collection.is_empty()
         && collection.len() <= 48
@@ -46,9 +33,6 @@ fn table_for(collection: &str) -> Result<String, StoreError> {
     }
 }
 
-/// Run idempotent `IF NOT EXISTS` DDL. Postgres does not make it safe
-/// against a concurrent run of the same statement on a fresh database: the
-/// loser gets a unique violation, which means the object now exists.
 async fn ddl(client: &Client, sql: &str) -> Result<(), tokio_postgres::Error> {
     match client.batch_execute(sql).await {
         Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION) => Ok(()),
@@ -56,7 +40,6 @@ async fn ddl(client: &Client, sql: &str) -> Result<(), tokio_postgres::Error> {
     }
 }
 
-/// Install pgvector if it is missing, tolerating a concurrent install.
 pub async fn ensure_vector_extension(client: &Client) -> Result<(), tokio_postgres::Error> {
     ddl(client, "CREATE EXTENSION IF NOT EXISTS vector").await
 }
@@ -84,7 +67,6 @@ impl PgVectorIndex {
         })
     }
 
-    /// The live connection, reopened first if it was closed.
     async fn client(&self) -> Result<Arc<Client>, StoreError> {
         let current = self.client.read().await.clone();
         if !current.is_closed() {
@@ -97,8 +79,6 @@ impl PgVectorIndex {
         Ok(slot.clone())
     }
 
-    /// Exact nearest neighbours in one namespace, optionally only among
-    /// points sharing a tag with `tags`.
     async fn nearest(
         &self,
         collection: &str,

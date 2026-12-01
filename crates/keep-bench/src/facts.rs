@@ -1,16 +1,3 @@
-//! Model-extracted session facts for the K3 and Mk3 arms.
-//!
-//! At ingest an extraction model reads each session once
-//! ([`keep_knowledge::session_extract`]) and its facts are applied to a
-//! separate Knowledge corpus per history, so the ledger supersedes a state
-//! fact when a later session gives the same subject and attribute a new
-//! value. At question time the arms render the facts known when the
-//! question was asked as a dated block, grouped by subject and attribute.
-//!
-//! Replies are cached on disk keyed by model, prompt version and session
-//! content, so reruns, other arms and other histories that contain the same
-//! session never pay twice.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,14 +18,11 @@ pub use keep_knowledge::session_extract::claims_for;
 use crate::dataset::{History, Session};
 use crate::manifest::ModelSpec;
 
-/// Where extraction replies are cached unless `KEEP_EXTRACT_CACHE` says
-/// otherwise.
 pub const DEFAULT_CACHE_DIR: &str = ".keep-cache/extractions";
 
 pub const FACTS_HEADER: &str = "Facts extracted from earlier sessions (dates are when each held or happened; \"current\" marks the latest value of something that changed):";
 pub const EVIDENCE_HEADER: &str = "Conversation excerpts:";
 
-/// Most lines one subject-and-attribute group shows; the newest are kept.
 const GROUP_LINES: usize = 30;
 
 pub fn cache_dir() -> PathBuf {
@@ -51,8 +35,6 @@ pub fn cache() -> ExtractionCache {
     ExtractionCache::new(cache_dir())
 }
 
-/// A dataset session as the extractor reads it. Empty turns are skipped,
-/// as at ingest.
 pub fn session_input(s: &Session) -> SessionInput {
     SessionInput {
         id: s.id.clone(),
@@ -71,28 +53,22 @@ pub fn session_input(s: &Session) -> SessionInput {
     }
 }
 
-/// Counts for one extraction pass.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ExtractStats {
-    /// Distinct sessions (by extraction key) the pass needed.
     pub sessions: usize,
     pub cached: usize,
     pub called: usize,
-    /// Not cached and no model to call (cache-only passes).
     pub missing: usize,
     pub failed: usize,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub ai_credits: f64,
-    /// The first fatal provider error, which stopped further calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fatal: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
 }
 
-/// The cache-keying model id: provider kind, model and revision. The
-/// `extract` command, contexts and runs must agree on it to share replies.
 pub fn model_id(spec: &ModelSpec) -> String {
     let kind = serde_json::to_value(spec.provider)
         .ok()
@@ -101,9 +77,6 @@ pub fn model_id(spec: &ModelSpec) -> String {
     format!("{kind}:{}@{}", spec.model, spec.revision)
 }
 
-/// The extractor a run uses: `model` calls on misses; `None` reads the
-/// cache only. Offline mock replies are cached under the system temporary
-/// directory so plumbing runs leave nothing in the working tree.
 pub fn extractor(spec: &ModelSpec, model: Option<Arc<dyn ChatModel>>) -> SessionExtractor {
     let cache = if spec.provider == crate::manifest::ProviderKind::Mock {
         ExtractionCache::new(std::env::temp_dir().join("keep-mock-extractions"))
@@ -113,7 +86,6 @@ pub fn extractor(spec: &ModelSpec, model: Option<Arc<dyn ChatModel>>) -> Session
     SessionExtractor::new(model, model_id(spec), Some(cache), spec.max_output_tokens)
 }
 
-/// Run warnings for an extraction pass that left sessions without facts.
 pub fn stats_warnings(stats: &ExtractStats) -> Vec<String> {
     let mut out = Vec::new();
     if stats.missing > 0 {
@@ -133,22 +105,17 @@ pub fn stats_warnings(stats: &ExtractStats) -> Vec<String> {
     out
 }
 
-/// A once-per-session model pass whose replies are cached: fact
-/// extraction, or session summaries.
 pub trait SessionPass: Send + Sync + 'static {
-    /// What the pass is called in errors and progress lines.
     fn what(&self) -> &'static str;
     fn key(&self, session: &SessionInput) -> String;
     fn is_cached(&self, session: &SessionInput) -> bool;
     fn has_model(&self) -> bool;
-    /// Read one session: whether it was cached, its usage and credits.
     fn read(
         &self,
         session: &SessionInput,
     ) -> impl std::future::Future<Output = Result<PassReply, ProviderError>> + Send;
 }
 
-/// What one [`SessionPass::read`] cost.
 pub struct PassReply {
     pub cached: bool,
     pub usage: keep_providers::Usage,
@@ -201,11 +168,8 @@ impl SessionPass for SessionSummarizer {
     }
 }
 
-/// A summary is at most about 90 words; this leaves room to spare.
 pub const SUMMARY_MAX_OUTPUT_TOKENS: u32 = 400;
 
-/// The summarizer a run uses, with the same model, cache and mock rules as
-/// [`extractor`].
 pub fn summarizer(spec: &ModelSpec, model: Option<Arc<dyn ChatModel>>) -> SessionSummarizer {
     let cache = if spec.provider == crate::manifest::ProviderKind::Mock {
         ExtractionCache::new(std::env::temp_dir().join("keep-mock-extractions"))
@@ -220,7 +184,6 @@ pub fn summarizer(spec: &ModelSpec, model: Option<Arc<dyn ChatModel>>) -> Sessio
     )
 }
 
-/// Run warnings for a summary pass that left sessions without a summary.
 pub fn summary_warnings(stats: &ExtractStats) -> Vec<String> {
     let mut out = Vec::new();
     if stats.missing > 0 {
@@ -240,10 +203,6 @@ pub fn summary_warnings(stats: &ExtractStats) -> Vec<String> {
     out
 }
 
-/// Make sure every session has a cached reply, calling the model for the
-/// misses `concurrency` at a time. Sessions are deduplicated by their
-/// cache key, so a session shared by several histories is read once.
-/// A fatal provider error stops further calls.
 pub async fn warm_cache<P: SessionPass>(
     extractor: Arc<P>,
     sessions: Vec<SessionInput>,
@@ -344,22 +303,17 @@ pub async fn warm_cache<P: SessionPass>(
     stats
 }
 
-/// What building one facts corpus found.
 #[derive(Clone, Debug, Default)]
 pub struct IngestedFacts {
     pub sessions: usize,
-    /// Sessions with no cached reply; they contribute no facts.
     pub missing: usize,
     pub claims: usize,
-    /// The preference facts, oldest session first, for the Memory profile.
     pub preferences: Vec<Preference>,
     pub source_times: HashMap<String, crate::v5::SourceSnippet>,
 }
 
-/// One extracted preference, habit or opinion and where it was said.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Preference {
-    /// The date of the session that stated it.
     pub said: Option<chrono::DateTime<chrono::Utc>>,
     pub attribute: String,
     pub value: String,
@@ -368,17 +322,11 @@ pub struct Preference {
 }
 
 impl Preference {
-    /// The Knowledge fact this preference also became, as (predicate,
-    /// object), so the facts block can leave it to the profile.
     pub fn fact_key(&self) -> (String, String) {
         (self.attribute.clone(), self.value.clone())
     }
 }
 
-/// One facts corpus per history: the same sources and episodes as the
-/// history's main corpus, then each session's extracted facts applied with
-/// the clock at the session date. No jobs run, so the corpus holds only
-/// the extracted facts. Replies come from the cache only; warm it first.
 pub async fn ingest_facts(
     k: &Knowledge,
     clock: &ManualClock,
@@ -455,8 +403,6 @@ pub async fn ingest_facts(
     Ok(out)
 }
 
-/// One fact as the block shows it: the version known when the question
-/// was asked.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FactLine {
     pub id: String,
@@ -469,12 +415,10 @@ pub struct FactLine {
     pub basis: TimeBasis,
     pub status: FactStatus,
     pub turns: Vec<String>,
-    /// Days from `valid_from` to the question, shown when set.
     pub age_days: Option<i64>,
 }
 
 impl FactLine {
-    /// What lexical and dense ranking read.
     pub fn search_text(&self) -> String {
         format!(
             "{} {} {} {}",
@@ -513,7 +457,6 @@ impl FactLine {
     }
 }
 
-/// The facts block's opening line for a question's time reference.
 pub fn window_line(w: &keep_knowledge::time_ref::TimeWindow) -> String {
     format!(
         "Question time reference: \"{}\" = {} to {}.",
@@ -521,7 +464,6 @@ pub fn window_line(w: &keep_knowledge::time_ref::TimeWindow) -> String {
     )
 }
 
-/// A distance in days from the question date, as the facts block shows it.
 pub fn age(days: i64) -> String {
     match days {
         0 => "the question date".into(),
@@ -531,7 +473,6 @@ pub fn age(days: i64) -> String {
     }
 }
 
-/// Facts that share a subject and attribute, oldest first.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FactGroup {
     pub subject: String,
@@ -540,22 +481,16 @@ pub struct FactGroup {
 }
 
 impl FactGroup {
-    /// Whether a later value replaced an earlier one.
     pub fn changed(&self) -> bool {
         self.lines
             .iter()
             .any(|l| l.status == FactStatus::Superseded)
     }
 
-    /// The group as text: one line for a single fact; otherwise a header
-    /// (with the current value when it changed, or the count) and one
-    /// dated line per fact, newest last.
     pub fn render(&self) -> String {
         self.render_newest(GROUP_LINES)
     }
 
-    /// The group with at most its `limit` newest lines; the header still
-    /// counts them all.
     pub fn render_newest(&self, limit: usize) -> String {
         let shown = self.shown(limit);
         let omitted = self.lines.len() - shown.len();
@@ -607,7 +542,6 @@ impl FactGroup {
     }
 }
 
-/// Group lines by subject and attribute, each group oldest first.
 pub fn group_lines(lines: Vec<FactLine>) -> Vec<FactGroup> {
     let mut groups: BTreeMap<(String, String), Vec<FactLine>> = BTreeMap::new();
     for l in lines {
@@ -634,10 +568,8 @@ pub fn group_lines(lines: Vec<FactLine>) -> Vec<FactGroup> {
         .collect()
 }
 
-/// The rendered facts block.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FactsBlock {
-    /// Empty when no group fits or none exist.
     pub text: String,
     pub tokens: usize,
     pub fact_ids: Vec<String>,
@@ -645,9 +577,6 @@ pub struct FactsBlock {
     pub groups: usize,
 }
 
-/// Take groups in rank order while they fit `budget` (header included),
-/// then show them in that order. A group too large to fit whole shows its
-/// newest lines that fit.
 pub fn assemble(ranked: &[FactGroup], budget: usize, tokenizer: &dyn Tokenizer) -> FactsBlock {
     let mut parts: Vec<String> = vec![FACTS_HEADER.to_owned()];
     let mut used = tokenizer.count(FACTS_HEADER);
@@ -679,10 +608,6 @@ pub fn assemble(ranked: &[FactGroup], budget: usize, tokenizer: &dyn Tokenizer) 
     block
 }
 
-/// [`assemble`] with the groups `other` picks set apart under
-/// `other_heading`, after the rest. Both sections share `budget` and the
-/// rank order decides which groups fit; the heading's tokens are reserved
-/// up front.
 pub fn assemble_grounded(
     ranked: &[FactGroup],
     other: impl Fn(&FactGroup) -> bool,
@@ -731,8 +656,6 @@ pub fn assemble_grounded(
     block
 }
 
-/// The facts block's opening line for a question about some of the
-/// participants.
 pub fn grounding_line(g: &keep_knowledge::subject::Grounding) -> String {
     format!(
         "The question asks about {asked}. Facts and excerpts about {others} are not about {asked}.",
@@ -741,7 +664,6 @@ pub fn grounding_line(g: &keep_knowledge::subject::Grounding) -> String {
     )
 }
 
-/// The heading above facts about the other participants.
 pub fn other_heading(g: &keep_knowledge::subject::Grounding) -> String {
     format!(
         "Facts about {}, not about {}:",
@@ -752,7 +674,6 @@ pub fn other_heading(g: &keep_knowledge::subject::Grounding) -> String {
 
 pub const SUMMARIES_HEADER: &str = "Session summaries (most relevant sessions, oldest first):";
 
-/// One session's summary as the summaries block shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SummaryLine {
     pub session: String,
@@ -769,17 +690,13 @@ impl SummaryLine {
     }
 }
 
-/// The rendered summaries block.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SummariesBlock {
-    /// Empty when no summary fits.
     pub text: String,
     pub tokens: usize,
     pub sessions: Vec<String>,
 }
 
-/// Take summaries in `ranked` order (indexes into `lines`) while they fit
-/// `budget` (header included), then show them oldest first.
 pub fn assemble_summaries(
     lines: &[SummaryLine],
     ranked: &[usize],
@@ -809,7 +726,6 @@ pub fn assemble_summaries(
     }
 }
 
-/// Words that start with a capital letter but name nothing.
 const NOT_ENTITIES: &[&str] = &[
     "the",
     "a",
@@ -886,9 +802,6 @@ const NOT_ENTITIES: &[&str] = &[
     "dr",
 ];
 
-/// Capitalized words of three or more letters in `text` that are not
-/// sentence fillers, dates or one of `people` (the participants, who are
-/// in almost every fact). Lowercased.
 pub fn named_entities(text: &str, people: &[String]) -> BTreeSet<String> {
     let people: BTreeSet<String> = people
         .iter()
@@ -902,13 +815,8 @@ pub fn named_entities(text: &str, people: &[String]) -> BTreeSet<String> {
         .collect()
 }
 
-/// How many top-ranked facts seed the entity expansion.
 pub const EXPAND_SEEDS: usize = 5;
 
-/// The expansion list: facts, other than the seeds (the first
-/// [`EXPAND_SEEDS`] of `fused`), that name an entity a seed names, or share
-/// a seed's subject and start date (the same occasion). In `order`, so the
-/// list still prefers relevant facts.
 pub fn expansion(
     lines: &[FactLine],
     fused: &[String],
@@ -945,8 +853,6 @@ pub fn expansion(
         .collect()
 }
 
-/// Rank groups by their best-ranked member; groups with no ranked member
-/// keep their place after the ranked ones.
 pub fn rank_groups(groups: Vec<FactGroup>, fused: &[String]) -> Vec<FactGroup> {
     let rank: HashMap<&str, usize> = fused
         .iter()
@@ -1084,7 +990,6 @@ mod tests {
         assert_eq!(all.fact_ids, vec!["b", "a"]);
         assert!(all.turns.contains("t-a") && all.turns.contains("t-b"));
         assert!(all.tokens <= 10_000);
-        // Room for the header and one group only.
         let one = tok.count(FACTS_HEADER) + tok.count(&ranked[0].render()) + 1;
         let cut = assemble(&ranked, one, &tok);
         assert_eq!(cut.fact_ids, vec!["b"]);
@@ -1155,7 +1060,6 @@ mod tests {
             1_000,
             &ApproxTokenizer,
         );
-        // Bram ranks first but is shown after Ilse, under his own heading.
         let lines: Vec<&str> = block.text.lines().collect();
         assert_eq!(lines[0], FACTS_HEADER);
         assert!(lines[1].contains("Ilse paints forests."), "{lines:?}");
@@ -1163,15 +1067,12 @@ mod tests {
         assert!(lines[3].contains("Bram paints sunsets."), "{lines:?}");
         assert_eq!(block.groups, 2);
 
-        // No other-person facts: no heading.
         let only_ilse = rank_groups(
             group_lines(vec![person("i", "Ilse", "paints", "Ilse paints forests.")]),
             &["i".into()],
         );
         let block = assemble_grounded(&only_ilse, |_| false, &heading, 1_000, &ApproxTokenizer);
         assert!(!block.text.contains(&heading));
-        // The heading's tokens are reserved: a budget that only fits the
-        // plain block fits nothing here.
         let plain = assemble(&only_ilse, 1_000, &ApproxTokenizer);
         let tight = assemble_grounded(
             &only_ilse,
@@ -1204,7 +1105,6 @@ mod tests {
         let lines = vec![seed, same_place, same_day, other_day, unrelated];
         let fused = vec!["s".to_string()];
         let order: Vec<String> = ["u", "x", "o", "s", "p"].map(String::from).to_vec();
-        // Kept in `order`; the seed itself is never added again.
         assert_eq!(expansion(&lines, &fused, &order, &people), ["o", "p"]);
         assert!(expansion(&lines, &[], &order, &people).is_empty());
     }
@@ -1226,7 +1126,6 @@ mod tests {
             ..lines[0].clone()
         };
         assert_eq!(undated.render(), "- [date unknown] Ilse started painting.");
-        // c ranks second but does not fit; a and b fill, oldest first.
         let block = assemble_summaries(&lines, &[1, 2, 0], 60, &ApproxTokenizer);
         assert_eq!(block.sessions, ["a", "b"]);
         assert_eq!(

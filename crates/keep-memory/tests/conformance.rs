@@ -16,8 +16,6 @@ async fn in_memory_ledger_passes_the_conformance_suite() {
     .await;
 }
 
-/// Restoring an old backup brings forgotten text back; replaying the
-/// erasure journal removes it again.
 #[tokio::test]
 async fn journal_replay_cleans_a_restored_backup() {
     let ledger = InMemoryLedger::new();
@@ -92,8 +90,6 @@ async fn journal_replay_cleans_a_restored_backup() {
             .all_revisions()
             .all(|r| !r.text().contains("secret-xyz"))
     );
-    // a's head was erased, so the conservative replay purged the file; b
-    // keeps its clean head.
     assert!(matches!(
         f.svc.view(TREE, &a.memory_id).await,
         Err(MemoryError::NotFound { .. })
@@ -115,7 +111,6 @@ async fn journal_replay_cleans_a_restored_backup() {
     );
 }
 
-/// Concurrent writers to one file: exactly one compare-and-swap wins.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_writers_have_one_winner() {
     let f = Arc::new(

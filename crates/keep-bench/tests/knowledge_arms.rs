@@ -1,6 +1,3 @@
-//! The Knowledge arms end to end: dry run, mock run, and (opt-in) the two
-//! Postgres storage profiles through the binary.
-
 mod common;
 
 use std::process::Command;
@@ -49,8 +46,6 @@ fn check_records(records: &[QuestionRecord], evidence_tokens: usize) {
         let method = c.method.as_deref().unwrap();
         assert!(method.starts_with("keep-knowledge;"), "{method}");
         assert!(c.tokens <= c.budget_tokens.unwrap());
-        // Evidence never exceeds the retained allowance; K1 may add the
-        // table of contents on top, within its own slot.
         if r.arm == "keep-k0" {
             assert!(c.tokens <= evidence_tokens + c.included_ids.len());
         } else {
@@ -70,14 +65,12 @@ async fn mock_run_answers_with_knowledge_arms() {
     assert_eq!(out.records.len(), 5 * 8 * 3);
     check_records(&out.records, lm.manifest.retrieval.evidence_tokens);
     let k0: Vec<_> = out.records.iter().filter(|r| r.arm == "keep-k0").collect();
-    // Same questions and seeds, so the arms are paired.
     assert_eq!(k0.len(), 24);
     let summary = report::summarize(&out.meta, &lm.manifest, &out.records);
     for name in ["keep-k0", "keep-k1"] {
         let a = summary.arms.iter().find(|a| a.arm == name).unwrap();
         assert!(a.accuracy_scheduled.accuracy.is_some(), "{name}");
     }
-    // Same manifest, same answers.
     let again = run(&lm, &opts(Mode::Execute, None)).await.unwrap();
     let answers = |rs: &[QuestionRecord]| -> Vec<Option<String>> {
         rs.iter()
@@ -88,8 +81,6 @@ async fn mock_run_answers_with_knowledge_arms() {
     assert_eq!(answers(&out.records), answers(&again.records));
 }
 
-/// Runs the manifest through the binary with `profile` against a private
-/// Postgres schema (and Qdrant collection), then removes them.
 async fn profile_run(profile: &str, admin: &str, qdrant: Option<&str>) {
     let schema = format!(
         "keep_knowledge_test_bench_{}_{}",
@@ -126,7 +117,6 @@ async fn profile_run(profile: &str, admin: &str, qdrant: Option<&str>) {
         .output()
         .unwrap();
 
-    // The run drops its own dense and Knowledge collections.
     let mut kept_collections = Vec::new();
     if let Some(q) = qdrant {
         let base = q.trim_end_matches('/');
@@ -202,8 +192,6 @@ async fn postgres_qdrant_profile_runs_knowledge_arms() {
     profile_run("postgres-qdrant", &admin, Some(&qdrant)).await;
 }
 
-/// Ingesting every history up front, several at a time, leaves the stores
-/// one-at-a-time ingestion leaves: every dense and Keep context is the same.
 #[tokio::test]
 async fn concurrent_prepare_builds_the_same_contexts_as_lazy_ingestion() {
     use std::sync::Arc;
@@ -270,8 +258,6 @@ async fn concurrent_prepare_builds_the_same_contexts_as_lazy_ingestion() {
         budget_tokens: 500,
         top_k: 5,
     };
-    // Lazy ingestion in reverse order, so the stores also differ in the
-    // order their histories arrived.
     for q in data.questions.iter().rev() {
         let h = data.history(&q.history_id).unwrap();
         let lazy = show(lazy_base.build(&arm, h, &q.query, None).await);
@@ -285,7 +271,6 @@ async fn concurrent_prepare_builds_the_same_contexts_as_lazy_ingestion() {
     }
 }
 
-/// Given a plain database URL, a run works in its own schema and drops it.
 #[tokio::test]
 async fn postgres_runs_work_in_their_own_schema() {
     let Ok(admin) = std::env::var("KEEP_TEST_POSTGRES_URL") else {
@@ -359,9 +344,6 @@ async fn postgres_runs_work_in_their_own_schema() {
     }
 }
 
-/// The existing Keep arms (k0, k1, mk0, mk1) build byte-identical contexts
-/// to the release that produced the first G0 results, so those runs stay
-/// reproducible. The digest was taken from that release's code.
 #[tokio::test]
 async fn existing_keep_arms_build_the_same_contexts_as_before() {
     use std::sync::Arc;
@@ -418,7 +400,6 @@ const GOLDEN_KEEP_CONTEXTS: &str =
 
 const RANKED: &str = "ranked-mock.toml";
 
-/// Fresh in-memory ranked arms over the fixture, with an optional reranker.
 async fn ranked_arms(
     lm: &keep_bench::manifest::LoadedManifest,
     retrieval: keep_bench::manifest::RetrievalSpec,
@@ -495,8 +476,6 @@ async fn mock_run_answers_with_ranked_arms() {
     }
 }
 
-/// The ranked arms show each source turn at most once, stay within their
-/// budget and fill it whenever the visible history is larger than it.
 #[tokio::test]
 async fn ranked_arms_fill_their_budget_without_repeating_a_turn() {
     use keep_bench::ablation::KeepPath;
@@ -506,14 +485,12 @@ async fn ranked_arms_fill_their_budget_without_repeating_a_turn() {
     let data = keep_bench::prepare::prepare(&lm, false).unwrap().dataset;
     let (tokenizer, _) = lm.manifest.answer_tokenizer();
     let mut retrieval = lm.manifest.retrieval.clone();
-    // Small enough that every history overflows it.
     retrieval.standing_tokens = 96;
     retrieval.evidence_tokens = 64;
     let mut k = ranked_arms(&lm, retrieval.clone(), None).await;
     let mut memory = MemoryArm::default();
     for q in &data.questions {
         let h = data.history(&q.history_id).unwrap();
-        // Each visible turn, rendered as the context shows it whole.
         let visible: Vec<(&str, String)> = h
             .visible_sessions(q.query.asked_at)
             .0
@@ -567,7 +544,6 @@ async fn ranked_arms_fill_their_budget_without_repeating_a_turn() {
     }
 }
 
-/// Ranking is deterministic: two fresh runs build identical contexts.
 #[tokio::test]
 async fn ranked_arms_are_deterministic() {
     use keep_bench::ablation::KeepPath;
@@ -592,7 +568,6 @@ async fn ranked_arms_are_deterministic() {
     assert_eq!(contexts[0], contexts[1]);
 }
 
-/// Scores 1 for passages containing `marker`, 0 otherwise.
 struct Prefers(String, keep_providers::ProviderDescriptor);
 
 #[async_trait::async_trait]
@@ -612,8 +587,6 @@ impl keep_providers::Reranker for Prefers {
     }
 }
 
-/// With a reranker, both ranked arms show the passage it prefers first,
-/// even one fusion alone would have left out of a small budget.
 #[tokio::test]
 async fn the_reranker_decides_what_fills_a_small_budget() {
     use std::sync::Arc;
@@ -633,7 +606,6 @@ async fn the_reranker_decides_what_fills_a_small_budget() {
     for path in [KeepPath::K2, KeepPath::Mk2] {
         let mut plain = ranked_arms(&lm, retrieval.clone(), None).await;
         let before = build_ranked(&mut plain, &mut memory, path, h, &q.query).await;
-        // A user turn (so Memory also remembers it) that fits but was left out.
         let target = h
             .visible_sessions(q.query.asked_at)
             .0
@@ -674,14 +646,10 @@ async fn the_reranker_decides_what_fills_a_small_budget() {
     }
 }
 
-/// A distinctive slice of a turn's text.
 fn t_marker(text: &str) -> String {
     text.trim().chars().take(24).collect()
 }
 
-/// Puts the question and dated source turns containing `marker` on one axis
-/// and everything else on another, so only Mk2's dense Memory ranking (which
-/// embeds source turns as `[date] Role: text`) can tell the target apart.
 struct Points {
     marker: String,
     query: String,
@@ -717,9 +685,6 @@ impl keep_providers::Embedder for Points {
     }
 }
 
-/// Mk2 ranks Memory entries by the dense similarity of their source turns.
-/// Knowledge vectors and both BM25 lists are the same for both embedders
-/// here, so any change in the joint order comes from that Memory ranking.
 #[tokio::test]
 async fn mk2_ranks_memory_by_the_similarity_of_source_turns() {
     use std::sync::Arc;
@@ -733,8 +698,6 @@ async fn mk2_ranks_memory_by_the_similarity_of_source_turns() {
     let retrieval = lm.manifest.retrieval.clone();
     let q = &data.questions[0];
     let h = data.history(&q.history_id).unwrap();
-    // No word of the question occurs in the history, so neither BM25 list
-    // can find the target.
     let query = keep_bench::dataset::Query {
         text: "zqxv".into(),
         ..q.query.clone()
@@ -802,15 +765,12 @@ async fn mk2_ranks_memory_by_the_similarity_of_source_turns() {
         assert!(method.contains("+dense(test:points"), "{method}");
         orders.insert(c.retrieved_ids);
     }
-    // Pointing the question at different remembered turns changes the joint
-    // ranking.
     orders.insert(control.retrieved_ids);
     assert!(orders.len() > 1, "{orders:?}");
 }
 
 const FACTS: &str = "facts-mock.toml";
 
-/// Ranked arms over the fixture with mock-extracted facts enabled.
 async fn fact_arms(
     lm: &keep_bench::manifest::LoadedManifest,
     retrieval: keep_bench::manifest::RetrievalSpec,
@@ -836,9 +796,6 @@ async fn fact_arms(
     k
 }
 
-/// K3 and Mk3 put a dated facts block ahead of the ranked fill, stay within
-/// K2's and Mk2's budgets, and cite only turns visible when the question
-/// was asked.
 #[tokio::test]
 async fn fact_arms_lead_with_dated_facts_within_budget() {
     use keep_bench::ablation::{KeepPath, Representation};
@@ -895,9 +852,6 @@ async fn fact_arms_lead_with_dated_facts_within_budget() {
     assert!(with_facts > 0, "no context showed extracted facts");
 }
 
-/// Mk3 with temporal and preference options opens with the dated Memory
-/// preference profile, shows the question's time window and each fact's age,
-/// and still fits Mk2's budget with only visible turns cited.
 #[tokio::test]
 async fn mk3_options_add_profile_and_question_window() {
     use keep_bench::ablation::{FactOptions, KeepPath, Representation};
@@ -971,8 +925,6 @@ async fn mk3_options_add_profile_and_question_window() {
     }
 }
 
-/// With `assistant_route`, a question about the assistant's own earlier
-/// reply gets Mk2's ranked context unchanged, without facts or profile.
 #[tokio::test]
 async fn mk3_routes_questions_about_earlier_replies_to_the_ranked_fill() {
     use keep_bench::ablation::{FactOptions, KeepPath, Representation};
@@ -1032,9 +984,6 @@ async fn mk3_routes_questions_about_earlier_replies_to_the_ranked_fill() {
     assert_ne!(unrouted.text, plain.text);
 }
 
-/// K2 and Mk2 build byte-identical contexts to the release before the fact
-/// arms, so v2 runs stay reproducible. The digest was taken from that
-/// release's code.
 #[tokio::test]
 async fn ranked_arms_build_the_same_contexts_as_before_fact_arms() {
     use keep_bench::ablation::KeepPath;
@@ -1060,8 +1009,6 @@ async fn ranked_arms_build_the_same_contexts_as_before_fact_arms() {
     );
 }
 
-/// K3 and Mk3 with the v3 options build byte-identical contexts to the
-/// release before the v4 options, so v3 runs stay reproducible.
 #[tokio::test]
 async fn fact_arms_build_the_same_contexts_as_before_v4_options() {
     use keep_bench::ablation::{FactOptions, KeepPath, Representation};
@@ -1099,8 +1046,6 @@ async fn fact_arms_build_the_same_contexts_as_before_v4_options() {
             let c = k
                 .build_ranked(path, Representation::Structured, mem, h, &q.query, opts)
                 .await;
-            // Keep the original snapshot's option layout, independently
-            // of new opt-in fields added to FactOptions.
             let legacy = format!(
                 "FactOptions {{ temporal: {}, preferences: {}, assistant_route: {}, subjects: {}, summaries: {}, expand: {} }}",
                 opts.temporal,
@@ -1120,8 +1065,6 @@ async fn fact_arms_build_the_same_contexts_as_before_v4_options() {
     );
 }
 
-/// The fact manifest over the LoCoMo-shaped fixture, whose conversations
-/// are between two named people, with session summaries enabled.
 fn locomo_facts_manifest(dir: &std::path::Path) -> keep_bench::manifest::LoadedManifest {
     let facts = common::fixture_manifest(FACTS);
     let locomo = common::fixture_manifest("locomo-mock.toml");
@@ -1192,9 +1135,6 @@ async fn v5_source_facts_and_decomposed_context_fit_the_same_budget() {
     }
 }
 
-/// Mk3 with the v4 options names the person the question asks about, keeps
-/// facts about the other participant apart, adds session summaries and an
-/// expansion list, and still fits Mk3's budget.
 #[tokio::test]
 async fn v4_options_ground_the_question_and_add_summaries_within_budget() {
     use keep_bench::ablation::{FactOptions, KeepPath, Representation};
@@ -1277,7 +1217,6 @@ async fn v4_options_ground_the_question_and_add_summaries_within_budget() {
         assert!(method.contains(part), "{part}: {method}");
     }
 
-    // A question naming both people has no grounding.
     let mut both = q.query.clone();
     both.text = "Which instrument does Tomas play, and where did Mira move?".into();
     let Built::Ready(c) = k
@@ -1297,9 +1236,6 @@ async fn v4_options_ground_the_question_and_add_summaries_within_budget() {
     assert!(c.method.as_deref().unwrap().contains(" subjects(none)"));
 }
 
-/// Mk3 with the v8 options ranks excerpts by what the question asks about
-/// the named participant, leaves out facts the excerpts already show word
-/// for word, and fits the same budget as without them.
 #[tokio::test]
 async fn v8_options_focus_the_excerpts_and_drop_facts_they_already_show() {
     use keep_bench::ablation::{FactOptions, KeepPath, Representation};
@@ -1350,8 +1286,6 @@ async fn v8_options_focus_the_excerpts_and_drop_facts_they_already_show() {
             .chain(&["Nora", "Ilya", "Sana", "Joel", "Pia", "Bruno"])
             .filter(|n| q.query.text.contains(*n))
             .count();
-        // A named participant is searched without the name; when the
-        // question asks about exactly one, their own turns are fused in.
         match named {
             0 => assert!(method.contains(";focus=v8(query=as-asked,own=0)")),
             1 => {
@@ -1374,15 +1308,12 @@ async fn v8_options_focus_the_excerpts_and_drop_facts_they_already_show() {
         {
             pruned += n.parse::<usize>().unwrap();
         }
-        // The v7 options build the same context as before the v8 options.
         assert!(!before.method.as_deref().unwrap().contains("focus="));
         assert!(!before.method.as_deref().unwrap().contains("verbatim_first"));
     }
     assert!(pruned > 0, "no fact was left out for an excerpt");
 }
 
-/// A mock run answers with K3 and Mk3, records the extraction, and the dry
-/// run prices one extraction call per distinct uncached session.
 #[tokio::test]
 async fn mock_run_answers_with_fact_arms() {
     let dir = tempfile::tempdir().unwrap();
@@ -1421,7 +1352,6 @@ async fn mock_run_answers_with_fact_arms() {
     assert_eq!(e.output_tokens_max, e.calls * 1024);
 }
 
-/// Every file under `dir`, by relative path, with its bytes.
 fn cache_files(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
     let mut out = std::collections::BTreeMap::new();
     let mut stack = vec![dir.to_owned()];
@@ -1439,8 +1369,6 @@ fn cache_files(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<
     out
 }
 
-/// Fact extraction and summaries fill the same cache, byte for byte,
-/// whether sessions are read one at a time or eight at a time.
 #[tokio::test]
 async fn extraction_cache_does_not_depend_on_concurrency() {
     use keep_knowledge::session_extract::{ExtractionCache, SessionExtractor};

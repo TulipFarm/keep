@@ -1,17 +1,3 @@
-//! Client-side pacing for a deployment with a tokens-per-minute (TPM) and
-//! requests-per-minute (RPM) quota, such as an Azure OpenAI deployment.
-//!
-//! Azure admits a request against the quota using its prompt plus its
-//! `max_tokens`/`max_completion_tokens`, and rejects it with HTTP 429 when
-//! the minute's quota is spent. Pacing the calls below the quota keeps 429s
-//! rare; when one still arrives, [`RateLimiter::pause`] holds every caller
-//! sharing the limiter until the provider's `Retry-After` has passed.
-//!
-//! The window is a sliding 60 seconds. A single request larger than the whole
-//! TPM quota is admitted only into an empty window, so it can never wait
-//! forever; whether the provider then accepts it is the provider's decision,
-//! and a refusal is recorded like any other failure.
-
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -21,20 +7,14 @@ use tokio::time::Instant;
 
 const WINDOW: Duration = Duration::from_secs(60);
 
-/// What pacing cost a run, for its artifacts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RateLimitStats {
     pub tokens_per_minute: u64,
     pub requests_per_minute: u64,
-    /// Requests admitted through the limiter.
     pub admitted: u64,
-    /// Requests that had to wait for quota.
     pub waited: u64,
-    /// Total seconds callers spent waiting for quota or a `Retry-After`.
     pub wait_secs: f64,
-    /// HTTP 429 replies received by clients sharing this limiter.
     pub rejected_429: u64,
-    /// Requests larger than the whole TPM quota (admitted alone).
     pub oversized: u64,
 }
 
@@ -54,7 +34,6 @@ pub struct RateLimiter {
 }
 
 impl RateLimiter {
-    /// Zero for either limit means "no limit" on that dimension.
     pub fn new(tokens_per_minute: u64, requests_per_minute: u64) -> Self {
         Self {
             tokens_per_minute,
@@ -76,8 +55,6 @@ impl RateLimiter {
         self.state.lock().expect("rate limit lock").stats
     }
 
-    /// Wait until `tokens` (prompt plus output allowance) fit the window,
-    /// then charge them. Returns how long the caller waited.
     pub async fn acquire(&self, tokens: u64) -> Duration {
         let started = Instant::now();
         let mut waited = false;
@@ -112,7 +89,6 @@ impl RateLimiter {
                     }
                     Some(until) => until - now,
                     None => {
-                        // Wait for the oldest entry to leave the window.
                         let oldest = s.window.front().map_or(now, |(t, _)| *t);
                         (oldest + WINDOW).saturating_duration_since(now)
                     }
@@ -123,7 +99,6 @@ impl RateLimiter {
         }
     }
 
-    /// Record a 429 and hold every caller until `retry_after` has passed.
     pub fn pause(&self, retry_after: Option<Duration>) {
         let mut s = self.state.lock().expect("rate limit lock");
         s.stats.rejected_429 += 1;
@@ -134,9 +109,6 @@ impl RateLimiter {
     }
 }
 
-/// Parse the wait an HTTP 429 asks for: `retry-after-ms` (milliseconds,
-/// Azure OpenAI) first, then `retry-after` in seconds. HTTP-date values are
-/// not used.
 pub fn retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     let get = |name: &str| {
         headers
@@ -159,7 +131,6 @@ mod tests {
         let l = RateLimiter::new(100, 0);
         assert_eq!(l.acquire(60).await, Duration::ZERO);
         assert_eq!(l.acquire(40).await, Duration::ZERO);
-        // The window is full: the next request waits a full minute.
         let waited = l.acquire(10).await;
         assert!(waited >= WINDOW && waited < WINDOW + Duration::from_secs(1));
         let s = l.stats();

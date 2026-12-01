@@ -1,5 +1,3 @@
-//! In-memory ledger and journal for tests, benchmarks and single-process use.
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -19,7 +17,6 @@ pub struct InMemoryState {
 }
 
 impl InMemoryState {
-    /// Every revision currently stored, for assertions in tests.
     pub fn all_revisions(&self) -> impl Iterator<Item = &Revision> {
         self.revisions.values()
     }
@@ -33,8 +30,6 @@ impl InMemoryState {
     }
 }
 
-/// A ledger whose transactions serialise on one lock. A transaction works on
-/// a copy of the state and swaps it in on commit.
 #[derive(Clone, Default)]
 pub struct InMemoryLedger {
     state: Arc<Mutex<InMemoryState>>,
@@ -45,12 +40,10 @@ impl InMemoryLedger {
         Self::default()
     }
 
-    /// A copy of the whole state, like a backup.
     pub async fn snapshot(&self) -> InMemoryState {
         self.state.lock().await.clone()
     }
 
-    /// Replace the whole state, like restoring a backup.
     pub async fn restore(&self, state: InMemoryState) {
         *self.state.lock().await = state;
     }
@@ -178,8 +171,6 @@ impl LedgerTx for InMemoryTx {
     }
 }
 
-/// A journal kept in process memory. It is independent of an
-/// [`InMemoryLedger`] in the sense that restoring the ledger leaves it intact.
 #[derive(Clone, Default)]
 pub struct InMemoryJournal {
     records: Arc<Mutex<Vec<ErasureRecord>>>,

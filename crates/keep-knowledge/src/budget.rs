@@ -1,9 +1,3 @@
-//! Retained-evidence allowance.
-//!
-//! Everything a caller keeps from `search` and `fetch` while answering one
-//! question is charged against a single token allowance, so an agent cannot
-//! grow its context by calling tools repeatedly.
-
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_EVIDENCE_TOKENS: usize = 2_000;
@@ -22,7 +16,6 @@ impl Default for EvidenceAllowance {
 }
 
 impl EvidenceAllowance {
-    /// Requests above the hard maximum are clamped, never honoured.
     pub fn new(limit: usize) -> Self {
         Self {
             limit: limit.min(MAX_EVIDENCE_TOKENS),
@@ -38,7 +31,6 @@ impl EvidenceAllowance {
     pub fn remaining(&self) -> usize {
         self.limit - self.used
     }
-    /// Charge `tokens` if they fit; otherwise charge nothing.
     pub fn try_charge(&mut self, tokens: usize) -> bool {
         if tokens <= self.remaining() {
             self.used += tokens;

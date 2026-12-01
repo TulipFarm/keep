@@ -1,9 +1,3 @@
-//! Offline stand-ins for the answer and judge models.
-//!
-//! They read only the rendered prompt, exactly as a remote model would, so
-//! they exercise the whole pipeline. Their numbers are plumbing checks and are
-//! labelled as such in every report; they are never benchmark results.
-
 use std::collections::HashSet;
 
 use keep_providers::ChatRequest;
@@ -20,21 +14,16 @@ fn user_text(req: &ChatRequest) -> &str {
         .unwrap_or_default()
 }
 
-/// Extractive answerer: returns the history line sharing the most question
-/// words, or "I don't know." when nothing overlaps.
 pub fn answerer() -> FnChat {
     FnChat::new("mock-extractive-answerer-v1", |req| {
         let text = user_text(req);
         let question = prompt::field(text, "Question:").unwrap_or_default();
-        // Crude stemming: compare 4-character prefixes, so "pick" matches
-        // "picked".
         let stem = |t: String| t.chars().take(4).collect::<String>();
         let q: HashSet<String> = lexical::tokenize(question)
             .into_iter()
             .filter(|t| t.len() >= 3)
             .map(stem)
             .collect();
-        // Keep's prompt, then the parity protocols' prompts.
         let mem0 = text.contains("give your final answer after \"ANSWER:\"");
         let history = [
             ("Conversation history:\n", "\n\nCurrent date:"),
@@ -55,7 +44,6 @@ pub fn answerer() -> FnChat {
                 (q.iter().filter(|t| words.contains(*t)).count(), l)
             })
             .filter(|(n, _)| *n > 0)
-            // Highest overlap; later lines win ties (recency).
             .max_by_key(|(n, _)| *n);
         let answer = match best {
             Some((_, line)) => {
@@ -76,13 +64,9 @@ pub fn answerer() -> FnChat {
     })
 }
 
-/// Lenient lexical judge: CORRECT when token F1 against gold is at least 0.5
-/// or the normalised gold appears in the candidate; for unanswerable
-/// questions, CORRECT only for an abstention.
 pub fn judge() -> FnChat {
     FnChat::new("mock-lexical-judge-v1", |req| {
         let text = user_text(req);
-        // Keep's judge prompt, Mem0's (JSON reply) or LongMemEval's (yes/no).
         let mem0 = text.contains("\nGenerated answer:");
         let longmemeval = text.contains("\nModel Response:");
         let (gold, cand, unanswerable) = if mem0 {
@@ -126,11 +110,6 @@ pub fn judge() -> FnChat {
     })
 }
 
-/// Session fact extractor: one event per non-assistant turn, its value the
-/// turn's first words, dated by the session; turns saying "I like", "I
-/// love" or "I prefer" become preferences. Asked for a session summary
-/// ([`keep_knowledge::session_summary`]), it joins the first words of the
-/// first three non-assistant turns. Deterministic, for plumbing.
 pub fn extractor() -> FnChat {
     FnChat::new("mock-turn-extractor-v1", |req| {
         let text = user_text(req);

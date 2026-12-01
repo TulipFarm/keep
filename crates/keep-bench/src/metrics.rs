@@ -1,11 +1,3 @@
-//! Local, model-free answer metrics.
-//!
-//! Exact match and token F1 use SQuAD-style normalisation (lower-case, strip
-//! punctuation and English articles, collapse whitespace). They are cheap,
-//! deterministic diagnostics that sit next to the judge verdict. They are not
-//! the official evaluators of any benchmark: LoCoMo's own script, for
-//! example, also stems tokens, so its F1 numbers differ from these.
-
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
@@ -84,7 +76,6 @@ const ABSTAIN_PHRASES: &[&str] = &[
     "unanswerable",
 ];
 
-/// Whether an answer declines to answer.
 pub fn is_abstention(answer: &str) -> bool {
     let n = format!(" {} ", normalize(answer));
     ABSTAIN_PHRASES
@@ -97,8 +88,6 @@ pub struct AnswerMetrics {
     pub exact_match: bool,
     pub f1: f64,
     pub abstained: bool,
-    /// Share of gold evidence turns placed in context; `None` when the
-    /// dataset gives no evidence for this question.
     pub evidence_recall: Option<f64>,
 }
 
@@ -111,8 +100,6 @@ pub fn score(
 ) -> AnswerMetrics {
     let abstained = is_abstention(prediction);
     let (exact_match, f1) = if abstention_question {
-        // Gold for unanswerable questions is a refusal; lexical overlap with
-        // it is meaningless, so abstaining counts as the match.
         (abstained, if abstained { 1.0 } else { 0.0 })
     } else {
         (exact_match(prediction, gold), f1(prediction, gold))
@@ -129,8 +116,6 @@ pub fn score(
     }
 }
 
-/// Metrics for a context that was built but not answered: only evidence
-/// recall is meaningful, and reports leave the answer metrics out.
 pub fn evidence_only(evidence: &[String], included: &[String]) -> AnswerMetrics {
     AnswerMetrics {
         evidence_recall: score("", "", false, evidence, included).evidence_recall,
