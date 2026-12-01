@@ -1,11 +1,13 @@
-use std::collections::BTreeSet;
+//! [`KeepService`]: the one service both transports call.
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context as _, anyhow, bail};
 use chrono::{DateTime, NaiveDate, Utc};
-use keep_knowledge::engine::JobRetention;
-use keep_knowledge::model::JobCounts;
+use keep_knowledge::engine::{JobRetention, LexicalMode};
+use keep_knowledge::model::{FactStatus, JobCounts};
 use keep_knowledge::session_extract::{SessionExtractor, SessionInput, SessionTurn, text_turns};
 use keep_knowledge::session_summary::SessionSummarizer;
 use keep_knowledge::{
@@ -27,35 +29,53 @@ use sha2::{Digest, Sha256};
 
 use crate::api::*;
 use crate::budget::{BudgetConfig, BudgetPer, EvidenceBudget, Reservation};
-use crate::config::{ServiceArgs, StorageProfile};
+use crate::config::{EmbedderKind, ServiceArgs, StorageProfile};
 use crate::embedder;
 use crate::error::{ApiError, ErrorCode};
 use crate::model::ModelSetup;
 use crate::scope::{Scope, ScopeArg};
 use crate::settings::{Settings, check_embedder, database_receipt_key, file_receipt_key};
 
+/// Rounds of jobs a projection rebuild runs on top of one per 64 queued.
 const REBUILD_EXTRA_ROUNDS: usize = 50;
+/// Default time an ingest spends on its own source's jobs before answering.
 pub const DEFAULT_INGEST_JOB_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 const MAX_LIST_PAGE: usize = 100;
 const DEFAULT_COLLECTION: &str = "general";
+/// Bounds on what one `knowledge_summarize` call reads.
 const MAX_SUMMARIZE_EPISODES: usize = 200;
 const MAX_SUMMARIZE_CHARS: usize = 200_000;
+/// Scopes and job batches the background worker takes per tick.
 const WORKER_CORPORA: usize = 20;
 const WORKER_ROUNDS: usize = 10;
+/// How often `keep serve` looks for due background jobs.
 pub const WORKER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub struct ServiceOptions {
     pub defaults: Scope,
+    /// Recorded as the harness on Memory revisions.
     pub agent: Option<String>,
     pub tokenizer: Arc<dyn Tokenizer>,
+    /// Whether callers may write the always-included profile.
     pub profile_writes: bool,
+    /// Key that signs idempotency receipts. Random per process if unset.
     pub receipt_key: Option<Vec<u8>>,
+    /// Write one metadata-only line per call to stderr.
     pub log_calls: bool,
+    /// Cap on Knowledge evidence per caller over a rolling window.
     pub evidence_budget: Option<BudgetConfig>,
+    /// Chat model for fact extraction and `knowledge_summarize`.
     pub model: Option<ModelSetup>,
+    /// Time an ingest spends running its own source's jobs before it
+    /// answers; the background worker does the rest. Zero runs none inline.
     pub ingest_job_budget: std::time::Duration,
+    /// Pause between the background worker's job batches.
     pub job_pause: std::time::Duration,
+    /// How long finished background jobs are kept.
     pub job_retention: JobRetention,
+    /// Opt-in: append newly extracted durable preference/state facts to
+    /// `/you/learned.md` as a reviewable Memory revision after ingest.
+    pub auto_curate: bool,
 }
 
 impl ServiceOptions {
@@ -72,6 +92,7 @@ impl ServiceOptions {
             ingest_job_budget: DEFAULT_INGEST_JOB_BUDGET,
             job_pause: std::time::Duration::ZERO,
             job_retention: JobRetention::default(),
+            auto_curate: false,
         }
     }
 }
@@ -89,6 +110,8 @@ pub struct KeepService {
     model: Option<ModelSetup>,
     summarizer: Option<SessionSummarizer>,
     ingest_job_budget: std::time::Duration,
+    auto_curate: bool,
+    pending_curations: tokio::sync::Mutex<BTreeMap<(String, String), Scope>>,
 }
 
 impl KeepService {
@@ -131,9 +154,12 @@ impl KeepService {
             model: opts.model,
             summarizer,
             ingest_job_budget: opts.ingest_job_budget,
+            auto_curate: opts.auto_curate,
+            pending_curations: tokio::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
+    /// Everything in this process, with the offline hash embedder.
     pub fn in_memory(opts: ServiceOptions) -> Self {
         let memory = MemoryService::new(
             Arc::new(InMemoryLedger::new()),
@@ -147,6 +173,7 @@ impl KeepService {
         )
     }
 
+    /// Build from command-line flags and the environment.
     pub async fn open(args: &ServiceArgs) -> anyhow::Result<Self> {
         let tokenizer = tokenizer_for(&args.tokenizer)
             .ok_or_else(|| anyhow!("unknown tokenizer {:?}", args.tokenizer))?;
@@ -167,12 +194,19 @@ impl KeepService {
             ingest_job_budget: std::time::Duration::from_millis(args.ingest_job_budget_ms),
             job_pause: std::time::Duration::from_millis(args.job_pause_ms),
             job_retention: args.job_retention(),
+            auto_curate: args.auto_curate,
         };
         let config = KnowledgeConfig {
             collection: args.collection.clone(),
+            lexical: LexicalMode::Bm25(Default::default()),
+            temporal_boost: true,
+            graph_expand: true,
+            semantic_entity_resolution: args.embedder_kind() != EmbedderKind::Hash,
             ..KnowledgeConfig::default()
         };
-        let record = embedder::record(args.embedder_kind())?;
+        // Fails early if the embedder is not compiled in or misconfigured.
+        let record = embedder::record(args)?;
+        let reranker = embedder::load_reranker(args).await?;
         if args.storage == StorageProfile::InMemory {
             let embedder = embedder::load(args).await?;
             if opts.receipt_key.is_none() {
@@ -185,11 +219,11 @@ impl KeepService {
                 };
             }
             let svc = Self::in_memory(opts);
-            let knowledge = svc.knowledge;
-            return Ok(Self {
-                knowledge: knowledge.with_config(config).with_embedder(embedder),
-                ..svc
-            });
+            let mut knowledge = svc.knowledge.with_config(config).with_embedder(embedder);
+            if let Some(r) = reranker {
+                knowledge = knowledge.with_reranker(r, args.reranker_top_n);
+            }
+            return Ok(Self { knowledge, ..svc });
         }
         let url = args.postgres_url.as_deref().context(
             "KEEP_POSTGRES_URL (or --postgres-url) is required for this storage profile",
@@ -202,6 +236,7 @@ impl KeepService {
             }
             None => url,
         };
+        // Fail on a bad URL or TLS setting before touching the database.
         keep_postgres::connect::target(url).map_err(|e| anyhow!("KEEP_POSTGRES_URL: {e}"))?;
         let schema = args.postgres_schema.as_deref();
         let ledger = keep_ledger::PgMemoryLedger::connect_in_schema(url, schema)
@@ -247,7 +282,10 @@ impl KeepService {
             opts.receipt_key = Some(database_receipt_key(&settings).await?);
         }
         let embedder = embedder::load(args).await?;
-        let knowledge = knowledge.with_embedder(embedder);
+        let mut knowledge = knowledge.with_embedder(embedder);
+        if let Some(r) = reranker {
+            knowledge = knowledge.with_reranker(r, args.reranker_top_n);
+        }
         Ok(Self::new(memory, knowledge, args.storage.as_str(), opts))
     }
 
@@ -267,6 +305,10 @@ impl KeepService {
         })
     }
 
+    /// Whether this process can serve requests: the ledger must answer.
+    /// An unreachable vector store only degrades search to lexical
+    /// matching, so it is reported but does not make the service unready.
+    /// Never includes error text, which can carry connection details.
     pub async fn readiness(&self) -> (bool, Value) {
         let ledger = self.knowledge.probe_ledger().await.is_ok();
         let vectors = match self.knowledge.probe_vectors().await {
@@ -283,13 +325,41 @@ impl KeepService {
         (ledger, info)
     }
 
+    /// Run due background jobs (retries, deferred vector deletions) of
+    /// every scope. `keep serve` calls this on a timer.
     pub async fn run_due_jobs(&self) -> Result<keep_knowledge::engine::JobRun, ApiError> {
-        Ok(self
+        let run = self
             .knowledge
             .run_due_jobs(WORKER_CORPORA, WORKER_ROUNDS)
-            .await?)
+            .await?;
+        if self.auto_curate && self.profile_writes {
+            self.drain_pending_curations().await;
+        }
+        Ok(run)
     }
 
+    async fn drain_pending_curations(&self) {
+        let entries: Vec<((String, String), Scope)> = {
+            let guard = self.pending_curations.lock().await;
+            guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        for ((corpus, source_id), scope) in entries {
+            let _ = self.curate_source_facts(&scope, &source_id).await;
+            let done = match self.knowledge.job_counts(&corpus, &scope.partition()).await {
+                Ok(c) => c.pending == 0,
+                Err(_) => false,
+            };
+            if done {
+                self.pending_curations
+                    .lock()
+                    .await
+                    .remove(&(corpus, source_id));
+            }
+        }
+    }
+
+    /// Run [`KeepService::run_due_jobs`] every `every` until the process
+    /// exits. Failures are logged without detail and retried next tick.
     pub fn spawn_worker(
         self: &Arc<Self>,
         every: std::time::Duration,
@@ -317,10 +387,15 @@ impl KeepService {
         })
     }
 
+    /// Run one tool by name for the local caller (this process's MCP
+    /// session).
     pub async fn call(&self, tool: &str, args: Value) -> Result<Value, ApiError> {
         self.call_as(tool, args, "local", None).await
     }
 
+    /// Run one tool by name. Both transports go through here. `token`
+    /// names the caller's credential and `session` its session, if known;
+    /// they choose the evidence budget the call is charged to.
     pub async fn call_as(
         &self,
         tool: &str,
@@ -336,6 +411,7 @@ impl KeepService {
         };
         let out = self.dispatch(tool, args, &caller).await;
         if self.log_calls {
+            // Metadata only: never arguments or results.
             let outcome = match &out {
                 Ok(_) => "ok",
                 Err(e) => e.code.as_str(),
@@ -375,6 +451,8 @@ impl KeepService {
             _ => Err(unknown_tool(tool)),
         }
     }
+
+    // ------------------------------------------------------------ memory
 
     pub async fn memory_context(&self, req: MemoryContextReq) -> Result<Value, ApiError> {
         let scope = self.scope(req.scope.as_ref())?;
@@ -467,6 +545,7 @@ impl KeepService {
                 })
             })
             .collect();
+        // A readable tree, grouped by category in display order.
         let mut categories = record.categories.clone();
         categories.sort_by_key(|c| c.sort_order);
         let mut tree_md = String::new();
@@ -568,6 +647,8 @@ impl KeepService {
                 if let Some(d) = req.description {
                     create = create.describe(d);
                 }
+                // With an idempotency key a retried create replays; without
+                // one an existing path is a conflict.
                 match self.memory.create(&ctx, &tree, &create).await {
                     Ok(out) => (out, true),
                     Err(MemoryError::PathExists(_)) => {
@@ -729,6 +810,8 @@ impl KeepService {
         Ok(json!({ "scope": scope.label(), "receipt": receipt }))
     }
 
+    // ------------------------------------------------------------ knowledge
+
     pub async fn knowledge_ingest(&self, req: KnowledgeIngestReq) -> Result<Value, ApiError> {
         let scope = self.scope(req.scope.as_ref())?;
         let (default_kind, mut episodes) = match (req.text, req.episodes) {
@@ -784,6 +867,7 @@ impl KeepService {
             Some(id) => id,
             None => content_id(&episodes),
         };
+        // Episode ids are unique across a corpus, so qualify them by source.
         for e in &mut episodes {
             e.id = format!("{source_id}#{}", e.id);
         }
@@ -816,6 +900,10 @@ impl KeepService {
         } else {
             self.knowledge.ingest(&corpus, source, episodes).await?
         };
+        // The text is committed. Run this source's own jobs until the
+        // deadline and leave the rest, and every other source's, to the
+        // background worker. Enrichment that fails from here on leaves the
+        // text captured; the response says so instead of reporting an error.
         let deadline = Instant::now() + self.ingest_job_budget;
         let jobs = if self.ingest_job_budget.is_zero() {
             Ok(Default::default())
@@ -835,7 +923,33 @@ impl KeepService {
         if let Some(code) = jobs_error {
             enrichment["error"] = json!(code);
         }
-        Ok(json!({
+        let mut auto_curate_pending = false;
+        let auto_curated = if self.auto_curate && self.profile_writes {
+            let still_pending = jobs_error.is_some()
+                || self.ingest_job_budget.is_zero()
+                || enrichment.get("state").and_then(Value::as_str) == Some("pending");
+            if still_pending {
+                self.pending_curations
+                    .lock()
+                    .await
+                    .insert((corpus.clone(), source_id.clone()), scope.clone());
+                auto_curate_pending = true;
+            }
+            if jobs_error.is_none() {
+                match self.curate_source_facts(&scope, &source_id).await {
+                    Ok(n) => Some(n),
+                    Err(e) => {
+                        eprintln!("keep: auto-curate skipped for {source_id}: {}", e.message);
+                        Some(0)
+                    }
+                }
+            } else {
+                Some(0)
+            }
+        } else {
+            None
+        };
+        let mut out = json!({
             "scope": scope.label(),
             "sourceId": source_id,
             "partition": partition,
@@ -845,7 +959,131 @@ impl KeepService {
             "report": report,
             "jobs": jobs,
             "enrichment": enrichment,
-        }))
+        });
+        if let Some(n) = auto_curated {
+            out["autoCurated"] = json!(n);
+            if auto_curate_pending {
+                out["autoCuratePending"] = json!(true);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn curate_source_facts(&self, scope: &Scope, source_id: &str) -> Result<usize, ApiError> {
+        const LEARNED_PATH: &str = "/you/learned.md";
+        const MAX_CAS_RETRIES: usize = 4;
+        const DURABLE_PREDICATES: &[&str] = &[
+            "prefers", "dislikes", "uses", "works_at", "lives_in", "role", "leads", "owns",
+            "language", "timezone", "favorite",
+        ];
+        let corpus = scope.corpus();
+        let partition = scope.partition();
+        let src_slice = [source_id.to_owned()];
+        let inputs = self
+            .knowledge
+            .ledger()
+            .index_inputs(&corpus, &partition, Some(&src_slice))
+            .await?;
+        let part_slice = [partition.clone()];
+        let mut seen_facts = BTreeSet::new();
+        let mut lines = Vec::new();
+        for ent in &inputs.entities {
+            let facts = self
+                .knowledge
+                .ledger()
+                .facts_about(&corpus, &part_slice, &ent.id, 32, Some(&src_slice))
+                .await?;
+            for fact in facts {
+                if !seen_facts.insert(fact.id.clone()) {
+                    continue;
+                }
+                let pred_lc = fact.predicate.to_lowercase();
+                let durable = DURABLE_PREDICATES.iter().any(|p| pred_lc.contains(p))
+                    || ent.name.eq_ignore_ascii_case("user");
+                if !durable {
+                    continue;
+                }
+                let is_current = fact
+                    .versions
+                    .iter()
+                    .rev()
+                    .any(|v| v.status == FactStatus::Active && v.invalidated_at.is_none());
+                if !is_current {
+                    continue;
+                }
+                lines.push(format!("- {} (source: {})", fact.text.trim(), source_id));
+            }
+        }
+        if lines.is_empty() {
+            return Ok(0);
+        }
+        lines.sort();
+        lines.dedup();
+        let tree = self.tree(scope).await?;
+        let mut ctx = self.ctx(scope, None);
+        ctx.actor.harness = Some("keep-auto-curate".into());
+        for attempt in 0..MAX_CAS_RETRIES {
+            let res = match self.memory.view_by_path(&tree, LEARNED_PATH).await {
+                Ok(view) => {
+                    let existing_text = view.text();
+                    let new_lines: Vec<String> = lines
+                        .iter()
+                        .filter(|l| !existing_text.contains(l.as_str()))
+                        .cloned()
+                        .collect();
+                    if new_lines.is_empty() {
+                        return Ok(0);
+                    }
+                    let count = new_lines.len();
+                    let mut updated = existing_text.to_owned();
+                    if !updated.ends_with('\n') {
+                        updated.push('\n');
+                    }
+                    for l in &new_lines {
+                        updated.push_str(l);
+                        updated.push('\n');
+                    }
+                    let head = view.head();
+                    self.memory
+                        .edit(
+                            &ctx,
+                            &tree,
+                            &view.file.memory_id,
+                            &head,
+                            &Edit::Write { text: updated },
+                        )
+                        .await
+                        .map(|_| count)
+                }
+                Err(MemoryError::NotFound { .. }) => {
+                    let count = lines.len();
+                    let mut text = String::from("# Learned Facts\n\n");
+                    for l in &lines {
+                        text.push_str(l);
+                        text.push('\n');
+                    }
+                    let create = CreateFile::new(LEARNED_PATH, text)
+                        .describe("Durable facts auto-curated from Knowledge ingests (reviewable)");
+                    self.memory
+                        .create(&ctx, &tree, &create)
+                        .await
+                        .map(|_| count)
+                }
+                Err(e) => Err(e),
+            };
+            match res {
+                Ok(count) => return Ok(count),
+                Err(
+                    MemoryError::VersionConflict { .. }
+                    | MemoryError::TreeConflict { .. }
+                    | MemoryError::PathExists(_),
+                ) if attempt + 1 < MAX_CAS_RETRIES => {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(0)
     }
 
     pub async fn knowledge_status(&self, req: KnowledgeStatusReq) -> Result<Value, ApiError> {
@@ -937,6 +1175,8 @@ impl KeepService {
         }))
     }
 
+    /// A source's episodes as one session, or not found when `access` may
+    /// not read it.
     async fn source_session(
         &self,
         scope: &Scope,
@@ -973,6 +1213,9 @@ impl KeepService {
         })
     }
 
+    /// The scope's enrichment state after a write, or `unknown` when it cannot
+    /// be read. Finished jobs are not counted, so `jobs` has no `succeeded`;
+    /// `knowledge_status` reports it.
     async fn enrichment(&self, scope: &Scope) -> Value {
         match self
             .knowledge
@@ -1066,6 +1309,7 @@ impl KeepService {
         let scope = self.scope(req.scope.as_ref())?;
         let corpus = scope.corpus();
         let not_found = || ApiError::not_found(format!("source {:?}", req.source_id));
+        // Only the scope that wrote a source may erase it.
         match self
             .knowledge
             .ledger()
@@ -1097,6 +1341,8 @@ impl KeepService {
             )));
         }
         let scope = self.scope(req.scope.as_ref())?;
+        // Only the scope that wrote a source may erase it; others' sources
+        // are reported as not found.
         let forgotten = self
             .knowledge
             .forget_sources(&scope.corpus(), Some(&scope.partition()), &req.source_ids)
@@ -1167,6 +1413,10 @@ impl KeepService {
         Ok(json!({ "scope": scope.label(), "queued": queued, "jobs": jobs }))
     }
 
+    // ------------------------------------------------------------ helpers
+
+    /// The call's evidence allowance, cut to what is left of the caller's
+    /// budget, with the reservation to settle afterwards.
     fn allowance_for(
         &self,
         caller: &str,
@@ -1210,6 +1460,8 @@ impl KeepService {
         ctx
     }
 
+    /// The file's id, by `memory_id` or by path. Trashed files are found by
+    /// path only when `trashed` is set.
     async fn resolve(
         &self,
         tree: &str,
@@ -1251,6 +1503,7 @@ impl KeepService {
         }
     }
 
+    /// The head the caller expects, from the revision id they last read.
     async fn expected_head(
         &self,
         tree: &str,
@@ -1266,6 +1519,7 @@ impl KeepService {
             .await
         {
             Ok(r) => r.version,
+            // The engine then reports a conflict carrying the current head.
             Err(MemoryError::RevisionNotRetained(_)) => String::new(),
             Err(e) => return Err(e.into()),
         };
@@ -1275,9 +1529,12 @@ impl KeepService {
         })
     }
 
+    /// The largest level-0 Knowledge contents whose block fits `slot` tokens
+    /// of the Memory context.
     async fn toc_for_slot(&self, scope: &Scope, slot: usize) -> Result<Option<String>, ApiError> {
         let tok = self.tokenizer.as_ref();
         let mut budget = slot.saturating_sub(toc_block_tokens("", tok));
+        // JSON escaping can push the block over; shrink by the overrun.
         for _ in 0..4 {
             if budget == 0 {
                 break;
@@ -1307,9 +1564,12 @@ impl KeepService {
     }
 }
 
+/// Most ids or collections one read may name.
 const MAX_READ_FILTER: usize = 1000;
 const MAX_FORGET_SOURCES: usize = 1000;
 
+/// The scope's read access, narrowed to the requested sources and
+/// collections.
 fn read_access(
     scope: &Scope,
     source_ids: Option<Vec<String>>,
@@ -1368,6 +1628,7 @@ fn budget_cap(what: &str, asked: usize, cap: usize) -> ApiError {
     .with_details(json!({ "requested": asked, "max": cap }))
 }
 
+/// Enough job rounds (64 jobs each) to drain a rebuild, plus slack.
 fn rebuild_rounds(queued: usize) -> usize {
     queued.div_ceil(64) + REBUILD_EXTRA_ROUNDS
 }
@@ -1390,6 +1651,7 @@ fn as_of(known: Option<&str>, valid: Option<&str>) -> Result<AsOf, ApiError> {
     })
 }
 
+/// RFC 3339, or a bare `YYYY-MM-DD` meaning midnight UTC.
 pub fn parse_time(field: &str, s: &str) -> Result<DateTime<Utc>, ApiError> {
     if let Ok(t) = DateTime::parse_from_rfc3339(s) {
         return Ok(t.with_timezone(&Utc));
@@ -1405,6 +1667,7 @@ fn parse_time_opt(field: &str, s: Option<&str>) -> Result<Option<DateTime<Utc>>,
     s.map(|s| parse_time(field, s)).transpose()
 }
 
+/// A stable id for content ingested without one.
 fn content_id(episodes: &[EpisodeInput]) -> String {
     let mut h = Sha256::new();
     for e in episodes {
@@ -1416,11 +1679,14 @@ fn content_id(episodes: &[EpisodeInput]) -> String {
     format!("src_{}", &hex::encode(h.finalize())[..24])
 }
 
+/// Tokens the Knowledge block costs inside the Memory context.
 fn toc_block_tokens(toc: &str, tokenizer: &dyn Tokenizer) -> usize {
     let body = json!({ "text": toc });
     tokenizer.count(&format!("\n{LABEL_KNOWLEDGE}\n{body}"))
 }
 
+/// `complete`, `pending` while jobs remain, or `failed` once some gave up.
+/// Failed enrichment never loses the captured text.
 fn enrichment_of(counts: &JobCounts) -> Value {
     let state = if counts.outstanding() > 0 {
         "pending"
@@ -1432,6 +1698,7 @@ fn enrichment_of(counts: &JobCounts) -> Value {
     json!({ "state": state, "jobs": counts })
 }
 
+/// Add `sslrootcert` to a Postgres URL (or key=value string).
 fn with_root_cert(url: &str, ca: &std::path::Path) -> String {
     let path = ca.display().to_string();
     if url.starts_with("postgres://") || url.starts_with("postgresql://") {
@@ -1450,6 +1717,8 @@ fn with_root_cert(url: &str, ca: &std::path::Path) -> String {
     }
 }
 
+/// Qdrant over plain HTTP is fine on loopback or a private container
+/// network; anywhere else its API key and vectors travel unencrypted.
 fn warn_plaintext_qdrant(url: &str) {
     let Some(rest) = url.strip_prefix("http://") else {
         return;
@@ -1467,6 +1736,7 @@ fn warn_plaintext_qdrant(url: &str) {
     }
 }
 
+/// A Postgres URL whose connections use `schema` first.
 pub fn in_schema(url: &str, schema: &str) -> String {
     let sep = if url.contains('?') { '&' } else { '?' };
     format!("{url}{sep}options=-csearch_path%3D{schema},public")

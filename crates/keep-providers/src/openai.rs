@@ -381,6 +381,7 @@ fn parse_usage(value: &Value, estimated_input: u64, estimated_output: Option<u64
 pub struct OpenAiCompatibleEmbedder {
     http: Http,
     dimensions: usize,
+    send_dimensions: bool,
 }
 
 impl OpenAiCompatibleEmbedder {
@@ -393,7 +394,13 @@ impl OpenAiCompatibleEmbedder {
         Ok(Self {
             http: Http::new(config, ledger)?,
             dimensions,
+            send_dimensions: false,
         })
+    }
+
+    pub fn with_request_dimensions(mut self, send: bool) -> Self {
+        self.send_dimensions = send;
+        self
     }
 }
 
@@ -417,6 +424,9 @@ impl Embedder for OpenAiCompatibleEmbedder {
         let mut body = json!({"input": texts});
         if let Some(model) = self.http.config.body_model() {
             body["model"] = json!(model);
+        }
+        if self.send_dimensions {
+            body["dimensions"] = json!(self.dimensions);
         }
         let value = self.http.post("embeddings", &body).await?;
         let data = value["data"]

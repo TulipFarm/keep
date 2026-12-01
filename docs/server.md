@@ -117,7 +117,17 @@ the subcommand.
 | `--agent` | `KEEP_AGENT` | none | Recorded as the harness on each Memory revision, such as `codex` |
 | `--tokenizer` | `KEEP_TOKENIZER` | `tiktoken-o200k-base` | Budget tokenizer: `tiktoken-o200k-base`, `tiktoken-cl100k-base` or `approx-v1` |
 | `--no-profile-writes` | `KEEP_NO_PROFILE_WRITES` | off | Refuse placing files in the You category (`/profile.md`, `/you/<slug>.md`) |
-| `--embedder` | `KEEP_EMBEDDER` | `local` if built with `local-embeddings`, else `hash` | Knowledge embedder; see [Embeddings](#embeddings) |
+| `--auto-curate` | `KEEP_AUTO_CURATE` | off | Opt-in: append newly extracted durable preference/state facts to `/you/learned.md` as a reviewable Memory revision (respects `--no-profile-writes`) |
+| `--embedder` | `KEEP_EMBEDDER` | `local` if built with `local-embeddings`, else `hash` | Knowledge embedder (`local`, `openai`, or `hash`); see [Embeddings](#embeddings) |
+| `--embed-endpoint` | `KEEP_EMBED_ENDPOINT` | none | OpenAI-compatible `/embeddings` base URL for `--embedder openai` |
+| `--embed-model` | `KEEP_EMBED_MODEL` | none | Embedding model name for `--embedder openai` |
+| `--embed-dimensions` | `KEEP_EMBED_DIMENSIONS` | none | Output vector dimensions for `--embedder openai` |
+| `--embed-api-key` | `KEEP_EMBED_API_KEY` | none | API key for `--embedder openai`; prefer the file variant |
+| `--embed-api-key-file` | `KEEP_EMBED_API_KEY_FILE` | none | File holding the API key for `--embedder openai` |
+| `--embed-timeout-secs` | `KEEP_EMBED_TIMEOUT_SECS` | 60 | Timeout for one `--embedder openai` request |
+| `--reranker` | `KEEP_RERANKER` | `none` | Optional cross-encoder reranker over fused candidates: `none` or `local` (`ms-marco-MiniLM-L6-v2` ONNX, needs `local-embeddings`) |
+| `--reranker-top-n` | `KEEP_RERANKER_TOP_N` | 20 | Number of fused Knowledge candidates reordered by the reranker |
+| | `KEEP_POSTGRES_MAX_CONNS` | 16 | Total per-process Postgres connection budget split across the Memory, Knowledge, vector, and erasure-journal pools |
 | `--onnx-sessions` | `KEEP_ONNX_SESSIONS` | fits half the cores | Local model sessions embedding at once; see [CPU use](#cpu-use) |
 | `--onnx-threads` | `KEEP_ONNX_THREADS` | fits half the cores, at most 3 | ONNX Runtime threads per session |
 | | `KEEP_ONNX_SPIN` | `0` | `1` lets idle ONNX threads spin, which is faster on a dedicated host and burns CPU on a shared one |
@@ -171,6 +181,10 @@ the vector side:
   the container image runs it at build time, so the image never downloads
   the model. Asking for `local` in a build without the feature fails at
   start-up.
+- `openai`: Any OpenAI-compatible `/embeddings` endpoint (OpenAI, Ollama,
+  vLLM, Voyage, LiteLLM, etc.), configured with `--embed-endpoint`,
+  `--embed-model`, `--embed-dimensions`, and optional `--embed-api-key` /
+  `--embed-api-key-file`. Vectors are cached in memory per server process.
 - `hash`: Keep's offline hash embedder (256 dimensions). It needs no model
   and suits tests, but its semantic recall is weak.
 
