@@ -528,9 +528,6 @@ pub fn episode_sessions(ep: &Episode) -> Vec<SessionInput> {
     episode_sessions_with_context(ep, &[])
 }
 
-/// Like [`episode_sessions`], prepending up to [`PRIOR_CONTEXT_EPISODES`]
-/// preceding episodes from the same source to the first window so pronouns
-/// and multi-turn references resolve across episodes.
 pub fn episode_sessions_with_context(ep: &Episode, prior: &[Episode]) -> Vec<SessionInput> {
     let target_turns = text_turns(&ep.id, &ep.speaker, &ep.text);
     if prior.is_empty() {

@@ -1,22 +1,3 @@
-//! Postgres storage for Keep's MEMORY primitive.
-//!
-//! [`PgMemoryLedger`] implements [`MemoryLedger`] on Postgres. Each
-//! transaction is a real database transaction: the tree row is locked with
-//! `SELECT … FOR UPDATE`, so concurrent writers to one tree queue behind each
-//! other and compare-and-swap checks see committed state.
-//!
-//! Revisions are stored in `memory_revisions` with their canonical entries
-//! in `memory_entries`; deleting a revision cascades to its entries. Trashed
-//! files keep `deleted_at` and are exposed by the `memory_trash` view.
-//!
-//! [`PgErasureJournal`] keeps content-free forget records. Point it at a
-//! different database (or at least a different backup schedule) from the
-//! ledger if it must survive a ledger restore, and say so with
-//! `independent = true`.
-//!
-//! Migrations are embedded and applied on connect. Every table name starts
-//! with `memory_`.
-
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use keep_memory::model::{
@@ -47,8 +28,6 @@ fn decode(e: serde_json::Error) -> MemoryError {
 
 type PgResult<T> = std::result::Result<T, tokio_postgres::Error>;
 
-/// Open a connection, optionally pinned to `schema` (created if missing),
-/// and apply `migrations`.
 async fn connect(url: &str, schema: Option<&str>, migrations: &[(&str, &str)]) -> Result<Client> {
     let client = keep_postgres::connect(url)
         .await
@@ -87,7 +66,6 @@ async fn migrate(client: &Client, migrations: &[(&str, &str)]) -> Result<()> {
     for (version, sql) in migrations {
         client.batch_execute("BEGIN").await.map_err(db)?;
         let result = async {
-            // Serialise concurrent migrators of the same schema.
             client
                 .execute(
                     "SELECT pg_advisory_xact_lock(hashtext(current_schema() || '/keep-memory'))",
@@ -127,12 +105,10 @@ pub struct PgMemoryLedger {
 }
 
 impl PgMemoryLedger {
-    /// Connect and apply migrations in the connection's default schema.
     pub async fn connect(url: &str) -> Result<Self> {
         Self::connect_in_schema(url, None).await
     }
 
-    /// Connect using `schema` for every table, creating it if needed.
     pub async fn connect_in_schema(url: &str, schema: Option<&str>) -> Result<Self> {
         let client = connect(url, schema, LEDGER_MIGRATIONS).await?;
         let pool = PgPool::with_initial(
@@ -266,8 +242,7 @@ impl PgTx {
             .collect::<Result<_>>()?;
         let ids: Vec<String> = out.iter().map(|r| r.revision_id.clone()).collect();
         let mut entries = self.load_entries(&ids).await?.into_iter().peekable();
-        // Both lists are needed in revision order; entries come sorted by
-        // revision id, so index revisions by id.
+
         let mut index: Vec<usize> = (0..out.len()).collect();
         index.sort_by(|a, b| out[*a].revision_id.cmp(&out[*b].revision_id));
         for i in index {
@@ -555,8 +530,6 @@ pub struct PgErasureJournal {
 }
 
 impl PgErasureJournal {
-    /// `independent` should be true only when this database is backed up and
-    /// restored separately from the ledger's.
     pub async fn connect(url: &str, schema: Option<&str>, independent: bool) -> Result<Self> {
         let client = connect(url, schema, JOURNAL_MIGRATIONS).await?;
         let pool = PgPool::with_initial(
@@ -579,7 +552,6 @@ impl PgErasureJournal {
 #[async_trait]
 impl ErasureJournal for PgErasureJournal {
     async fn append(&self, record: ErasureRecord) -> Result<u64> {
-        // The stored record's own seq is ignored; the column is authoritative.
         let row = self
             .client()
             .await?

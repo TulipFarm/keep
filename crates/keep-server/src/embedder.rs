@@ -1,5 +1,3 @@
-//! Choosing and loading Knowledge's embedder and optional reranker.
-
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,13 +12,10 @@ use keep_providers::{
 use crate::config::{EmbedderKind, RerankerKind, ServiceArgs};
 use crate::settings::EmbedderRecord;
 
-/// Dimensions of the hash embedder, as earlier servers used.
 pub const HASH_DIMENSIONS: usize = 256;
 
-/// Bounded in-memory embedding cache size for `keep serve`.
 const EMBED_CACHE_MAX_ENTRIES: usize = 16_384;
 
-/// What `args.embedder_kind()` would record, without loading a model.
 pub fn record(args: &ServiceArgs) -> anyhow::Result<EmbedderRecord> {
     match args.embedder_kind() {
         EmbedderKind::Hash => Ok(EmbedderRecord::of(&HashEmbedder::new(HASH_DIMENSIONS))),
@@ -29,9 +24,6 @@ pub fn record(args: &ServiceArgs) -> anyhow::Result<EmbedderRecord> {
     }
 }
 
-/// Build the embedder. `local` downloads its pinned model into the model
-/// cache on first use; `openai` calls the configured endpoint; `hash` is
-/// offline.
 pub async fn load(args: &ServiceArgs) -> anyhow::Result<Arc<dyn Embedder>> {
     match args.embedder_kind() {
         EmbedderKind::Hash => Ok(Arc::new(HashEmbedder::new(HASH_DIMENSIONS))),
@@ -40,7 +32,6 @@ pub async fn load(args: &ServiceArgs) -> anyhow::Result<Arc<dyn Embedder>> {
     }
 }
 
-/// Build the optional cross-encoder reranker.
 pub async fn load_reranker(args: &ServiceArgs) -> anyhow::Result<Option<Arc<dyn Reranker>>> {
     match args.reranker {
         RerankerKind::None => Ok(None),
@@ -217,8 +208,6 @@ async fn load_local_reranker(
     Ok(Arc::new(reranker))
 }
 
-/// Download (or verify) the pinned local model under `model_cache`, and
-/// return the directory holding it.
 #[cfg(feature = "local-embeddings")]
 pub async fn fetch_local(model_cache: &Path) -> anyhow::Result<std::path::PathBuf> {
     use keep_providers::local_embed::{LocalEmbedConfig, ensure_files};

@@ -82,8 +82,6 @@ pub fn max_connections_from_env() -> usize {
         .unwrap_or(DEFAULT_MAX_CONNECTIONS)
 }
 
-/// Per-component pool cap derived from the per-process `KEEP_POSTGRES_MAX_CONNS`
-/// budget (leaving room for the small erasure-journal pool and probe).
 pub fn component_pool_size() -> usize {
     (max_connections_from_env().saturating_sub(JOURNAL_MAX_CONNECTIONS) / 3).max(2)
 }
