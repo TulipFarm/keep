@@ -1,4 +1,8 @@
 <p align="center">
+  <a href="https://tulipfarm.ai"><img src="docs/assets/tulipfarm-banner.svg" alt="A TulipFarm open-source project. TulipFarm: build and run your business operations with agents." width="100%"></a>
+</p>
+
+<p align="center">
   <a href="https://keep.tulipfarm.ai"><img src="docs/assets/banner.svg" alt="Keep: memory your agents can't quietly rewrite" width="100%"></a>
 </p>
 
