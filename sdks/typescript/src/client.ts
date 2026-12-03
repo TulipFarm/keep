@@ -1,24 +1,34 @@
 import { KeepError, parseErrorCode } from "./errors.ts";
 import type {
   HealthInfo,
+  KnowledgeCitations,
   KnowledgeCiteRequest,
   KnowledgeFetchRequest,
   KnowledgeForgetSourceRequest,
+  KnowledgeForgetSourceResult,
   KnowledgeForgetSourcesRequest,
+  KnowledgeForgetSourcesResult,
   KnowledgeIndexRequest,
   KnowledgeIngestRequest,
   KnowledgeIngestResult,
   KnowledgeRebuildProjectionRequest,
+  KnowledgeRebuildResult,
   KnowledgeSearchRequest,
+  KnowledgeSearchResult,
+  KnowledgeStatus,
   KnowledgeStatusRequest,
   KnowledgeSummarizeRequest,
+  KnowledgeSummary,
   KnowledgeTraverseRequest,
   MemoryContext,
   MemoryContextRequest,
   MemoryDeleteRequest,
+  MemoryExport,
   MemoryExportRequest,
   MemoryFile,
   MemoryForgetRequest,
+  MemoryForgetResult,
+  MemoryHistory,
   MemoryHistoryRequest,
   MemoryList,
   MemoryListRequest,
@@ -27,23 +37,25 @@ import type {
   MemoryUndoRequest,
   MemoryUpdateMetadataRequest,
   MemoryWriteRequest,
+  MetadataOutcome,
   Scope,
   ToolDescriptor,
   WriteOutcome,
 } from "./types.ts";
 
 export interface KeepClientOptions {
-  endpoint: string;
+  endpoint: string | URL;
   token?: string;
   timeoutMs?: number;
   defaultScope?: Scope;
   fetch?: typeof globalThis.fetch;
 }
 
-function validateOrigin(raw: string): string {
+function validateOrigin(raw: string | URL): string {
+  const input = typeof raw === "string" ? raw.trim() : raw.href;
   let url: URL;
   try {
-    url = new URL(raw.trim());
+    url = new URL(input);
   } catch {
     throw new Error("endpoint must be a valid HTTP(S) origin");
   }
@@ -60,6 +72,13 @@ function validateOrigin(raw: string): string {
     );
   }
   return url.origin;
+}
+
+function isTimeoutError(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    (err.name === "TimeoutError" || err.name === "AbortError")
+  );
 }
 
 export class KeepClient {
@@ -93,35 +112,35 @@ export class KeepClient {
   }
 
   health(): Promise<HealthInfo> {
-    return this.getJson<HealthInfo>("/v1/health");
+    return this.getJson<HealthInfo>("/v1/health", false);
   }
 
   live(): Promise<HealthInfo> {
-    return this.getJson<HealthInfo>("/v1/health/live");
+    return this.getJson<HealthInfo>("/v1/health/live", false);
   }
 
   ready(): Promise<HealthInfo> {
-    return this.getJson<HealthInfo>("/v1/health/ready");
+    return this.getJson<HealthInfo>("/v1/health/ready", false);
   }
 
   async tools(): Promise<ToolDescriptor[]> {
-    const res = await this.getJson<{ tools: ToolDescriptor[] }>("/v1/tools");
+    const res = await this.getJson<{ tools: ToolDescriptor[] }>("/v1/tools", true);
     return res.tools;
   }
 
-  private headers(hasBody: boolean): Record<string, string> {
+  private headers(hasBody: boolean, withAuth: boolean): Record<string, string> {
     const headers: Record<string, string> = { accept: "application/json" };
     if (hasBody) {
       headers["content-type"] = "application/json";
     }
-    if (this.token) {
+    if (withAuth && this.token) {
       headers["authorization"] = `Bearer ${this.token}`;
     }
     return headers;
   }
 
-  async getJson<T>(path: string): Promise<T> {
-    return this.request<T>("GET", path);
+  async getJson<T>(path: string, withAuth = true): Promise<T> {
+    return this.request<T>("GET", path, undefined, withAuth);
   }
 
   async postJson<T>(path: string, body: Record<string, unknown>): Promise<T> {
@@ -129,39 +148,46 @@ export class KeepClient {
       body.scope === undefined && this.defaultScope !== undefined
         ? { ...body, scope: this.defaultScope }
         : body;
-    return this.request<T>("POST", path, payload);
+    return this.request<T>("POST", path, payload, true);
   }
 
   private async request<T>(
     method: "GET" | "POST",
     path: string,
-    body?: Record<string, unknown>,
+    body: Record<string, unknown> | undefined,
+    withAuth: boolean,
   ): Promise<T> {
     let response: Response;
+    let text: string;
     try {
       response = await this.fetchImpl(`${this.endpoint}${path}`, {
         method,
-        headers: this.headers(body !== undefined),
+        headers: this.headers(body !== undefined, withAuth),
         body: body !== undefined ? JSON.stringify(body) : undefined,
+        redirect: "error",
         signal: AbortSignal.timeout(this.timeoutMs),
       });
+      text = await response.text();
     } catch (err) {
-      const isTimeout =
-        err instanceof DOMException &&
-        (err.name === "TimeoutError" || err.name === "AbortError");
       throw KeepError.unavailable(
-        isTimeout ? "timeout" : "unreachable",
+        isTimeoutError(err) ? "timeout" : "unreachable",
         err instanceof Error ? err.message : String(err),
         undefined,
         err,
       );
     }
 
-    const text = await response.text();
     let parsed: unknown;
     try {
       parsed = text.length > 0 ? JSON.parse(text) : {};
     } catch {
+      if (response.status === 503) {
+        throw KeepError.unavailable(
+          "not_ready",
+          `service unavailable (${response.status})`,
+          response.status,
+        );
+      }
       throw KeepError.unavailable(
         "invalid_response",
         `non-JSON response (${response.status})`,
@@ -232,33 +258,31 @@ export class MemoryClient {
     return this.client.postJson("/v1/memory/write", { ...req });
   }
 
-  updateMetadata(
-    req: MemoryUpdateMetadataRequest,
-  ): Promise<Record<string, unknown>> {
+  updateMetadata(req: MemoryUpdateMetadataRequest): Promise<MetadataOutcome> {
     return this.client.postJson("/v1/memory/update_metadata", { ...req });
   }
 
-  history(req: MemoryHistoryRequest): Promise<Record<string, unknown>> {
+  history(req: MemoryHistoryRequest): Promise<MemoryHistory> {
     return this.client.postJson("/v1/memory/history", { ...req });
   }
 
-  undo(req: MemoryUndoRequest): Promise<Record<string, unknown>> {
+  undo(req: MemoryUndoRequest): Promise<WriteOutcome> {
     return this.client.postJson("/v1/memory/undo", { ...req });
   }
 
-  delete(req: MemoryDeleteRequest): Promise<Record<string, unknown>> {
+  delete(req: MemoryDeleteRequest): Promise<WriteOutcome> {
     return this.client.postJson("/v1/memory/delete", { ...req });
   }
 
-  restore(req: MemoryRestoreRequest): Promise<Record<string, unknown>> {
+  restore(req: MemoryRestoreRequest): Promise<WriteOutcome> {
     return this.client.postJson("/v1/memory/restore", { ...req });
   }
 
-  forget(req: MemoryForgetRequest): Promise<Record<string, unknown>> {
+  forget(req: MemoryForgetRequest): Promise<MemoryForgetResult> {
     return this.client.postJson("/v1/memory/forget", { ...req });
   }
 
-  export(req: MemoryExportRequest = {}): Promise<Record<string, unknown>> {
+  export(req: MemoryExportRequest = {}): Promise<MemoryExport> {
     return this.client.postJson("/v1/memory/export", { ...req });
   }
 }
@@ -274,7 +298,7 @@ export class KnowledgeClient {
     return this.client.postJson("/v1/knowledge/ingest", { ...req });
   }
 
-  search(req: KnowledgeSearchRequest): Promise<Record<string, unknown>> {
+  search(req: KnowledgeSearchRequest): Promise<KnowledgeSearchResult> {
     return this.client.postJson("/v1/knowledge/search", { ...req });
   }
 
@@ -282,7 +306,7 @@ export class KnowledgeClient {
     return this.client.postJson("/v1/knowledge/fetch", { ...req });
   }
 
-  cite(req: KnowledgeCiteRequest): Promise<Record<string, unknown>> {
+  cite(req: KnowledgeCiteRequest): Promise<KnowledgeCitations> {
     return this.client.postJson("/v1/knowledge/cite", { ...req });
   }
 
@@ -294,29 +318,29 @@ export class KnowledgeClient {
     return this.client.postJson("/v1/knowledge/traverse", { ...req });
   }
 
-  status(req: KnowledgeStatusRequest = {}): Promise<Record<string, unknown>> {
+  status(req: KnowledgeStatusRequest = {}): Promise<KnowledgeStatus> {
     return this.client.postJson("/v1/knowledge/status", { ...req });
   }
 
-  summarize(req: KnowledgeSummarizeRequest): Promise<Record<string, unknown>> {
+  summarize(req: KnowledgeSummarizeRequest): Promise<KnowledgeSummary> {
     return this.client.postJson("/v1/knowledge/summarize", { ...req });
   }
 
   forgetSource(
     req: KnowledgeForgetSourceRequest,
-  ): Promise<Record<string, unknown>> {
+  ): Promise<KnowledgeForgetSourceResult> {
     return this.client.postJson("/v1/knowledge/forget_source", { ...req });
   }
 
   forgetSources(
     req: KnowledgeForgetSourcesRequest,
-  ): Promise<Record<string, unknown>> {
+  ): Promise<KnowledgeForgetSourcesResult> {
     return this.client.postJson("/v1/knowledge/forget_sources", { ...req });
   }
 
   rebuildProjection(
     req: KnowledgeRebuildProjectionRequest = {},
-  ): Promise<Record<string, unknown>> {
+  ): Promise<KnowledgeRebuildResult> {
     return this.client.postJson("/v1/knowledge/rebuild_projection", { ...req });
   }
 }

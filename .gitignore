@@ -12,3 +12,7 @@
 
 # Local planning notes
 /docs/plans/
+
+# TypeScript SDK build artifacts
+/sdks/typescript/dist/
+/sdks/typescript/node_modules/

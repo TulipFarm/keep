@@ -1,15 +1,21 @@
-export type ErrorCode =
-  | "invalid"
-  | "unauthorized"
-  | "permission_denied"
-  | "not_found"
-  | "conflict"
-  | "payload_too_large"
-  | "limit_exceeded"
-  | "budget_exceeded"
-  | "unavailable"
-  | "internal"
-  | "unknown";
+import type { Head } from "./types.ts";
+
+export const ERROR_CODES = [
+  "invalid",
+  "unauthorized",
+  "permission_denied",
+  "not_found",
+  "conflict",
+  "payload_too_large",
+  "limit_exceeded",
+  "budget_exceeded",
+  "unavailable",
+  "internal",
+] as const;
+
+export type KnownErrorCode = (typeof ERROR_CODES)[number];
+
+export type ErrorCode = KnownErrorCode | "unknown";
 
 export type UnavailableReason =
   | "timeout"
@@ -52,8 +58,31 @@ export class KeepError extends Error {
     this.unavailableReason = opts?.unavailableReason;
   }
 
+  get isNotFound(): boolean {
+    return this.code === "not_found";
+  }
+
+  get isConflict(): boolean {
+    return this.code === "conflict";
+  }
+
   get isRetryable(): boolean {
     return this.code === "unavailable" || this.unavailableReason !== undefined;
+  }
+
+  conflictHead(): Head | undefined {
+    if (this.code !== "conflict" || typeof this.details !== "object" || this.details === null) {
+      return undefined;
+    }
+    const current = (this.details as { current?: unknown }).current;
+    if (typeof current !== "object" || current === null) {
+      return undefined;
+    }
+    const { revisionId, version } = current as { revisionId?: unknown; version?: unknown };
+    if (typeof revisionId === "string" && typeof version === "string") {
+      return { revisionId, version };
+    }
+    return undefined;
   }
 
   static api(opts: KeepApiErrorOptions): KeepError {
@@ -79,18 +108,7 @@ export class KeepError extends Error {
   }
 }
 
-const KNOWN_CODES: ReadonlySet<string> = new Set<ErrorCode>([
-  "invalid",
-  "unauthorized",
-  "permission_denied",
-  "not_found",
-  "conflict",
-  "payload_too_large",
-  "limit_exceeded",
-  "budget_exceeded",
-  "unavailable",
-  "internal",
-]);
+const KNOWN_CODES: ReadonlySet<string> = new Set<string>(ERROR_CODES);
 
 export function parseErrorCode(raw: unknown): ErrorCode {
   if (typeof raw === "string" && KNOWN_CODES.has(raw)) {

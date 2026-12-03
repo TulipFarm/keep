@@ -2,6 +2,14 @@
   "name": "@tulipfarm/keep-sdk",
   "version": "0.1.0",
   "description": "TypeScript HTTP client SDK for Keep (Memory + Knowledge)",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TulipFarm/keep.git",
+    "directory": "sdks/typescript"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -17,6 +25,7 @@
   ],
   "scripts": {
     "build": "tsc",
+    "prepublishOnly": "npm run build",
     "test": "node --test test/client.test.ts"
   },
   "devDependencies": {
