@@ -25,9 +25,10 @@
   ],
   "scripts": {
     "build": "tsc",
-    "prepublishOnly": "npm run build",
+    "prepublishOnly": "pnpm run build",
     "test": "node --test test/client.test.ts"
   },
+  "packageManager": "pnpm@11.5.3",
   "devDependencies": {
     "typescript": "^5.7.0"
   },
