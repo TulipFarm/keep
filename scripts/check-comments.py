@@ -213,7 +213,10 @@ def find_shell_comments(src: str) -> list[tuple[int, str]]:
                 if ch == "#" and (i == 0 or line[i - 1] in " \t;()|&"):
                     comment_idx = i
                     break
-                if ch == "<" and i + 1 < n and line[i + 1] == "<" and (i + 2 >= n or line[i + 2] != "<"):
+                if ch == "<" and i + 1 < n and line[i + 1] == "<":
+                    if i + 2 < n and line[i + 2] == "<":
+                        i += 3
+                        continue
                     m = HEREDOC_RE.match(line, i)
                     if m:
                         delim = next(g for g in m.groups()[1:] if g is not None)

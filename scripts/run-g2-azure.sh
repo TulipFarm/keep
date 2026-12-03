@@ -71,7 +71,7 @@ if [[ -n "$smoke" ]]; then
 	profile_list=("${profile_list[0]}")
 fi
 
-manifest() { # dataset profile
+manifest() {
 	local name="$1"
 	[[ "$phase" == confirmation ]] && name+="-confirmation"
 	case "$2" in
@@ -82,8 +82,6 @@ manifest() { # dataset profile
 	echo "manifests/g2/$name$suffix.toml"
 }
 
-# The two preregistered G2 comparators; the gate's Holm family is exactly
-# these. The set's reported arms never enter the gate.
 comparators=(full-context-v7 dense-6k-v7)
 
 manifests=()
@@ -138,10 +136,6 @@ if $estimate_only; then
 	echo "Estimates only; nothing was called."
 	exit 0
 fi
-# Azure counts each request's prompt plus its whole output allowance
-# against the per-minute quota, so a request larger than the quota cannot
-# be admitted and would fail on every attempt. Smoke runs skip the
-# full-context arms.
 [[ -n "$smoke" ]] || ((oversized == 0)) || die "$oversized answer requests need more than the whole per-minute quota; raise the deployment's capacity and pass --capacity UNITS"
 
 env_file="${KEEP_ENV_FILE:-$HOME/.keep/env}"
@@ -172,8 +166,6 @@ done
 ledger="${KEEP_G2_SPEND_LEDGER:-results/g2-spend-ledger.jsonl}"
 mkdir -p results
 spend=(--spend-ledger "$ledger" --spend-cap-usd "$max_usd")
-# A smoke run covers a few questions, so it is held to --smoke-usd rather
-# than reserving the manifest's full-run budget.
 [[ -z "$smoke" ]] || spend+=(--max-run-usd "$smoke_usd")
 echo
 "$bench" spend "${spend[@]}" show
@@ -227,8 +219,6 @@ for d in "${dataset_list[@]}"; do
 	out="results/g2-$phase-$d$suffix-$stamp"
 	echo
 	echo "== G2 $phase comparison: $d -> $out"
-	# Exit code 2 means the gate did not pass (development runs never pass
-	# the confirmation-phase check); the report says why.
 	status=0
 	"$bench" compare "${run_args[@]}" --candidate "$candidate" "${against[@]}" "${require[@]}" --out "$out" || status=$?
 	((status == 0 || status == 2)) || die "comparison failed for $d"
