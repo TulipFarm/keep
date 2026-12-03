@@ -229,10 +229,18 @@ security and copy-paste client configuration.
 See [docs/benchmarks/methodology.md](docs/benchmarks/methodology.md) for how
 runs are designed, what the numbers mean and what they cannot tell you.
 
-## Rust SDK
+## SDKs
 
-Applications that talk to `keep serve` over HTTP can use the standalone
-[`keep-rs`](crates/keep-rs/README.md) crate:
+Applications that talk to `keep serve` over HTTP can use the official client
+SDKs:
+
+| Language | Package | Docs |
+| --- | --- | --- |
+| Rust | [`keep-rs`](https://crates.io/crates/keep-rs) | [crates/keep-rs/README.md](crates/keep-rs/README.md) |
+| TypeScript | `@tulipfarm/keep-sdk` | [sdks/typescript/README.md](sdks/typescript/README.md) |
+| Python | `keep-sdk` | [sdks/python/README.md](sdks/python/README.md) |
+
+### Rust (`keep-rs`)
 
 ```sh
 cargo add keep-rs
@@ -307,10 +315,30 @@ and creates the corresponding GitHub release.
 - Releases: [GitHub releases](https://github.com/TulipFarm/keep/releases), [CHANGELOG.md](CHANGELOG.md), [container image](https://github.com/TulipFarm/keep/pkgs/container/keep)
 - Install: [install.md](https://keep.tulipfarm.ai/install.md) (for agents), [install.sh](https://keep.tulipfarm.ai/install.sh)
 - Docs: [Server](docs/server.md), [Memory](docs/memory.md), [Knowledge](docs/knowledge.md), [Benchmark methodology](docs/benchmarks/methodology.md)
-- Built by [TulipFarm](https://tulipfarm.ai)
+- SDKs: [Rust (`keep-rs`)](crates/keep-rs/README.md), [TypeScript (`@tulipfarm/keep-sdk`)](sdks/typescript/README.md), [Python (`keep-sdk`)](sdks/python/README.md)
 
 ## Licence
 
 Apache-2.0. See [LICENSE](LICENSE). Benchmark datasets have their own
 licences (LoCoMo is CC BY-NC 4.0); the harness downloads them for local
 evaluation only.
+
+---
+
+## More from TulipFarm
+
+<p align="center">
+  <a href="https://tulipfarm.ai">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://tulipfarm.ai/banners/tulipfarm-readme-footer-dark.svg" />
+      <img src="https://tulipfarm.ai/banners/tulipfarm-readme-footer.svg" alt="TulipFarm — Build and run business operations with agents" width="100%" />
+    </picture>
+  </a>
+</p>
+
+| Project | Description |
+| --- | --- |
+| [**TulipFarm**](https://github.com/TulipFarm/tulipfarm) | Open-source workspace for business operations with agents, records, knowledge & workflows |
+| [**Huntsman**](https://github.com/TulipFarm/huntsman) | Self-hosted Go + Lightpanda web scraper with Firecrawl-compatible API & MCP server |
+| [**Spawnbox**](https://github.com/TulipFarm/spawnbox) | Self-hosted microVM sandboxes (Firecracker & gVisor) for AI agents, written in Rust |
+| [**Sprõut**](https://github.com/TulipFarm/sprout) | Accessible React 19 + Base UI + Tailwind CSS 4 component library |
