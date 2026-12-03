@@ -1,31 +1,248 @@
-# Keep Python SDK (`keep-sdk`)
+# keep-sdk
 
-Typed sync and async Python HTTP client for `keep serve`.
+Synchronous and asynchronous Python HTTP client SDK for [Keep](https://github.com/TulipFarm/keep) (`keep serve`).
 
-## Usage
+## Requirements
 
-```python
-from keep_sdk import KeepClient
+- Python `>=3.10`
+- `httpx>=0.27` (installed automatically; `KeepClient` also falls back to stdlib `urllib` if `httpx` is not installed, while `AsyncKeepClient` requires `httpx`)
+- A running `keep serve` instance
 
-keep = KeepClient(endpoint="http://127.0.0.1:7357", token="...")
-scoped = keep.for_scope({"user": "alex", "project": "demo"})
-
-scoped.memory.write(path="/you/profile.md", text="# Alex\n\nPrefers concise answers.\n")
-scoped.knowledge.ingest(source_id="notes-1", text="Alex works on Keep in Lisbon.")
-results = scoped.knowledge.search(query="Where does Alex work?", budget_tokens=2000)
-```
-
-Async usage (`httpx` required):
-
-```python
-from keep_sdk import AsyncKeepClient
-
-async with AsyncKeepClient(endpoint="http://127.0.0.1:7357", token="...") as keep:
-    res = await keep.knowledge.search(query="Where does Alex work?")
-```
-
-## Tests
+## Install
 
 ```sh
-PYTHONPATH=src python3 -m unittest discover -s tests
+pip install keep-sdk
 ```
+
+```sh
+uv add keep-sdk
+```
+
+## Quick start
+
+### Synchronous
+
+```python
+import os
+from keep_sdk import KeepClient
+
+with KeepClient(
+    endpoint=os.environ.get("KEEP_ENDPOINT", "http://127.0.0.1:7357"),
+    token=os.environ.get("KEEP_TOKEN"),
+) as keep:
+    scoped = keep.for_scope({"user": "alex", "project": "demo"})
+
+    scoped.memory.write(
+        path="/you/profile.md",
+        text="# Alex\n\nPrefers concise answers.\n",
+    )
+    file = scoped.memory.read(path="/you/profile.md")
+    print(file["text"])
+
+    scoped.knowledge.ingest(
+        source_id="notes-1",
+        title="Project notes",
+        collection="docs",
+        text="Alex works on Keep in Lisbon.",
+        replace=True,
+    )
+    results = scoped.knowledge.search(
+        query="Where does Alex work?",
+        budget_tokens=2000,
+        limit=5,
+    )
+    print(results["hits"])
+```
+
+### Asynchronous
+
+```python
+import asyncio
+import os
+from keep_sdk import AsyncKeepClient
+
+
+async def main() -> None:
+    async with AsyncKeepClient(
+        endpoint=os.environ.get("KEEP_ENDPOINT", "http://127.0.0.1:7357"),
+        token=os.environ.get("KEEP_TOKEN"),
+    ) as keep:
+        scoped = keep.for_scope({"user": "alex", "project": "demo"})
+        results = await scoped.knowledge.search(query="Where does Alex work?")
+        print(results["hits"])
+
+
+asyncio.run(main())
+```
+
+## Configuration
+
+`KeepClient(endpoint, *, token=None, timeout=60.0, default_scope=None, transport=None)` and `AsyncKeepClient(endpoint, *, token=None, timeout=60.0, default_scope=None)` accept:
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `endpoint` | `str` | required | HTTP(S) origin of `keep serve` (no credentials, query, fragment, or path). |
+| `token` | `str \| None` | `None` | Optional Bearer token sent in `Authorization: Bearer <token>`. |
+| `timeout` | `float` | `60.0` | Request timeout in seconds. |
+| `default_scope` | `dict[str, Any] \| None` | `None` | Default scope (for example `{"user": "alex", "project": "demo"}`) injected when a request omits `scope`. |
+| `transport` | `SyncTransport \| None` | `None` | (`KeepClient` only) Custom callable `(method, url, headers, body, timeout) -> (status, text)` for testing. |
+
+`keep-sdk` does not read environment variables automatically; pass `os.environ.get("KEEP_ENDPOINT")` and `os.environ.get("KEEP_TOKEN")` explicitly.
+
+Both clients support context managers (`with` / `async with`) as well as explicit `close()` / `await aclose()`.
+
+## API Reference
+
+### `KeepClient` / `AsyncKeepClient`
+
+All methods below are synchronous on `KeepClient` and `async` on `AsyncKeepClient` (except `for_scope`, which is synchronous on both).
+
+| Method | Return type | Description |
+| --- | --- | --- |
+| `for_scope(scope)` | `KeepClient` / `AsyncKeepClient` | Returns a new client bound to `default_scope=scope`. |
+| `health()` | `dict[str, Any]` | `GET /v1/health`. |
+| `live()` | `dict[str, Any]` | `GET /v1/health/live`. |
+| `ready()` | `dict[str, Any]` | `GET /v1/health/ready`. |
+| `tools()` | `list[dict[str, Any]]` | `GET /v1/tools`. Lists server tools and schemas. |
+| `get_json(path)` | `Any` | Low-level `GET` request. |
+| `post_json(path, body)` | `Any` | Low-level `POST` request (`None` values are omitted and `default_scope` is injected when `scope` is absent). |
+| `close()` / `aclose()` | `None` | Close the underlying `httpx` client. |
+
+Attributes: `keep.endpoint`, `keep.memory`, `keep.knowledge`.
+
+### Memory (`keep.memory`)
+
+All methods accept keyword arguments matching the Keep HTTP API fields (`None` values are stripped before sending) and return the decoded JSON `dict[str, Any]`.
+
+| Method | Common keyword arguments | Description |
+| --- | --- | --- |
+| `context(**kwargs)` | `budget_tokens`, `query`, `referenced_paths`, `include_knowledge`, `include_personal`, `scope` | Assemble standing memory context within a token budget. |
+| `list(**kwargs)` | `category`, `include_trashed`, `after`, `limit`, `scope` | List memory files and directory tree. |
+| `read(**kwargs)` | `path` or `memory_id`, `revision_id`, `include_entries`, `scope` | Read a file at head or a past `revision_id`. |
+| `write(**kwargs)` | `path`, `text` or `edit`, `description`, `expected_revision_id`, `merge`, `idempotency_key`, `scope` | Create or update a memory file with compare-and-swap or targeted edits. |
+| `update_metadata(**kwargs)` | `path` or `memory_id`, `expected_revision_id`, `description`, `display_name`, `scope` | Update file metadata with compare-and-swap. |
+| `history(**kwargs)` | `path` or `memory_id`, `scope` | List revisions newest first. |
+| `undo(**kwargs)` | `path` or `memory_id`, `expected_revision_id`, `target_revision_id`, `scope` | Revert to a previous revision. |
+| `delete(**kwargs)` | `path` or `memory_id`, `expected_revision_id`, `scope` | Move a file to trash. |
+| `restore(**kwargs)` | `path` or `memory_id`, `scope` | Restore a trashed file. |
+| `forget(**kwargs)` | `path` or `memory_id`, `entry_id`, `text`, `scope` | Permanently erase a file, entry, or exact text across revisions and trash. |
+| `export(**kwargs)` | `instruction_files` (`"refuse"`, `"skip"`, `"allow_marked"`), `scope` | Export live memory files with SHA-256 hashes. |
+
+```python
+written = scoped.memory.write(
+    path="/topics/deploy.md",
+    text="# Deploy\n\nUse blue-green rollouts.\n",
+    description="Deployment conventions",
+)
+
+scoped.memory.write(
+    path="/topics/deploy.md",
+    expected_revision_id=written["revisionId"],
+    merge=True,
+    edit={
+        "command": "str_replace",
+        "old": "blue-green",
+        "new": "canary",
+    },
+)
+
+ctx = scoped.memory.context(query="deployment strategy", budget_tokens=4096)
+```
+
+### Knowledge (`keep.knowledge`)
+
+All methods accept keyword arguments matching the Keep HTTP API fields and return the decoded JSON `dict[str, Any]`.
+
+| Method | Common keyword arguments | Description |
+| --- | --- | --- |
+| `ingest(**kwargs)` | `source_id`, `title`, `collection`, `kind`, `text`, `occurred_at`, `episodes`, `metadata`, `replace`, `scope` | Ingest a document or conversation episodes. |
+| `search(**kwargs)` | `query`, `limit`, `budget_tokens`, `as_of`, `valid_at`, `source_ids`, `collections`, `scope` | Hybrid search with optional bi-temporal and source filters. |
+| `fetch(**kwargs)` | `id`, `budget_tokens`, `as_of`, `valid_at`, `source_ids`, `collections`, `scope` | Fetch full evidence for a `chunk_...` or `fact_...` id. |
+| `cite(**kwargs)` | `id`, `source_ids`, `collections`, `scope` | Resolve stable citations for a hit or evidence id. |
+| `index(**kwargs)` | `level`, `collection`, `prefix`, `cursor`, `budget_tokens`, `source_ids`, `collections`, `scope` | Browse the Knowledge book index (levels 0, 1, 2). |
+| `traverse(**kwargs)` | `start`, `depth`, `fanout`, `as_of`, `valid_at`, `source_ids`, `collections`, `scope` | Traverse the knowledge graph around an entity. |
+| `status(**kwargs)` | `scope` | Inspect background enrichment job status. |
+| `summarize(**kwargs)` | `source_id`, `text`, `episodes`, `source_ids`, `collections`, `scope` | Summarize a source, raw text, or episodes. |
+| `forget_source(**kwargs)` | `source_id`, `scope` | Permanently erase one ingested source and derived data. |
+| `forget_sources(**kwargs)` | `source_ids`, `scope` | Permanently erase up to 1,000 sources in one call. |
+| `rebuild_projection(**kwargs)` | `scope` | Re-project chunks and facts in the scope into the vector index. |
+
+```python
+scoped.knowledge.ingest(
+    source_id="standup-2026-04-01",
+    collection="meetings",
+    kind="conversation",
+    episodes=[
+        {
+            "speaker": "Alex",
+            "text": "We cut p99 latency to 40ms.",
+            "occurred_at": "2026-04-01T09:00:00Z",
+        }
+    ],
+)
+
+search = scoped.knowledge.search(
+    query="p99 latency",
+    collections=["meetings"],
+    budget_tokens=1500,
+)
+
+if search["hits"]:
+    citations = scoped.knowledge.cite(id=search["hits"][0]["item"]["id"])
+    print(citations["citations"])
+```
+
+## Error handling
+
+All API and transport errors raise `KeepError`:
+
+- `err.status`: HTTP status code (`int | None`)
+- `err.code`: `ErrorCode | None` (`INVALID`, `UNAUTHORIZED`, `PERMISSION_DENIED`, `NOT_FOUND`, `CONFLICT`, `PAYLOAD_TOO_LARGE`, `LIMIT_EXCEEDED`, `BUDGET_EXCEEDED`, `UNAVAILABLE`, `INTERNAL`, `UNKNOWN`)
+- `err.reason`: optional server error reason (`str | None`)
+- `err.details`: optional structured error payload
+- `err.unavailable_reason`: `UnavailableReason | None` (`TIMEOUT`, `UNREACHABLE`, `NOT_READY`, `INVALID_RESPONSE`)
+- `err.is_retryable`: `True` when `err.code == ErrorCode.UNAVAILABLE` or `err.unavailable_reason is not None`
+
+```python
+from keep_sdk import ErrorCode, KeepError
+
+try:
+    scoped.memory.write(
+        path="/topics/deploy.md",
+        text="# Updated\n",
+        expected_revision_id=stale_revision_id,
+    )
+except KeepError as err:
+    if err.code == ErrorCode.CONFLICT:
+        current = (err.details or {}).get("current", {})
+        print("Write conflict; current revision:", current.get("revisionId"))
+    elif err.is_retryable:
+        print("Transient failure:", err.unavailable_reason or err.code)
+    else:
+        raise
+```
+
+## License
+
+Apache-2.0. See [LICENSE](https://github.com/TulipFarm/keep/blob/main/LICENSE).
+
+---
+
+## More from TulipFarm
+
+<p align="center">
+  <a href="https://tulipfarm.ai">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://tulipfarm.ai/banners/tulipfarm-readme-footer-dark.svg" />
+      <img src="https://tulipfarm.ai/banners/tulipfarm-readme-footer.svg" alt="TulipFarm — Build and run business operations with agents" width="100%" />
+    </picture>
+  </a>
+</p>
+
+| Project | Description |
+| --- | --- |
+| [**TulipFarm**](https://github.com/TulipFarm/tulipfarm) | Open-source workspace for business operations with agents, records, knowledge & workflows |
+| [**Keep**](https://github.com/TulipFarm/keep) | Open-source memory and knowledge server for AI agents, written in Rust |
+| [**Huntsman**](https://github.com/TulipFarm/huntsman) | Self-hosted Go + Lightpanda web scraper with Firecrawl-compatible API & MCP server |
+| [**Spawnbox**](https://github.com/TulipFarm/spawnbox) | Self-hosted microVM sandboxes (Firecracker & gVisor) for AI agents, written in Rust |
+| [**Sprõut**](https://github.com/TulipFarm/sprout) | Accessible React 19 + Base UI + Tailwind CSS 4 component library |
