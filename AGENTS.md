@@ -57,4 +57,4 @@ KEEP_TEST_QDRANT_URL='http://127.0.0.1:16333' \
 cargo test -p keep-postgres -p keep-qdrant -p keep-ledger -p keep-knowledge -p keep-bench -p keep-server
 ```
 
-For TLS/remote DB testing use `scripts/remote-profile-test.sh` (ports 25433/26333); for full Docker Compose smoke testing use `scripts/compose-smoke.sh`. Release via `scripts/release.sh [auto|patch|minor|major|X.Y.Z]` — never tag or edit `CHANGELOG.md` by hand.
+For TLS/remote DB testing use `scripts/remote-profile-test.sh` (ports 25433/26333); for full Docker Compose smoke testing use `scripts/compose-smoke.sh`. Release from the repo root via `pnpm release` (server/image), `pnpm release:sdk:rust`, `pnpm release:sdk:ts`, `pnpm release:sdk:python`, or `pnpm release:sdks` (all support `--dry-run` on SDKs) — never tag or edit `CHANGELOG.md` by hand.

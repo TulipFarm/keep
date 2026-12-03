@@ -16,3 +16,6 @@
 # TypeScript SDK build artifacts
 /sdks/typescript/dist/
 /sdks/typescript/node_modules/
+/node_modules/
+.venv/
+*.egg-info/
