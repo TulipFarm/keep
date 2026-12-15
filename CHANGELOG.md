@@ -3,6 +3,28 @@
 All notable changes to Keep. Versions follow [Semantic Versioning](https://semver.org), and each release is
 published as `ghcr.io/tulipfarm/keep:<version>`.
 
+## [0.3.2](https://github.com/TulipFarm/keep/releases/tag/v0.3.2) - 2026-12-15
+
+### Features
+
+- **sdk:** Bring TypeScript SDK to parity with keep-rs ([#31](https://github.com/TulipFarm/keep/pull/31))
+
+### Bug fixes
+
+- **server:** Default to ledger lexical search on Postgres storage ([#36](https://github.com/TulipFarm/keep/pull/36))
+
+### Documentation
+
+- Rewrite AGENTS.md into concise hub with workspace map ([#32](https://github.com/TulipFarm/keep/pull/32))
+- Add TulipFarm footer banner and full SDK READMEs ([#35](https://github.com/TulipFarm/keep/pull/35))
+
+### Other changes
+
+- Strip code comments ([#29](https://github.com/TulipFarm/keep/pull/29))
+- **site:** Migrate astro.config.mjs to TypeScript ([#30](https://github.com/TulipFarm/keep/pull/30))
+- **sdk:** Use pnpm for TypeScript SDK ([#33](https://github.com/TulipFarm/keep/pull/33))
+- Add root pnpm release scripts for server and SDKs ([#34](https://github.com/TulipFarm/keep/pull/34))
+
 ## [0.3.1](https://github.com/TulipFarm/keep/releases/tag/v0.3.1) - 2026-12-01
 
 ### Bug fixes
