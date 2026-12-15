@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use anyhow::{Context as _, anyhow, bail};
 use chrono::{DateTime, NaiveDate, Utc};
-use keep_knowledge::engine::{JobRetention, LexicalMode};
+use keep_knowledge::engine::JobRetention;
 use keep_knowledge::model::{FactStatus, JobCounts};
 use keep_knowledge::session_extract::{SessionExtractor, SessionInput, SessionTurn, text_turns};
 use keep_knowledge::session_summary::SessionSummarizer;
@@ -191,7 +191,7 @@ impl KeepService {
         };
         let config = KnowledgeConfig {
             collection: args.collection.clone(),
-            lexical: LexicalMode::Bm25(Default::default()),
+            lexical: args.lexical_mode(),
             temporal_boost: true,
             graph_expand: true,
             semantic_entity_resolution: args.embedder_kind() != EmbedderKind::Hash,

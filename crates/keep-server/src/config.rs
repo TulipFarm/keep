@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use keep_knowledge::engine::JobRetention;
+use keep_knowledge::engine::{JobRetention, LexicalMode};
 
 use crate::budget::{BudgetConfig, BudgetPer};
 
@@ -273,8 +273,24 @@ pub struct ServiceArgs {
     #[arg(help = "ONNX Runtime threads per session with `--embedder local`.")]
     #[arg(long, env = "KEEP_ONNX_THREADS", global = true, value_parser = clap::value_parser!(u32).range(1..))]
     pub onnx_threads: Option<u32>,
+    #[arg(
+        help = "Lexical search backend for Knowledge: `auto` (Postgres FTS on Postgres, in-memory BM25 for in-memory), `ledger`, or `bm25`."
+    )]
+    #[arg(long, env = "KEEP_LEXICAL", value_enum, default_value_t, global = true)]
+    pub lexical: LexicalKind,
     #[command(flatten)]
     pub model: crate::model::ModelArgs,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum LexicalKind {
+    #[value(help = "Postgres FTS on Postgres storage; in-memory BM25 for in-memory storage.")]
+    #[default]
+    Auto,
+    #[value(help = "Use the storage ledger's own lexical search (Postgres FTS on Postgres).")]
+    Ledger,
+    #[value(help = "Build an in-memory BM25 index over the corpus.")]
+    Bm25,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -336,6 +352,19 @@ impl ServiceArgs {
         JobRetention {
             succeeded: days(self.succeeded_job_retention_days),
             failed: days(self.failed_job_retention_days),
+        }
+    }
+
+    pub fn lexical_mode(&self) -> LexicalMode {
+        match self.lexical {
+            LexicalKind::Auto => match self.storage {
+                StorageProfile::InMemory => LexicalMode::Bm25(Default::default()),
+                StorageProfile::PostgresVector | StorageProfile::PostgresQdrant => {
+                    LexicalMode::Ledger
+                }
+            },
+            LexicalKind::Ledger => LexicalMode::Ledger,
+            LexicalKind::Bm25 => LexicalMode::Bm25(Default::default()),
         }
     }
 
@@ -525,5 +554,27 @@ mod tests {
                 failed: Some(chrono::Duration::days(2)),
             }
         );
+    }
+
+    #[test]
+    fn lexical_mode_defaults_to_ledger_on_postgres_and_bm25_in_memory() {
+        let cli = Cli::try_parse_from(["keep", "serve"]).unwrap();
+        assert!(matches!(cli.service.lexical_mode(), LexicalMode::Bm25(_)));
+        for storage in ["postgres-vector", "postgres-qdrant"] {
+            let cli = Cli::try_parse_from(["keep", "--storage", storage, "serve"]).unwrap();
+            assert_eq!(cli.service.lexical_mode(), LexicalMode::Ledger);
+        }
+        let cli = Cli::try_parse_from([
+            "keep",
+            "--storage",
+            "postgres-vector",
+            "--lexical",
+            "bm25",
+            "serve",
+        ])
+        .unwrap();
+        assert!(matches!(cli.service.lexical_mode(), LexicalMode::Bm25(_)));
+        let cli = Cli::try_parse_from(["keep", "--lexical", "ledger", "serve"]).unwrap();
+        assert_eq!(cli.service.lexical_mode(), LexicalMode::Ledger);
     }
 }
