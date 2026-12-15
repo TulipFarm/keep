@@ -877,6 +877,7 @@ fn args(storage: StorageProfile, pg: &str, qdrant: Option<&str>, name: &str) -> 
         failed_job_retention_days: 30,
         onnx_sessions: None,
         onnx_threads: None,
+        lexical: keep_server::config::LexicalKind::Auto,
         model: Default::default(),
     }
 }
