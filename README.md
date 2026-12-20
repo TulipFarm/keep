@@ -8,7 +8,7 @@
   <a href="https://github.com/TulipFarm/keep/actions/workflows/image.yml"><img alt="Image" src="https://img.shields.io/github/actions/workflow/status/TulipFarm/keep/image.yml?branch=main&label=image&style=flat-square"></a>
   <a href="https://github.com/TulipFarm/keep/pkgs/container/keep"><img alt="Container image: ghcr.io/tulipfarm/keep" src="https://img.shields.io/badge/ghcr.io-tulipfarm%2Fkeep-0a0a0a?style=flat-square&logo=docker&logoColor=white"></a>
   <a href="https://crates.io/crates/keep-rs"><img alt="Crates.io: keep-rs" src="https://img.shields.io/crates/v/keep-rs?label=keep-rs&style=flat-square&logo=rust"></a>
-  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-0a0a0a?style=flat-square"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-0a0a0a?style=flat-square"></a>
   <img alt="Written in Rust" src="https://img.shields.io/badge/written%20in-Rust-dea584?style=flat-square&logo=rust&logoColor=white">
   <img alt="MCP server" src="https://img.shields.io/badge/MCP-server-0a0a0a?style=flat-square">
   <img alt="Status: research preview" src="https://img.shields.io/badge/status-research%20preview-e5311d?style=flat-square">
@@ -319,7 +319,7 @@ and creates the corresponding GitHub release.
 
 ## Licence
 
-Apache-2.0. See [LICENSE](LICENSE). Benchmark datasets have their own
+MIT. See [LICENSE](LICENSE). Benchmark datasets have their own
 licences (LoCoMo is CC BY-NC 4.0); the harness downloads them for local
 evaluation only.
 

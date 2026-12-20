@@ -204,7 +204,7 @@ try {
 
 ## License
 
-Apache-2.0. See [LICENSE](https://github.com/TulipFarm/keep/blob/main/LICENSE).
+MIT. See [LICENSE](https://github.com/TulipFarm/keep/blob/main/LICENSE).
 
 ---
 

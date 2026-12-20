@@ -1,9 +1,11 @@
 # Third-party notices
 
-Keep is licensed under the Apache License 2.0 (see `LICENSE`). It includes
+Keep is licensed under the MIT License (see `LICENSE`). It includes
 the following third-party material.
 
 ## Mem0 memory-benchmarks prompts
+
+License: [Apache License 2.0](LICENSES/Apache-2.0.txt).
 
 Files: `crates/keep-bench/protocols/mem0-locomo/*.txt`
 

@@ -10,7 +10,7 @@ const { noindex = false } = Astro.props;
 const canonical = new URL(Astro.url.pathname, Astro.site).href;
 const og = new URL("/og.png", Astro.site).href;
 const clean = (t: string) => t.replace(/`/g, "");
-const licence = "https://www.apache.org/licenses/LICENSE-2.0";
+const licence = "https://github.com/TulipFarm/keep/blob/main/LICENSE";
 const graph = {
   "@context": "https://schema.org",
   "@graph": [

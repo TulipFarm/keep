@@ -10,7 +10,7 @@ export const docs = {
 export const meta = {
   title: "Keep by TulipFarm: open-source memory for AI agents",
   description:
-    "Keep is open-source, security-conscious memory and knowledge for AI agents, written in Rust. Built on systems, provenance, and evaluation fundamentals — not a prompt wrapper over a vector DB. Apache-2.0 research preview.",
+    "Keep is open-source, security-conscious memory and knowledge for AI agents, written in Rust. Built on systems, provenance, and evaluation fundamentals — not a prompt wrapper over a vector DB. MIT-licensed research preview.",
 };
 
 export const setupPrompt = "Read https://keep.tulipfarm.ai/install.md and install Keep for me.";
@@ -155,7 +155,7 @@ export const sections: Section[] = [
     id: "open-source",
     n: 5,
     eyebrow: "Open source",
-    title: "Open source, Apache-2.0",
+    title: "Open source, MIT",
     lead: "Written in Rust with #![forbid(unsafe_code)]. One public repo for server, memory, knowledge, and benchmarks.",
     body: "",
     points: [
@@ -195,7 +195,7 @@ export const faq: [string, string][] = [
     "Can I run Keep myself?",
     "Yes. Paste the install.md prompt into your coding agent, or run install.sh yourself. Both set up Keep locally or connect to a remote server, pick free ports automatically, and install a background service (launchd / systemd). Remove it anytime with uninstall.md or uninstall.sh.",
   ],
-  ["Is Keep open source?", "Yes. Keep is Apache-2.0 and the code is public on GitHub."],
+  ["Is Keep open source?", "Yes. Keep is MIT-licensed and the code is public on GitHub."],
   [
     "How much does Keep cost?",
     "Keep is open source and you run it yourself. The repo states no hosted service and no price.",
@@ -219,7 +219,7 @@ export const inside = {
   lead: "Systems, security, and evaluation fundamentals first — two distinct memory primitives, one local Rust server, and an honest status.",
 };
 
-export const footer = "Keep is open source under Apache-2.0 and is a research preview from TulipFarm.";
+export const footer = "Keep is open source under MIT and is a research preview from TulipFarm.";
 
 export const facts = [
   { old: "Pro plan is $29/mo", oldWhen: "2026-01-20 → 2026-06-03", now: "Pro plan is $39/mo", nowWhen: "2026-06-03 → now" },
