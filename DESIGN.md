@@ -26,7 +26,7 @@ Tokens live in `site/src/styles/global.css`; all copy lives in
   - Exceptions: none.
   - Must-keep: the "research preview" status and the "not passed / not run /
     none" benchmark states.
-  - Must-keep: Apache-2.0, plus the FAQ JSON-LD built from `site.ts`.
+  - Must-keep: MIT, plus the FAQ JSON-LD built from `site.ts`.
   - Must-keep: the install, uninstall and methodology links.
   - Fixtures and demo data use invented projects only.
 

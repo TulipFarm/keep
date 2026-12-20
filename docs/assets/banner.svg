@@ -6,7 +6,7 @@
     <text x="60" y="172" font-weight="900" font-size="56" letter-spacing="-2">MEMORY YOUR AGENTS</text>
     <rect x="52" y="204" width="680" height="70" fill="#dcff5a"/>
     <text x="60" y="256" font-weight="900" font-size="56" letter-spacing="-2">CAN'T QUIETLY REWRITE.</text>
-    <text x="60" y="340" font-family="Menlo, Consolas, monospace" font-weight="700" font-size="20">OPEN SOURCE · APACHE-2.0 · RESEARCH PREVIEW</text>
+    <text x="60" y="340" font-family="Menlo, Consolas, monospace" font-weight="700" font-size="20">OPEN SOURCE · MIT · RESEARCH PREVIEW</text>
   </g>
   <g transform="translate(870 70)">
     <rect x="0" y="0" width="340" height="52" fill="#0a0a0a"/>
