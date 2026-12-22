@@ -125,7 +125,7 @@ async fn shared_memory_scenario(svc: &KeepService) {
         "knowledge_ingest",
         json!({ "scope": api(), "source_id": "billing-runbook", "collection": "runbooks",
                 "title": "Billing runbook",
-                "text": "The billing service is deployed with Argo CD. Invoices are retried three times.",
+                "text": "The billing service is deployed with Argo CD. Bills are retried three times.",
                 "occurred_at": "2025-01-10" }),
     )
     .await;
@@ -1419,7 +1419,7 @@ async fn evidence_budget_is_per_caller_and_runs_out() {
         &svc,
         "knowledge_ingest",
         json!({ "scope": api(), "source_id": "notes",
-                "text": "The billing service is deployed with Argo CD. Invoices are retried three times." }),
+                "text": "The billing service is deployed with Argo CD. Bills are retried three times." }),
     )
     .await;
     let search = json!({ "scope": api(), "query": "billing deploy", "budget_tokens": 1000 });

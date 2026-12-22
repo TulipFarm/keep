@@ -330,7 +330,7 @@ async fn session_budgets_answer_budget_exceeded() {
         "POST",
         "/v1/knowledge/ingest",
         Some(json!({ "source_id": "notes",
-                     "text": "The billing service is deployed with Argo CD. Invoices are retried three times." })),
+                     "text": "The billing service is deployed with Argo CD. Bills are retried three times." })),
     )
     .await;
     assert_eq!(s, StatusCode::OK);
