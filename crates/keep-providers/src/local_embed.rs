@@ -471,9 +471,7 @@ mod tests {
     fn passages() -> Vec<String> {
         (0..24)
             .map(|i| {
-                let words = [
-                    "meeting", "Tuesday", "budget", "flight", "garden", "invoice",
-                ];
+                let words = ["meeting", "Tuesday", "budget", "flight", "garden", "bill"];
                 (0..(3 + i * 7))
                     .map(|j| words[(i + j) % words.len()])
                     .collect::<Vec<_>>()
