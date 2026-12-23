@@ -999,7 +999,8 @@ impl Knowledge {
             return Ok(());
         };
         let t = timing::span("knowledge.projection_read").items(jobs.len());
-        let targets: Vec<String> = jobs.iter().map(|j| j.target.clone()).collect();
+        let distinct: BTreeSet<String> = jobs.iter().map(|j| j.target.clone()).collect();
+        let targets: Vec<String> = distinct.into_iter().collect();
         let mut items: Vec<(String, Projection)> = targets
             .iter()
             .cloned()

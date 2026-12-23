@@ -129,6 +129,7 @@ async fn suite(label: &str, env: &Env) {
     table_of_contents(env).await;
     eprintln!("[{label}] projection rebuild");
     projection_rebuild(env).await;
+    repeated_projection_jobs(env).await;
     eprintln!("[{label}] source allowlist");
     source_allowlist(env).await;
     eprintln!("[{label}] source revision");
@@ -1962,6 +1963,28 @@ async fn projection_rebuild(env: &Env) {
         .await
         .unwrap();
     assert!(!res.hits.is_empty());
+    k.delete_corpus(c).await.unwrap();
+}
+
+async fn repeated_projection_jobs(env: &Env) {
+    let k = &env.k;
+    let c = "repeated-projection";
+    env.clock.set(day(2024, 7, 1));
+    k.ingest(
+        c,
+        source("s", "team", "chats", "Notes"),
+        vec![turn("a", day(2024, 7, 1), "Mira Sato leads Project Heron.")],
+    )
+    .await
+    .unwrap();
+    assert!(k.rebuild_projection(c).await.unwrap() > 0);
+    let run = k.run_jobs(c, 10).await.unwrap();
+    assert_eq!((run.retried, run.failed), (0, 0), "{run:?}");
+    let jobs = k.ledger().jobs(c).await.unwrap();
+    assert!(
+        jobs.iter().all(|j| j.state == JobState::Succeeded),
+        "{jobs:?}"
+    );
     k.delete_corpus(c).await.unwrap();
 }
 
