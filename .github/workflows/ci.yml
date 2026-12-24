@@ -46,7 +46,7 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: docker compose --profile postgres-qdrant up -d --wait
-      - run: cargo test --locked -p keep-postgres -p keep-qdrant -p keep-server
+      - run: cargo test --locked -p keep-postgres -p keep-qdrant -p keep-knowledge -p keep-server
         env:
           KEEP_TEST_POSTGRES_URL: postgres://keep:keep-local-only@127.0.0.1:15433/keep
           KEEP_TEST_QDRANT_URL: http://127.0.0.1:16333
