@@ -1,0 +1,81 @@
+# TYPE keep_build_info gauge
+# TYPE keep_tool_call_duration_seconds histogram
+# TYPE keep_tool_calls_in_flight gauge
+# TYPE keep_http_responses_total counter
+# TYPE keep_phase_duration_seconds histogram
+# TYPE keep_phase_items_total counter
+# TYPE keep_jobs gauge
+# TYPE keep_job_oldest_due_age_seconds gauge
+# TYPE keep_model_call_duration_seconds histogram
+# TYPE keep_model_tokens_total counter
+keep_build_info{version="VERSION",storage="in-memory"}
+keep_http_responses_total{status="200"}
+keep_http_responses_total{status="400"}
+keep_http_responses_total{status="401"}
+keep_http_responses_total{status="404"}
+keep_job_oldest_due_age_seconds
+keep_jobs{state="failed"}
+keep_jobs{state="pending"}
+keep_jobs{state="retry_scheduled"}
+keep_jobs{state="running"}
+keep_model_call_duration_seconds_count{outcome="ok"}
+keep_model_call_duration_seconds_sum{outcome="ok"}
+keep_model_tokens_total{direction="input"}
+keep_model_tokens_total{direction="output"}
+keep_phase_duration_seconds_count{phase="knowledge.chunk"}
+keep_phase_duration_seconds_count{phase="knowledge.embed"}
+keep_phase_duration_seconds_count{phase="knowledge.extract_episode"}
+keep_phase_duration_seconds_count{phase="knowledge.extract_rules"}
+keep_phase_duration_seconds_count{phase="knowledge.jobs_claim"}
+keep_phase_duration_seconds_count{phase="knowledge.jobs_finish"}
+keep_phase_duration_seconds_count{phase="knowledge.ledger_ingest"}
+keep_phase_duration_seconds_count{phase="knowledge.projection_read"}
+keep_phase_duration_seconds_count{phase="knowledge.projection_recheck"}
+keep_phase_duration_seconds_count{phase="knowledge.search"}
+keep_phase_duration_seconds_count{phase="knowledge.snapshot"}
+keep_phase_duration_seconds_count{phase="knowledge.vector_upsert"}
+keep_phase_duration_seconds_count{phase="knowledge.vectors_read"}
+keep_phase_duration_seconds_count{phase="knowledge.vectors_store"}
+keep_phase_duration_seconds_sum{phase="knowledge.chunk"}
+keep_phase_duration_seconds_sum{phase="knowledge.embed"}
+keep_phase_duration_seconds_sum{phase="knowledge.extract_episode"}
+keep_phase_duration_seconds_sum{phase="knowledge.extract_rules"}
+keep_phase_duration_seconds_sum{phase="knowledge.jobs_claim"}
+keep_phase_duration_seconds_sum{phase="knowledge.jobs_finish"}
+keep_phase_duration_seconds_sum{phase="knowledge.ledger_ingest"}
+keep_phase_duration_seconds_sum{phase="knowledge.projection_read"}
+keep_phase_duration_seconds_sum{phase="knowledge.projection_recheck"}
+keep_phase_duration_seconds_sum{phase="knowledge.search"}
+keep_phase_duration_seconds_sum{phase="knowledge.snapshot"}
+keep_phase_duration_seconds_sum{phase="knowledge.vector_upsert"}
+keep_phase_duration_seconds_sum{phase="knowledge.vectors_read"}
+keep_phase_duration_seconds_sum{phase="knowledge.vectors_store"}
+keep_phase_items_total{phase="knowledge.chunk"}
+keep_phase_items_total{phase="knowledge.embed"}
+keep_phase_items_total{phase="knowledge.extract_episode"}
+keep_phase_items_total{phase="knowledge.extract_rules"}
+keep_phase_items_total{phase="knowledge.jobs_claim"}
+keep_phase_items_total{phase="knowledge.jobs_finish"}
+keep_phase_items_total{phase="knowledge.ledger_ingest"}
+keep_phase_items_total{phase="knowledge.projection_read"}
+keep_phase_items_total{phase="knowledge.projection_recheck"}
+keep_phase_items_total{phase="knowledge.search"}
+keep_phase_items_total{phase="knowledge.snapshot"}
+keep_phase_items_total{phase="knowledge.vector_upsert"}
+keep_phase_items_total{phase="knowledge.vectors_read"}
+keep_phase_items_total{phase="knowledge.vectors_store"}
+keep_tool_call_duration_seconds_count{tool="knowledge_ingest",outcome="ok"}
+keep_tool_call_duration_seconds_count{tool="knowledge_search",outcome="ok"}
+keep_tool_call_duration_seconds_count{tool="knowledge_summarize",outcome="ok"}
+keep_tool_call_duration_seconds_count{tool="memory_read",outcome="invalid"}
+keep_tool_call_duration_seconds_count{tool="memory_write",outcome="ok"}
+keep_tool_call_duration_seconds_sum{tool="knowledge_ingest",outcome="ok"}
+keep_tool_call_duration_seconds_sum{tool="knowledge_search",outcome="ok"}
+keep_tool_call_duration_seconds_sum{tool="knowledge_summarize",outcome="ok"}
+keep_tool_call_duration_seconds_sum{tool="memory_read",outcome="invalid"}
+keep_tool_call_duration_seconds_sum{tool="memory_write",outcome="ok"}
+keep_tool_calls_in_flight{tool="knowledge_ingest"}
+keep_tool_calls_in_flight{tool="knowledge_search"}
+keep_tool_calls_in_flight{tool="knowledge_summarize"}
+keep_tool_calls_in_flight{tool="memory_read"}
+keep_tool_calls_in_flight{tool="memory_write"}

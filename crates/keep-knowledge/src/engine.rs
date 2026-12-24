@@ -22,8 +22,8 @@ use crate::ledger::{
 };
 use crate::model::{
     Access, Chunk, Entity, Episode, Evidence, Fact, FactStatus, FactVersion, ItemRef, Job,
-    JobCounts, JobKind, JobState, NewJob, Source, SourceKind, Time, TimeBasis, digest_hex,
-    digest_id,
+    JobCounts, JobKind, JobQueue, JobState, NewJob, Source, SourceKind, Time, TimeBasis,
+    digest_hex, digest_id,
 };
 use crate::resolve::{Incoming, Rival, plan};
 use crate::session_extract::{SessionExtractor, claims_for, episode_sessions_with_context};
@@ -934,6 +934,11 @@ impl Knowledge {
         self.ledger
             .job_counts(corpus, partition, &namespace(corpus, partition), false)
             .await
+    }
+
+    pub async fn job_queue(&self) -> Result<(JobQueue, Time)> {
+        let now = self.clock.now();
+        Ok((self.ledger.job_queue(now).await?, now))
     }
 
     pub async fn probe_ledger(&self) -> Result<()> {

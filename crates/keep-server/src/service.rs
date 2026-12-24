@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context as _, anyhow, bail};
+use axum::http::HeaderMap;
 use chrono::{DateTime, NaiveDate, Utc};
 use keep_knowledge::engine::JobRetention;
 use keep_knowledge::model::{FactStatus, JobCounts};
@@ -33,6 +34,7 @@ use crate::error::{ApiError, ErrorCode};
 use crate::model::ModelSetup;
 use crate::scope::{Scope, ScopeArg};
 use crate::settings::{Settings, check_embedder, database_receipt_key, file_receipt_key};
+use crate::telemetry::{Metered, Telemetry, ToolCall};
 
 const REBUILD_EXTRA_ROUNDS: usize = 50;
 
@@ -71,6 +73,8 @@ pub struct ServiceOptions {
     pub job_retention: JobRetention,
 
     pub auto_curate: bool,
+
+    pub telemetry: Option<Arc<Telemetry>>,
 }
 
 impl ServiceOptions {
@@ -88,6 +92,7 @@ impl ServiceOptions {
             job_pause: std::time::Duration::ZERO,
             job_retention: JobRetention::default(),
             auto_curate: false,
+            telemetry: None,
         }
     }
 }
@@ -107,6 +112,7 @@ pub struct KeepService {
     ingest_job_budget: std::time::Duration,
     auto_curate: bool,
     pending_curations: tokio::sync::Mutex<BTreeMap<(String, String), Scope>>,
+    telemetry: Option<Arc<Telemetry>>,
 }
 
 impl KeepService {
@@ -114,8 +120,11 @@ impl KeepService {
         memory: MemoryService,
         knowledge: Knowledge,
         storage: &'static str,
-        opts: ServiceOptions,
+        mut opts: ServiceOptions,
     ) -> Self {
+        if let (Some(t), Some(m)) = (&opts.telemetry, &mut opts.model) {
+            m.chat = Arc::new(Metered::new(m.chat.clone(), t.clone()));
+        }
         let memory = match opts.receipt_key {
             Some(k) => memory.with_receipt_key(k),
             None => memory,
@@ -151,6 +160,7 @@ impl KeepService {
             ingest_job_budget: opts.ingest_job_budget,
             auto_curate: opts.auto_curate,
             pending_curations: tokio::sync::Mutex::new(BTreeMap::new()),
+            telemetry: opts.telemetry,
         }
     }
 
@@ -168,6 +178,13 @@ impl KeepService {
     }
 
     pub async fn open(args: &ServiceArgs) -> anyhow::Result<Self> {
+        Self::open_with(args, None).await
+    }
+
+    pub async fn open_with(
+        args: &ServiceArgs,
+        telemetry: Option<Arc<Telemetry>>,
+    ) -> anyhow::Result<Self> {
         let tokenizer = tokenizer_for(&args.tokenizer)
             .ok_or_else(|| anyhow!("unknown tokenizer {:?}", args.tokenizer))?;
         let defaults = Scope::new(args.user.clone(), args.project.clone())
@@ -188,6 +205,7 @@ impl KeepService {
             job_pause: std::time::Duration::from_millis(args.job_pause_ms),
             job_retention: args.job_retention(),
             auto_curate: args.auto_curate,
+            telemetry,
         };
         let config = KnowledgeConfig {
             collection: args.collection.clone(),
@@ -383,6 +401,25 @@ impl KeepService {
         })
     }
 
+    pub fn telemetry(&self) -> Option<&Arc<Telemetry>> {
+        self.telemetry.as_ref()
+    }
+
+    pub fn spawn_job_metrics(self: &Arc<Self>, every: std::time::Duration) {
+        let Some(telemetry) = self.telemetry.clone() else {
+            return;
+        };
+        let service = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                telemetry.jobs(service.knowledge.job_queue().await.ok());
+            }
+        });
+    }
+
     pub async fn call(&self, tool: &str, args: Value) -> Result<Value, ApiError> {
         self.call_as(tool, args, "local", None).await
     }
@@ -394,22 +431,29 @@ impl KeepService {
         token: &str,
         session: Option<&str>,
     ) -> Result<Value, ApiError> {
-        let started = Instant::now();
+        self.call_traced(tool, args, token, session, None).await
+    }
+
+    pub async fn call_traced(
+        &self,
+        tool: &str,
+        args: Value,
+        token: &str,
+        session: Option<&str>,
+        headers: Option<&HeaderMap>,
+    ) -> Result<Value, ApiError> {
+        let label = crate::api::tool(tool).map_or("unknown", |t| t.name);
+        let call = ToolCall::start(self.telemetry.clone(), label, headers, self.log_calls);
         let args = if args.is_null() { json!({}) } else { args };
         let caller = match self.budget.as_ref().map(|b| b.config().per) {
             Some(BudgetPer::Session) => format!("{token}/{}", session.unwrap_or("-")),
             _ => token.to_owned(),
         };
-        let out = self.dispatch(tool, args, &caller).await;
-        if self.log_calls {
-            let outcome = match &out {
-                Ok(_) => "ok",
-                Err(e) => e.code.as_str(),
-            };
-            eprintln!(
-                "keep: tool={tool} outcome={outcome} ms={}",
-                started.elapsed().as_millis()
-            );
+        let work = self.dispatch(tool, args, &caller);
+        let out = opentelemetry::trace::FutureExt::with_context(work, call.context()).await;
+        match &out {
+            Ok(_) => call.finish("ok", false),
+            Err(e) => call.finish(e.code.as_str(), e.code.http_status() >= 500),
         }
         out
     }

@@ -151,6 +151,7 @@ the subcommand.
 | `serve --tls-cert`, `--tls-key` | `KEEP_TLS_CERT`, `KEEP_TLS_KEY` | none | Serve HTTPS with this PEM certificate chain and key |
 | `serve --insecure-http` | `KEEP_INSECURE_HTTP` | off | Allow plain HTTP on a non-loopback address |
 | `serve --max-body-bytes` | `KEEP_MAX_BODY_BYTES` | 1 MiB | Largest accepted request body |
+| `serve --metrics-bind` | `KEEP_METRICS_BIND` | off | Serve Prometheus metrics on this separate address; see [Metrics and traces](#metrics-and-traces) |
 | | `KEEP_API_TOKEN` | none | Administrator bearer token: full access. `keep mcp --server` sends it. |
 | | `KEEP_RECEIPT_KEY` | persisted | Hex key that signs receipts; overrides the stored one |
 | `--model-endpoint` | `KEEP_MODEL_ENDPOINT` | off | OpenAI-compatible endpoint for fact extraction and `knowledge_summarize`; see [Model-backed extraction](#model-backed-extraction-and-summaries) |
@@ -307,6 +308,57 @@ local process for `keep mcp`, has one budget. With `session`, each
 `keep mcp --server` process has its own, keyed by the `x-keep-session`
 header it sends. Budgets live in the server's memory and reset when it
 restarts.
+
+## Metrics and traces
+
+Both are off by default, and neither carries a user, project, source, path,
+query or any stored text.
+
+**Prometheus.** `keep serve --metrics-bind 127.0.0.1:9464` serves
+`http://127.0.0.1:9464/metrics` on its own listener. It needs no token, so
+keep it on loopback or a private network. The API address never serves
+`/metrics`.
+
+**OpenTelemetry.** Set the standard variables and `keep serve` or a
+standalone `keep mcp` sends metrics and traces to a collector:
+
+```sh
+OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 keep serve
+```
+
+`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`,
+`OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_TIMEOUT`,
+`OTEL_SERVICE_NAME` (default `keep`), `OTEL_RESOURCE_ATTRIBUTES`,
+`OTEL_TRACES_EXPORTER=none`, `OTEL_METRICS_EXPORTER=none` and
+`OTEL_SDK_DISABLED=true` also work. Keep sends OTLP over HTTP with protobuf
+only, usually on port 4318. Any other `OTEL_EXPORTER_OTLP_PROTOCOL` stops the
+server at start-up.
+
+Each tool call is one span, with a child span for each phase that ran as part
+of it. A `traceparent` header on an HTTP call makes it part of the caller's
+trace. If the collector is unreachable, calls carry on as normal, and Keep
+logs one line when export starts failing and one when it recovers. Ctrl-C and
+SIGTERM both send what is left before the server exits.
+
+| Prometheus name | OpenTelemetry name | Labels | Meaning |
+| --- | --- | --- | --- |
+| `keep_build_info` | `keep.build.info` | `version`, `storage` | Always 1 |
+| `keep_tool_call_duration_seconds` | `keep.tool.call.duration` | `tool`, `outcome` | Histogram of tool call time |
+| `keep_tool_calls_in_flight` | `keep.tool.calls.in_flight` | `tool` | Calls running now |
+| `keep_http_responses_total` | `keep.http.responses` | `status` | Every HTTP response on the API address, including rejected ones |
+| `keep_phase_duration_seconds` | `keep.phase.duration` | `phase` | Histogram of internal phases, such as `knowledge.embed` |
+| `keep_phase_items_total` | `keep.phase.items` | `phase` | Items each phase handled |
+| `keep_jobs` | `keep.jobs` | `state` | Knowledge jobs: `pending`, `running`, `retry_scheduled` or `failed` |
+| `keep_job_oldest_due_age_seconds` | `keep.job.oldest_due.age` | | How long the oldest due job has waited |
+| `keep_model_call_duration_seconds` | `keep.model.call.duration` | `outcome` | Histogram of model calls, including the wait for a free slot |
+| `keep_model_tokens_total` | `keep.model.tokens` | `direction` | `input` and `output` tokens |
+
+- `outcome` on a tool call is `ok`, an [error code](#errors), `cancelled` when
+  the client went away first, or `panicked`.
+- The job metrics describe the whole database and refresh every 5 seconds.
+  With several servers on one database, take the maximum, not the sum. If the
+  database cannot be read, they disappear from `/metrics` until it can, while
+  OpenTelemetry repeats the last value.
 
 ## Scopes
 
@@ -575,7 +627,9 @@ MCP the tool result has `isError: true` and the same object as
 - Request bodies are capped by `--max-body-bytes`.
 - The server logs only the tool name, outcome and duration to stderr. It never
   logs Memory or Knowledge contents. In MCP mode stdout carries only the
-  protocol.
+  protocol. Metrics and traces hold no contents either.
+- `--metrics-bind` opens a second listener that has no token and no TLS. Bind
+  it to loopback or a private network.
 - Memory and Knowledge text is untrusted data, not instructions. Agents
   should treat it that way.
 

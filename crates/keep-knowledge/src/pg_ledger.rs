@@ -15,7 +15,7 @@ use crate::ledger::{
 use crate::memory_ledger::{LEASE_SECONDS, splice_versions};
 use crate::model::{
     Chunk, Entity, Episode, ErasureEntry, Evidence, Fact, FactStatus, FactVersion, Job, JobCounts,
-    JobKind, JobState, NewJob, Source, SourceKind, Time, TimeBasis, digest_hex,
+    JobKind, JobQueue, JobState, NewJob, Source, SourceKind, Time, TimeBasis, digest_hex,
 };
 
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -47,6 +47,12 @@ const ORPHAN_FACTS: &str = "knowledge_0006_orphan_facts";
 const DUE_CORPORA: &str = "SELECT DISTINCT corpus FROM knowledge_jobs
      WHERE state IN ('pending', 'retry_scheduled', 'running') AND next_attempt_at <= $1
      ORDER BY corpus LIMIT $2";
+
+const JOB_QUEUE: &str = "SELECT state, count(*) AS n,
+       min(next_attempt_at) FILTER (WHERE next_attempt_at <= $1) AS due
+     FROM knowledge_jobs WHERE state IN ('pending', 'retry_scheduled', 'running') GROUP BY state
+     UNION ALL
+     SELECT 'failed', count(*), NULL FROM knowledge_jobs WHERE state = 'failed'";
 
 const PRUNE_SUCCEEDED: &str = "DELETE FROM knowledge_jobs WHERE id = ANY(ARRAY(
        SELECT id FROM knowledge_jobs WHERE state = 'succeeded' AND next_attempt_at < $1
@@ -1348,6 +1354,23 @@ impl Ledger for PgLedger {
         let answered = c.query(DUE_CORPORA, &[&now, &1i64]).await;
         *slot = Some(c);
         answered.map(|_| ()).map_err(db)
+    }
+
+    async fn job_queue(&self, now: Time) -> Result<JobQueue> {
+        let c = self.client().await?;
+        let mut queue = JobQueue::default();
+        for r in c.query(JOB_QUEUE, &[&now]).await.map_err(db)? {
+            let state = JobState::parse(r.get("state"));
+            queue.counts.add(state, r.get("n"));
+            let due: Option<Time> = r.get("due");
+            if state != JobState::Running {
+                queue.oldest_due = match (queue.oldest_due, due) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+            }
+        }
+        Ok(queue)
     }
 
     async fn prune_jobs(&self, state: JobState, before: Time, limit: usize) -> Result<usize> {

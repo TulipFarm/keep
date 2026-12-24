@@ -463,6 +463,11 @@ pub struct HttpArgs {
     #[arg(help = "Largest accepted request body, in bytes.")]
     #[arg(long, env = "KEEP_MAX_BODY_BYTES", default_value_t = 1 << 20)]
     pub max_body_bytes: usize,
+    #[arg(
+        help = "Serve Prometheus metrics at /metrics on this separate address. Off by default. It needs no token and never names a user, project, file or query, but keep it on a private network."
+    )]
+    #[arg(long, env = "KEEP_METRICS_BIND")]
+    pub metrics_bind: Option<SocketAddr>,
 }
 
 pub const TOKEN_ENV: &str = "KEEP_API_TOKEN";
