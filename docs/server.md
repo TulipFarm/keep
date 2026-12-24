@@ -60,6 +60,10 @@ that its Memory is neither shared nor kept.
 | `postgres-vector` | Postgres | pgvector | yes |
 | `postgres-qdrant` | Postgres | Qdrant (a rebuildable projection) | yes |
 
+`postgres-vector` needs pgvector 0.8 or newer. A search that matches more than
+10,000 items uses an approximate index, so it returns as many results as asked
+but can miss some of the nearest ones. Smaller searches are exact.
+
 Without a daemon, agents share memory only through a Postgres profile, and
 each `keep mcp` opens storage itself:
 

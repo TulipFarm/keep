@@ -18,6 +18,7 @@ Keep's Knowledge engine stores authoritative records (sources, episodes, chunks,
 6. **Book index write-generation check.** While building a book-index view, the engine checks the partition's write generation before returning; if any write occurred concurrently, it rebuilds rather than serving a view that could include newly erased data.
 7. **Postgres query planner invariants.** Primary-key batch lookups use `id = ANY(ARRAY(..))` instead of `id IN (..)` so generic plans preserve index lookups rather than hash-joining a full table scan. Finished-job pruning uses a literal state predicate so the planner walks the partial index `knowledge_jobs_finished` oldest-first and stops at the limit.
 8. **Qdrant projection invariants.** Qdrant searches request exact (non-HNSW) scoring for reproducible retrieval results. Composite point keys include an explicit separator so `("ab", "c")` and `("a", "bc")` never collide. Payload index creation is treated as idempotent so existing collections gain newly added tag indexes cleanly.
+9. **pgvector search completeness.** Postgres filters by namespace after reading the HNSW index, so an index scan can return too few items, or none. Searches that match at most 10,000 items, or request more than that, therefore score every match exactly. Larger ones use the index with an iterative scan sized to the request, and fall back to exact scoring if it still returns too few. Large results may be approximate, so the adapter reports `exact_search: false`.
 
 ## Consequences
 
