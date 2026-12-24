@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use keep_store::{Distance, ScoredId, StoreError, VectorCapabilities, VectorIndex, VectorPoint};
 use pgvector::Vector;
 
-use tokio_postgres::Client;
+use tokio_postgres::{Client, types::ToSql};
 
 pub mod connect;
 pub mod pool;
@@ -36,6 +36,9 @@ fn table_for(collection: &str) -> Result<String, StoreError> {
 }
 
 const HNSW_MAX_DIMENSIONS: usize = 2000;
+const HNSW_EF_SEARCH_DEFAULT: usize = 40;
+const HNSW_EF_SEARCH_MAX: usize = 1000;
+const EXACT_SEARCH_MAX_ITEMS: usize = 10_000;
 const UPSERT_BATCH_SIZE: usize = 128;
 
 fn collection_ddl(table: &str, dimensions: usize) -> String {
@@ -128,36 +131,54 @@ impl PgVectorIndex {
         }
         let q = Vector::from(query.to_vec());
         let limit = i64::try_from(k).map_err(backend)?;
-        let client = self.client().await?;
-        let rows = match tags {
-            None => {
-                client
-                    .query(
-                        &format!(
-                            "SELECT id, (1 - (embedding <=> $1))::real AS score FROM {table}
-                         WHERE namespace = $2
+        let params: [&(dyn ToSql + Sync); 4] = [&q, &namespace, &limit, &tags];
+        let mut client = self.client().await?;
+        let mut rows = Vec::new();
+        let mut complete = false;
+        if dims <= HNSW_MAX_DIMENSIONS
+            && k <= EXACT_SEARCH_MAX_ITEMS
+            && Self::matches_exceed_exact_limit(&client, &table, namespace, tags).await?
+        {
+            let tx = client.transaction().await.map_err(backend)?;
+            tx.batch_execute(&format!(
+                "SET LOCAL hnsw.ef_search = {};
+                 SET LOCAL hnsw.iterative_scan = strict_order",
+                k.clamp(HNSW_EF_SEARCH_DEFAULT, HNSW_EF_SEARCH_MAX)
+            ))
+            .await
+            .map_err(backend)?;
+            rows = tx
+                .query(
+                    &format!(
+                        "SELECT id, (1 - (embedding <=> $1))::real AS score FROM {table}
+                         WHERE namespace = $2 AND ($4::text[] IS NULL OR tags && $4)
                          ORDER BY embedding <=> $1, id
                          LIMIT $3"
-                        ),
-                        &[&q, &namespace, &limit],
-                    )
-                    .await
-            }
-            Some(tags) => {
-                client
-                    .query(
-                        &format!(
-                            "SELECT id, (1 - (embedding <=> $1))::real AS score FROM {table}
-                         WHERE namespace = $2 AND tags && $4
-                         ORDER BY embedding <=> $1, id
-                         LIMIT $3"
-                        ),
-                        &[&q, &namespace, &limit, &tags],
-                    )
-                    .await
-            }
+                    ),
+                    &params,
+                )
+                .await
+                .map_err(backend)?;
+            tx.commit().await.map_err(backend)?;
+            complete = rows.len() >= k;
         }
-        .map_err(backend)?;
+        if !complete {
+            rows = client
+                .query(
+                    &format!(
+                        "WITH scored AS MATERIALIZED (
+                             SELECT id, embedding <=> $1 AS distance FROM {table}
+                             WHERE namespace = $2 AND ($4::text[] IS NULL OR tags && $4)
+                         )
+                         SELECT id, (1 - distance)::real AS score FROM scored
+                         ORDER BY distance, id
+                         LIMIT $3"
+                    ),
+                    &params,
+                )
+                .await
+                .map_err(backend)?;
+        }
         let hits = rows
             .iter()
             .map(|r| ScoredId {
@@ -166,6 +187,29 @@ impl PgVectorIndex {
             })
             .collect();
         Ok(keep_store::rank(hits, k))
+    }
+
+    async fn matches_exceed_exact_limit(
+        client: &Client,
+        table: &str,
+        namespace: &str,
+        tags: Option<&[String]>,
+    ) -> Result<bool, StoreError> {
+        let row = client
+            .query_one(
+                &format!(
+                    "SELECT count(*) FROM (
+                         SELECT 1 FROM {table}
+                         WHERE namespace = $1 AND ($2::text[] IS NULL OR tags && $2)
+                         LIMIT {}
+                     ) matches",
+                    EXACT_SEARCH_MAX_ITEMS + 1
+                ),
+                &[&namespace, &tags],
+            )
+            .await
+            .map_err(backend)?;
+        Ok(row.get::<_, i64>(0) > EXACT_SEARCH_MAX_ITEMS as i64)
     }
 
     async fn dimensions(&self, collection: &str) -> Result<usize, StoreError> {
@@ -192,7 +236,7 @@ impl VectorIndex for PgVectorIndex {
             max_dimensions: 16_000,
             read_your_writes: true,
             namespace_filter: true,
-            exact_search: true,
+            exact_search: false,
         }
     }
 
@@ -260,8 +304,7 @@ impl VectorIndex for PgVectorIndex {
                 .iter()
                 .map(|p| Vector::from(p.vector.clone()))
                 .collect();
-            let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
-                Vec::with_capacity(1 + chunk.len() * 3);
+            let mut params: Vec<&(dyn ToSql + Sync)> = Vec::with_capacity(1 + chunk.len() * 3);
             params.push(&namespace);
             for (p, v) in chunk.iter().zip(&vectors) {
                 params.push(&p.id);
