@@ -11,7 +11,10 @@ Keep's Knowledge engine stores authoritative records (sources, episodes, chunks,
 ## Decision
 
 1. **Ledger as sole authority.** Postgres (or the in-memory ledger) is the single source of truth for records, permissions, and deletion. Vector indexes (pgvector or Qdrant) hold only derived vectors and the minimum payload needed to filter by namespace and map hits back to caller IDs, and can always be rebuilt from the ledger.
-2. **Share-locking against concurrent purge/replacement.** When Postgres transactions write facts or stored chunk vectors (`crates/keep-knowledge/src/pg_ledger.rs`), they acquire row-level share locks on the cited episodes or chunks. A concurrent purge or replacement either waits for the write transaction and then deletes what it wrote, or has already removed the parent rows so nothing is stored. Content hashes catch replacements that already completed.
+2. **Share-locking against concurrent purge/replacement.** When Postgres transactions write facts or stored chunk vectors (`crates/keep-knowledge/src/pg_ledger.rs`), they acquire row-level share locks on the cited episodes or chunks. A concurrent purge or replacement either waits for the write transaction and then deletes what it wrote, or has already removed the parent rows so nothing is stored. Content hashes catch replacements that already completed. Locks are always taken in the same order: episodes, then facts, each by ID.
+   - A purge locks its episodes `FOR UPDATE` before it reads which facts they support, so it sees every fact committed before it. It then locks those facts, and the facts whose versions they caused, before deciding which have no evidence left.
+   - A transaction that adds evidence to an existing fact, or cites one as the cause of a version, holds that fact `FOR KEY SHARE`. If the fact is gone, it writes nothing and the work is planned again.
+   - Cascades can still lock rows outside this order, so a purge or ingest that Postgres stops as a deadlock victim runs again, up to five times.
 3. **Post-embedding revalidation.** Before upserting freshly computed embeddings (`crates/keep-knowledge/src/engine.rs`), the engine rechecks the ledger: if a purge ran during embedding, those vectors are discarded; if a replacement changed an item's text or sources, it is re-embedded so a stale vector never wins.
 4. **Deferred vector deletion on outage.** During a purge, if the vector index is unreachable, stale point deletions are recorded as deferred background jobs rather than failing or silently leaking vectors. Facts still supported by another surviving source are re-projected; facts kept by one source and deleted by a later one do not require re-projection.
 5. **Job fencing tokens.** Every job claim carries a monotonically increasing fencing token (`crates/keep-knowledge/src/model.rs`) so a stale worker whose lease expired cannot complete or overwrite a job claimed by another worker.
@@ -22,6 +25,6 @@ Keep's Knowledge engine stores authoritative records (sources, episodes, chunks,
 
 ## Consequences
 
-- Purged sources never resurface through stale vectors or in-flight embedding jobs.
+- Purged sources never resurface through stale vectors, in-flight embedding jobs or in-flight fact extraction.
 - Vector indexes can be dropped and reconstructed via `knowledge_rebuild_projection` without data loss.
 - Storage adapters remain interchangeable behind identical conformance tests.

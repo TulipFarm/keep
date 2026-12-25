@@ -525,10 +525,10 @@ impl Ledger for MemoryLedger {
                 _ => return Ok(ApplyOutcome::Conflict),
             }
         }
-        let new_ids: BTreeSet<&str> = c.new_facts.iter().map(|f| f.id.as_str()).collect();
-        if c.evidence.iter().any(|e| {
-            !new_ids.contains(e.fact_id.as_str()) && !s.facts.contains_key(&key(corpus, &e.fact_id))
-        }) {
+        if c.relied_on_facts()
+            .iter()
+            .any(|id| !s.facts.contains_key(&key(corpus, id)))
+        {
             return Ok(ApplyOutcome::Conflict);
         }
         for e in &c.entities {

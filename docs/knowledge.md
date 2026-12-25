@@ -307,6 +307,12 @@ gets the receipt and journal entry that forgetting it alone, in the given
 order, would give: a fact stated only by sources in the batch counts as
 deleted by the last of them and kept by the others.
 
+A source can be forgotten while its facts are still being extracted. Facts
+saved just before are erased with it, and facts not yet saved are dropped.
+Earlier releases could leave such facts behind with no evidence, so the first
+start after upgrading erases any it finds in Postgres and queues the removal
+of their vectors.
+
 `delete_corpus` removes a whole corpus.
 
 ## Storage profiles
