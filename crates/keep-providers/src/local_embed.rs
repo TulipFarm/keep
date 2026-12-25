@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use fastembed::{
@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::ProviderDescriptor;
 use crate::chat::{ProviderError, Usage};
 use crate::embed::{EmbedResponse, Embedder};
+use crate::lane::{Lane, Pool};
 
 pub const MODEL_FILES: [&str; 5] = [
     "onnx/model.onnx",
@@ -248,8 +249,8 @@ pub(crate) async fn ensure_pinned(
 }
 
 pub struct LocalEmbedder {
-    sessions: Vec<Arc<Mutex<TextEmbedding>>>,
-    next_session: AtomicUsize,
+    sessions: Arc<Pool<TextEmbedding>>,
+    session_count: usize,
     descriptor: ProviderDescriptor,
     dimensions: usize,
 }
@@ -289,18 +290,15 @@ impl LocalEmbedder {
         }
         let loaded = tokio::task::spawn_blocking(move || {
             (0..sessions)
-                .map(|_| {
-                    TextEmbedding::try_new_from_user_defined(model.clone(), options.clone())
-                        .map(|m| Arc::new(Mutex::new(m)))
-                })
+                .map(|_| TextEmbedding::try_new_from_user_defined(model.clone(), options.clone()))
                 .collect::<Result<Vec<_>, _>>()
         })
         .await
         .map_err(|e| config_err(format!("loading local embedding model panicked: {e}")))?
         .map_err(|e| config_err(format!("cannot load local embedding model: {e}")))?;
         Ok(Self {
-            sessions: loaded,
-            next_session: AtomicUsize::new(0),
+            session_count: loaded.len(),
+            sessions: Arc::new(Pool::new(loaded)),
             descriptor: ProviderDescriptor {
                 provider: "local-onnx".into(),
                 model: config.repo.clone(),
@@ -326,21 +324,20 @@ impl Embedder for LocalEmbedder {
         let _t = crate::timing::span("onnx.embed").items(texts.len());
         let texts: Arc<[String]> = texts.into();
         let next = Arc::new(AtomicUsize::new(0));
-        let workers = self.sessions.len().min(texts.len());
-        let first = self.next_session.fetch_add(1, Ordering::Relaxed);
+        let workers = self.session_count.min(texts.len());
+        let lane = Lane::current();
         let mut tasks = Vec::with_capacity(workers);
-        for w in 0..workers {
-            let session = self.sessions[(first + w) % self.sessions.len()].clone();
+        for _ in 0..workers {
+            let sessions = self.sessions.clone();
             let (texts, next) = (texts.clone(), next.clone());
             tasks.push(tokio::task::spawn_blocking(move || {
-                let mut m = session.lock().expect("embedding model lock");
                 let mut out = Vec::new();
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     if i >= texts.len() {
                         return Ok(out);
                     }
-                    let mut v = m.embed(&texts[i..=i], Some(1))?;
+                    let mut v = sessions.take(lane).embed(&texts[i..=i], Some(1))?;
                     out.push((i, v.pop().unwrap_or_default()));
                 }
             }));

@@ -104,7 +104,8 @@ async fn memory_and_knowledge_migrate_into_one_schema_in_either_order() {
                 "knowledge_0003_episode_cascade_indexes",
                 "knowledge_0004_stored_vectors",
                 "knowledge_0005_job_indexes",
-                "knowledge_0006_orphan_facts"
+                "knowledge_0006_orphan_facts",
+                "knowledge_0007_job_lanes"
             ]
         );
     }

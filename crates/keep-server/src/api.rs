@@ -314,6 +314,11 @@ pub struct KnowledgeIngestReq {
     )]
     #[serde(default)]
     pub replace: bool,
+    #[schemars(
+        description = "`interactive` (default) or `bulk`. Use `bulk` for a large import: the call answers once the text is stored and searchable by word, and its background work waits for interactive work."
+    )]
+    #[serde(default)]
+    pub priority: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use futures_util::{StreamExt, stream};
+use keep_providers::lane::Turns;
 use keep_providers::{ApproxTokenizer, Embedder, HashEmbedder, Reranker, Tokenizer, timing};
 use keep_store::{Bm25Index, Bm25Params, LexicalIndex, ScoredId, VectorIndex, VectorPoint};
 use serde::{Deserialize, Serialize};
@@ -22,7 +23,7 @@ use crate::ledger::{
 };
 use crate::model::{
     Access, Chunk, Entity, Episode, Evidence, Fact, FactStatus, FactVersion, ItemRef, Job,
-    JobCounts, JobKind, JobQueue, JobState, NewJob, Source, SourceKind, Time, TimeBasis,
+    JobCounts, JobKind, JobQueue, JobState, Lane, NewJob, Source, SourceKind, Time, TimeBasis,
     digest_hex, digest_id,
 };
 use crate::resolve::{Incoming, Rival, plan};
@@ -308,6 +309,8 @@ pub const SOURCE_JOB_BATCH: usize = 16;
 
 pub const BACKGROUND_JOB_BATCH: usize = 16;
 
+pub const BULK_JOB_BATCH: usize = 8;
+
 pub const PROJECT_GROUP: usize = 8;
 
 pub const FORGET_SOURCE_BATCH: usize = 500;
@@ -354,6 +357,13 @@ pub struct Knowledge {
 
     job_pause: Duration,
     job_retention: JobRetention,
+    worker: Arc<tokio::sync::Mutex<Worker>>,
+}
+
+#[derive(Default)]
+struct Worker {
+    turns: Turns,
+    last: [String; 2],
 }
 
 type EntityVectorCache = Arc<Mutex<HashMap<(String, String, String), Vec<f32>>>>;
@@ -500,6 +510,7 @@ impl Knowledge {
             entity_vectors: Arc::default(),
             job_pause: Duration::ZERO,
             job_retention: JobRetention::default(),
+            worker: Arc::default(),
         }
     }
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
@@ -565,6 +576,7 @@ impl Knowledge {
             entity_vectors: self.entity_vectors.clone(),
             job_pause: self.job_pause,
             job_retention: self.job_retention,
+            worker: self.worker.clone(),
         }
     }
 
@@ -618,7 +630,8 @@ impl Knowledge {
         source: SourceInput,
         episodes: Vec<EpisodeInput>,
     ) -> Result<IngestReport> {
-        self.ingest_inner(corpus, source, episodes, false).await
+        self.ingest_in(Lane::Interactive, corpus, source, episodes, false)
+            .await
     }
 
     pub async fn ingest_revision(
@@ -627,11 +640,13 @@ impl Knowledge {
         source: SourceInput,
         episodes: Vec<EpisodeInput>,
     ) -> Result<IngestReport> {
-        self.ingest_inner(corpus, source, episodes, true).await
+        self.ingest_in(Lane::Interactive, corpus, source, episodes, true)
+            .await
     }
 
-    async fn ingest_inner(
+    pub async fn ingest_in(
         &self,
+        lane: Lane,
         corpus: &str,
         source: SourceInput,
         episodes: Vec<EpisodeInput>,
@@ -712,6 +727,7 @@ impl Knowledge {
                 chunks,
                 now,
                 replace,
+                lane,
             })
             .await?;
         if let Some(purged) = &report.purged {
@@ -752,6 +768,7 @@ impl Knowledge {
                         .map(|id| NewJob {
                             kind: JobKind::Unproject,
                             target: format!("{ns}\u{1f}{id}"),
+                            lane: Lane::Interactive,
                         })
                         .collect();
                     self.ledger.enqueue(corpus, &jobs, now).await?;
@@ -766,6 +783,7 @@ impl Knowledge {
                 .map(|id| NewJob {
                     kind: JobKind::Project,
                     target: id.clone(),
+                    lane: Lane::Interactive,
                 })
                 .collect();
             self.ledger.enqueue(corpus, &jobs, now).await?;
@@ -785,18 +803,6 @@ impl Knowledge {
         batch_size: usize,
         budget: Option<std::time::Duration>,
     ) -> Result<JobRun> {
-        self.run_rounds(corpus, max_rounds, batch_size, budget, Duration::ZERO)
-            .await
-    }
-
-    async fn run_rounds(
-        &self,
-        corpus: &str,
-        max_rounds: usize,
-        batch_size: usize,
-        budget: Option<std::time::Duration>,
-        pause: Duration,
-    ) -> Result<JobRun> {
         let mut run = JobRun::default();
         let batch_size = batch_size.max(1);
         let started = Instant::now();
@@ -804,16 +810,17 @@ impl Knowledge {
             if round > 0 && budget.is_some_and(|b| started.elapsed() >= b) {
                 break;
             }
-            let t = timing::span("knowledge.jobs_claim");
-            let jobs = self
-                .ledger
-                .claim_jobs(corpus, self.clock.now(), batch_size)
-                .await?;
-            drop(t.items(jobs.len()));
+            let mut lane = Lane::Interactive;
+            let mut jobs = self.claim(corpus, lane, batch_size).await?;
+            if jobs.is_empty() {
+                lane = Lane::Bulk;
+                jobs = self.claim(corpus, lane, batch_size).await?;
+            }
             if jobs.is_empty() {
                 break;
             }
-            self.run_batch(corpus, jobs, None, pause, &mut run).await?;
+            let batch = self.run_batch(corpus, jobs, None, Duration::ZERO, &mut run);
+            lane.scope(batch).await?;
         }
         Ok(run)
     }
@@ -864,7 +871,7 @@ impl Knowledge {
                 })
                 .items(1);
                 let r = match job.kind {
-                    JobKind::Extract => self.extract_episode(corpus, &job.target).await,
+                    JobKind::Extract => self.extract_episode(corpus, &job.target, job.lane).await,
                     _ => self.unproject(&job.target).await,
                 };
                 (job, Some(r.map_err(|e| (e.to_string(), retryable(&e)))))
@@ -950,30 +957,55 @@ impl Knowledge {
         Some(index.probe().await.map_err(KnowledgeError::from))
     }
 
-    pub async fn run_due_jobs(&self, max_corpora: usize, max_rounds: usize) -> Result<JobRun> {
+    pub async fn run_due_jobs(&self, max_batches: usize) -> Result<JobRun> {
         let now = self.clock.now();
         self.ledger
             .sweep_vectors(now - chrono::Duration::seconds(VECTOR_GRACE_SECONDS))
             .await?;
-        let mut total = JobRun {
+        let mut run = JobRun {
             pruned: self.prune_jobs(now).await?,
             ..JobRun::default()
         };
-        for corpus in self.ledger.due_corpora(now, max_corpora).await? {
-            let run = self
-                .run_rounds(
-                    &corpus,
-                    max_rounds,
-                    BACKGROUND_JOB_BATCH,
-                    None,
-                    self.job_pause,
-                )
-                .await?;
-            total.succeeded += run.succeeded;
-            total.retried += run.retried;
-            total.failed += run.failed;
+        for _ in 0..max_batches {
+            let mut worker = self.worker.lock().await;
+            let interactive = self.next_due(&worker, Lane::Interactive).await?;
+            let bulk = self.next_due(&worker, Lane::Bulk).await?;
+            let Some(lane) = worker.turns.next(interactive.is_some(), bulk.is_some()) else {
+                break;
+            };
+            worker.turns.took(lane, bulk.is_some());
+            let (next, size) = match lane {
+                Lane::Interactive => (interactive, BACKGROUND_JOB_BATCH),
+                Lane::Bulk => (bulk, BULK_JOB_BATCH),
+            };
+            let corpus = next.unwrap_or_default();
+            worker.last[lane as usize].clone_from(&corpus);
+            let jobs = self.claim(&corpus, lane, size).await?;
+            drop(worker);
+            let batch = self.run_batch(&corpus, jobs, None, self.job_pause, &mut run);
+            lane.scope(batch).await?;
         }
-        Ok(total)
+        Ok(run)
+    }
+
+    async fn next_due(&self, worker: &Worker, lane: Lane) -> Result<Option<String>> {
+        let now = self.clock.now();
+        let last = worker.last[lane as usize].as_str();
+        let next = self.ledger.next_due_corpus(lane, last, now).await?;
+        if next.is_some() || last.is_empty() {
+            return Ok(next);
+        }
+        self.ledger.next_due_corpus(lane, "", now).await
+    }
+
+    async fn claim(&self, corpus: &str, lane: Lane, limit: usize) -> Result<Vec<Job>> {
+        let t = timing::span("knowledge.jobs_claim");
+        let jobs = self
+            .ledger
+            .claim_jobs(corpus, lane, self.clock.now(), limit)
+            .await?;
+        drop(t.items(jobs.len()));
+        Ok(jobs)
     }
 
     async fn prune_jobs(&self, now: Time) -> Result<usize> {
@@ -1158,7 +1190,7 @@ impl Knowledge {
         Ok(())
     }
 
-    async fn extract_episode(&self, corpus: &str, episode_id: &str) -> Result<()> {
+    async fn extract_episode(&self, corpus: &str, episode_id: &str, lane: Lane) -> Result<()> {
         let Some(ep) = self.ledger.episode(corpus, episode_id).await? else {
             return Ok(());
         };
@@ -1181,7 +1213,7 @@ impl Knowledge {
                 for p in prior {
                     seen.insert(p.id.clone(), p.content_hash.clone());
                 }
-                self.apply_claims_seen(corpus, &sx.evidence_label(), &claims, &seen)
+                self.apply_claims_seen(corpus, &sx.evidence_label(), &claims, &seen, lane)
                     .await?;
             }
             return Ok(());
@@ -1194,7 +1226,7 @@ impl Knowledge {
         }
         for _ in 0..3 {
             let t = timing::span("knowledge.plan_changes").items(claims.len());
-            let change = self.plan_changes(&ep, &claims).await?;
+            let change = self.plan_changes(&ep, &claims).await?.queued_in(lane);
             drop(t);
             if change.is_empty() {
                 return Ok(());
@@ -1237,8 +1269,14 @@ impl Knowledge {
         extractor: &str,
         claims: &[ExternalClaim],
     ) -> Result<usize> {
-        self.apply_claims_seen(corpus, extractor, claims, &HashMap::new())
-            .await
+        self.apply_claims_seen(
+            corpus,
+            extractor,
+            claims,
+            &HashMap::new(),
+            Lane::Interactive,
+        )
+        .await
     }
 
     async fn apply_claims_seen(
@@ -1247,6 +1285,7 @@ impl Knowledge {
         extractor: &str,
         claims: &[ExternalClaim],
         seen: &HashMap<String, String>,
+        lane: Lane,
     ) -> Result<usize> {
         let mut episodes: HashMap<String, Option<Episode>> = HashMap::new();
         let mut changed: BTreeSet<String> = BTreeSet::new();
@@ -1304,7 +1343,7 @@ impl Knowledge {
         for (ep, planned) in &groups {
             let mut done = false;
             for _ in 0..3 {
-                let change = self.plan_planned(ep, planned).await?;
+                let change = self.plan_planned(ep, planned).await?.queued_in(lane);
                 if change.is_empty() {
                     done = true;
                     break;
@@ -1478,6 +1517,7 @@ impl Knowledge {
                     cs.jobs.push(NewJob {
                         kind: JobKind::Project,
                         target: fact_id.clone(),
+                        lane: Lane::Interactive,
                     });
                 }
                 for evidence in evidence {
@@ -1577,6 +1617,7 @@ impl Knowledge {
             cs.jobs.push(NewJob {
                 kind: JobKind::Project,
                 target: fact_id.clone(),
+                lane: Lane::Interactive,
             });
             touched.insert(fact_id, fact.clone());
             cs.new_facts.push(fact);
@@ -2823,6 +2864,7 @@ impl Knowledge {
             .map(|target| NewJob {
                 kind: JobKind::Project,
                 target,
+                lane: Lane::Bulk,
             })
             .collect();
         self.ledger.enqueue(corpus, &jobs, self.clock.now()).await?;

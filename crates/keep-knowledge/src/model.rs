@@ -4,6 +4,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub use keep_providers::Lane;
+
 pub type Time = DateTime<Utc>;
 
 pub fn digest_id(prefix: &str, parts: &[&str]) -> String {
@@ -381,9 +383,41 @@ pub struct JobCounts {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct JobQueue {
+pub struct LaneQueue {
     pub counts: JobCounts,
     pub oldest_due: Option<Time>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JobQueue {
+    lanes: [LaneQueue; 2],
+}
+
+impl JobQueue {
+    pub fn lane(&self, lane: Lane) -> &LaneQueue {
+        &self.lanes[lane as usize]
+    }
+
+    pub fn add(&mut self, lane: Lane, state: JobState, n: i64, due: Option<Time>) {
+        let q = &mut self.lanes[lane as usize];
+        q.counts.add(state, n);
+        if state != JobState::Running {
+            q.oldest_due = [q.oldest_due, due].into_iter().flatten().min();
+        }
+    }
+
+    pub fn total(&self) -> LaneQueue {
+        let mut out = LaneQueue::default();
+        for q in &self.lanes {
+            out.counts.pending += q.counts.pending;
+            out.counts.running += q.counts.running;
+            out.counts.retry_scheduled += q.counts.retry_scheduled;
+            out.counts.succeeded += q.counts.succeeded;
+            out.counts.failed += q.counts.failed;
+            out.oldest_due = [out.oldest_due, q.oldest_due].into_iter().flatten().min();
+        }
+        out
+    }
 }
 
 impl JobCounts {
@@ -414,12 +448,16 @@ pub struct Job {
     pub next_attempt_at: Time,
     pub lease: Option<i64>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub lane: Lane,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NewJob {
     pub kind: JobKind,
     pub target: String,
+    #[serde(default)]
+    pub lane: Lane,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

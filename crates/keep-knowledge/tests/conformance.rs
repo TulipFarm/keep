@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use keep_knowledge::engine::{EpisodeInput, ExternalClaim, SourceInput, day, namespace};
 use keep_knowledge::extract::{Claim, FactExtractor, RuleExtractor};
 use keep_knowledge::model::{
-    Episode, FactStatus, JobCounts, JobKind, JobState, NewJob, TimeBasis, digest_hex,
+    Episode, FactStatus, JobCounts, JobKind, JobState, Lane, NewJob, TimeBasis, digest_hex,
 };
 use keep_knowledge::temporal::ValidMatch;
 use keep_knowledge::{
@@ -146,8 +146,106 @@ async fn suite(label: &str, env: &Env) {
     source_jobs_stay_in_their_source(env).await;
     eprintln!("[{label}] source jobs stop at the deadline");
     source_jobs_stop_at_the_deadline(env).await;
+    eprintln!("[{label}] bulk jobs wait their turn");
+    bulk_jobs_wait_their_turn(env).await;
     eprintln!("[{label}] finished jobs are pruned oldest first");
     finished_jobs_are_pruned_oldest_first(env).await;
+}
+
+struct LaneProbe {
+    inner: HashEmbedder,
+    seen: std::sync::Mutex<Vec<Lane>>,
+}
+
+#[async_trait]
+impl Embedder for LaneProbe {
+    fn descriptor(&self) -> &keep_providers::ProviderDescriptor {
+        self.inner.descriptor()
+    }
+    fn dimensions(&self) -> usize {
+        self.inner.dimensions()
+    }
+    async fn embed(&self, texts: &[String]) -> Result<EmbedResponse, ProviderError> {
+        self.seen.lock().unwrap().push(Lane::current());
+        self.inner.embed(texts).await
+    }
+}
+
+async fn bulk_jobs_wait_their_turn(env: &Env) {
+    let probe = Arc::new(LaneProbe {
+        inner: HashEmbedder::new(256),
+        seen: Default::default(),
+    });
+    let k = env
+        .k
+        .sharing_storage(env.clock.clone())
+        .with_embedder(probe.clone());
+    env.clock.set(day(2024, 9, 1));
+    k.run_due_jobs(1000).await.unwrap();
+    let corpora = ["lanes-a", "lanes-b", "lanes-c"];
+    let text = |n: usize| format!("Mira Sato leads Project Heron{n}.");
+    for c in corpora {
+        let docs = (0..20)
+            .map(|n| turn(&format!("{c}-{n}"), day(2024, 9, 1), &text(n)))
+            .collect();
+        let import = source("import", "team", "docs", "Import");
+        k.ingest_in(Lane::Bulk, c, import, docs, false)
+            .await
+            .unwrap();
+    }
+    let c = corpora[2];
+    let note = vec![turn(
+        "note",
+        day(2024, 9, 1),
+        "Ravi Rao leads Project Teal.",
+    )];
+    k.ingest(c, source("note", "team", "chats", "Note"), note)
+        .await
+        .unwrap();
+
+    let queue = k.ledger().job_queue(k.now()).await.unwrap();
+    assert_eq!(queue.lane(Lane::Interactive).counts.pending, 2);
+    assert_eq!(queue.lane(Lane::Bulk).counts.pending, 120);
+    assert!(queue.lane(Lane::Bulk).oldest_due.is_some());
+
+    probe.seen.lock().unwrap().clear();
+    k.run_due_jobs(2).await.unwrap();
+    let left = |jobs: Vec<keep_knowledge::model::Job>, lane: Lane| {
+        jobs.iter()
+            .filter(|j| j.lane == lane && j.state == JobState::Pending)
+            .count()
+    };
+    let jobs = k.ledger().jobs(c).await.unwrap();
+    assert_eq!(left(jobs.clone(), Lane::Interactive), 0, "{jobs:?}");
+    assert_eq!(left(jobs, Lane::Bulk), 40, "bulk jobs waited");
+    assert!(
+        probe
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|l| *l == Lane::Interactive)
+    );
+
+    probe.seen.lock().unwrap().clear();
+    k.run_due_jobs(3).await.unwrap();
+    for c in corpora {
+        let jobs = k.ledger().jobs(c).await.unwrap();
+        let ran = jobs
+            .iter()
+            .filter(|j| j.lane == Lane::Bulk && j.state == JobState::Succeeded)
+            .count();
+        assert_eq!(ran, 8, "each corpus gets the same share");
+    }
+    assert!(probe.seen.lock().unwrap().iter().all(|l| *l == Lane::Bulk));
+    k.run_due_jobs(1000).await.unwrap();
+    for c in corpora {
+        let jobs = k.ledger().jobs(c).await.unwrap();
+        assert!(jobs.iter().all(|j| j.state == JobState::Succeeded));
+        let made = jobs.iter().skip(40).filter(|j| j.lane == Lane::Bulk);
+        assert!(made.count() > 0, "facts keep the lane of their import");
+        k.delete_corpus(c).await.unwrap();
+    }
 }
 
 async fn finished_jobs_are_pruned_oldest_first(env: &Env) {
@@ -158,13 +256,18 @@ async fn finished_jobs_are_pruned_oldest_first(env: &Env) {
         .map(|n| NewJob {
             kind: JobKind::Project,
             target: format!("point-{n}"),
+            lane: Lane::Interactive,
         })
         .collect();
     ledger.enqueue(c, &jobs, t0).await.unwrap();
     let mut done = Vec::new();
     for hours in 0..3 {
         let at = t0 + chrono::Duration::hours(hours);
-        let job = ledger.claim_jobs(c, at, 1).await.unwrap().remove(0);
+        let job = ledger
+            .claim_jobs(c, Lane::Interactive, at, 1)
+            .await
+            .unwrap()
+            .remove(0);
         assert!(ledger.complete_job(&job, at).await.unwrap());
         done.push(job.id);
     }
@@ -328,7 +431,7 @@ async fn retried_document_reuses_vectors(env: &Env) {
     k.run_jobs(c, 10).await.unwrap();
     assert_eq!(embedder.texts(), embedded + 1, "only the edited chunk");
     env.clock.advance(chrono::Duration::hours(2));
-    k.run_due_jobs(100, 10).await.unwrap();
+    k.run_due_jobs(1000).await.unwrap();
     let reverted = k.ingest_revision(c, src, first).await.unwrap();
     assert!(reverted.replaced);
     k.run_jobs(c, 10).await.unwrap();
@@ -1256,10 +1359,12 @@ async fn forget_partition(env: &Env) {
     let failed = NewJob {
         kind: JobKind::Project,
         target: "gone".into(),
+        lane: Lane::Interactive,
     };
     let unproject = NewJob {
         kind: JobKind::Unproject,
         target: format!("{}\u{1f}gone", namespace(c, "team")),
+        lane: Lane::Bulk,
     };
     ledger
         .enqueue(c, &[failed, unproject], day(2024, 5, 1))
@@ -2081,6 +2186,23 @@ impl FactExtractor for Flaky {
     }
 }
 
+async fn due_corpora(k: &Knowledge) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    while let Some(c) = k
+        .ledger()
+        .next_due_corpus(
+            Lane::Interactive,
+            out.last().map_or("", String::as_str),
+            k.now(),
+        )
+        .await
+        .unwrap()
+    {
+        out.push(c);
+    }
+    out
+}
+
 async fn job_retries(env: Env) {
     let k = env.k.with_extractor(Arc::new(Flaky));
     let c = "jobs";
@@ -2099,9 +2221,8 @@ async fn job_retries(env: Env) {
         0,
         "job counts are scoped to the partition"
     );
-    let due = k.ledger().due_corpora(k.now(), 100).await.unwrap();
-    assert!(due.iter().any(|d| d == c), "{due:?}");
-    let before = k.ledger().job_queue(k.now()).await.unwrap();
+    assert!(due_corpora(&k).await.contains(&c.to_string()));
+    let before = k.ledger().job_queue(k.now()).await.unwrap().total();
     assert!(before.counts.pending >= queued.pending, "{before:?}");
     assert!(
         before.oldest_due.is_some_and(|t| t <= k.now()),
@@ -2109,7 +2230,7 @@ async fn job_retries(env: Env) {
     );
     let first = k.run_jobs(c, 10).await.unwrap();
     assert_eq!(first.retried, 1, "{first:?}");
-    let after = k.ledger().job_queue(k.now()).await.unwrap();
+    let after = k.ledger().job_queue(k.now()).await.unwrap().total();
     assert_eq!(
         after.counts.pending,
         before.counts.pending - queued.pending,
@@ -2131,20 +2252,14 @@ async fn job_retries(env: Env) {
             ..waiting
         }
     );
-    assert!(
-        !k.ledger()
-            .due_corpora(k.now(), 100)
-            .await
-            .unwrap()
-            .contains(&c.to_string())
-    );
+    assert!(!due_corpora(&k).await.contains(&c.to_string()));
     assert_eq!(k.run_jobs(c, 10).await.unwrap().retried, 0);
     env.clock.advance(chrono::Duration::minutes(5));
-    assert_eq!(k.run_due_jobs(100, 10).await.unwrap().retried, 1);
+    assert_eq!(k.run_due_jobs(1000).await.unwrap().retried, 1);
     env.clock.advance(chrono::Duration::minutes(5));
     let last = k.run_jobs(c, 10).await.unwrap();
     assert_eq!(last.failed, 1, "{last:?}");
-    let left = k.ledger().job_queue(k.now()).await.unwrap();
+    let left = k.ledger().job_queue(k.now()).await.unwrap().total();
     assert_eq!(left.counts.failed, before.counts.failed + 1, "{left:?}");
     let done = k.job_counts(c, "team").await.unwrap();
     assert_eq!((done.failed, done.outstanding()), (1, 0), "{done:?}");
@@ -2172,7 +2287,7 @@ async fn job_retries(env: Env) {
     assert!(res.hits.iter().all(|h| matches!(h.item, ItemRef::Chunk(_))));
 
     env.clock.advance(chrono::Duration::days(8));
-    assert!(k.run_due_jobs(100, 10).await.unwrap().pruned >= 1);
+    assert!(k.run_due_jobs(1000).await.unwrap().pruned >= 1);
     let left = k.ledger().jobs(c).await.unwrap();
     assert!(
         left.iter().all(|j| j.state == JobState::Failed) && left.len() == 1,
@@ -2181,7 +2296,7 @@ async fn job_retries(env: Env) {
     let kept = k.job_counts(c, "team").await.unwrap();
     assert_eq!((kept.succeeded, kept.failed), (0, 1), "{kept:?}");
     env.clock.advance(chrono::Duration::days(23));
-    assert_eq!(k.run_due_jobs(100, 10).await.unwrap().pruned, 1);
+    assert_eq!(k.run_due_jobs(1000).await.unwrap().pruned, 1);
     assert!(k.ledger().jobs(c).await.unwrap().is_empty());
     k.delete_corpus(c).await.unwrap();
 }
@@ -2556,7 +2671,7 @@ async fn postgres_probe_answers_while_the_ledger_is_busy() {
                 .query(
                     "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()
                        AND indexname IN ('knowledge_chunks_episode', 'knowledge_evidence_episode',
-                         'knowledge_jobs_open_due', 'knowledge_jobs_finished')
+                         'knowledge_jobs_lane', 'knowledge_jobs_finished')
                      ORDER BY indexname",
                     &[],
                 )
@@ -2571,7 +2686,7 @@ async fn postgres_probe_answers_while_the_ledger_is_busy() {
                     "knowledge_chunks_episode",
                     "knowledge_evidence_episode",
                     "knowledge_jobs_finished",
-                    "knowledge_jobs_open_due"
+                    "knowledge_jobs_lane"
                 ]
             );
 

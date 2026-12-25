@@ -15,7 +15,7 @@ use crate::ledger::{
 use crate::memory_ledger::{LEASE_SECONDS, splice_versions};
 use crate::model::{
     Chunk, Entity, Episode, ErasureEntry, Evidence, Fact, FactStatus, FactVersion, Job, JobCounts,
-    JobKind, JobQueue, JobState, NewJob, Source, SourceKind, Time, TimeBasis, digest_hex,
+    JobKind, JobQueue, JobState, Lane, NewJob, Source, SourceKind, Time, TimeBasis, digest_hex,
 };
 
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -40,19 +40,24 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../migrations/knowledge_0005_job_indexes.sql"),
     ),
     (ORPHAN_FACTS, ""),
+    (
+        "knowledge_0007_job_lanes",
+        include_str!("../migrations/knowledge_0007_job_lanes.sql"),
+    ),
 ];
 
 const ORPHAN_FACTS: &str = "knowledge_0006_orphan_facts";
 
-const DUE_CORPORA: &str = "SELECT DISTINCT corpus FROM knowledge_jobs
-     WHERE state IN ('pending', 'retry_scheduled', 'running') AND next_attempt_at <= $1
-     ORDER BY corpus LIMIT $2";
+const NEXT_DUE_CORPUS: &str = "SELECT corpus FROM knowledge_jobs
+     WHERE state IN ('pending', 'retry_scheduled', 'running')
+       AND lane = $1 AND corpus > $2 AND next_attempt_at <= $3
+     ORDER BY corpus LIMIT 1";
 
-const JOB_QUEUE: &str = "SELECT state, count(*) AS n,
+const JOB_QUEUE: &str = "SELECT lane, state, count(*) AS n,
        min(next_attempt_at) FILTER (WHERE next_attempt_at <= $1) AS due
-     FROM knowledge_jobs WHERE state IN ('pending', 'retry_scheduled', 'running') GROUP BY state
+     FROM knowledge_jobs WHERE state IN ('pending', 'retry_scheduled', 'running') GROUP BY lane, state
      UNION ALL
-     SELECT 'failed', count(*), NULL FROM knowledge_jobs WHERE state = 'failed'";
+     SELECT lane, 'failed', count(*), NULL FROM knowledge_jobs WHERE state = 'failed' GROUP BY lane";
 
 const PRUNE_SUCCEEDED: &str = "DELETE FROM knowledge_jobs WHERE id = ANY(ARRAY(
        SELECT id FROM knowledge_jobs WHERE state = 'succeeded' AND next_attempt_at < $1
@@ -234,6 +239,7 @@ fn job_row(r: &Row) -> Job {
         next_attempt_at: r.get("next_attempt_at"),
         lease: r.get("lease"),
         last_error: r.get("last_error"),
+        lane: Lane::parse(r.get("lane")),
     }
 }
 
@@ -355,12 +361,21 @@ async fn enqueue_tx<C: GenericClient>(
     }
     let kinds: Vec<&str> = jobs.iter().map(|j| j.kind.as_str()).collect();
     let targets: Vec<&str> = jobs.iter().map(|j| j.target.as_str()).collect();
+    let lanes: Vec<&str> = jobs.iter().map(|j| j.lane.as_str()).collect();
     c.execute(
-        "INSERT INTO knowledge_jobs (corpus, kind, target, state, attempts, max_attempts, next_attempt_at)
-         SELECT $1, j.kind, j.target, 'pending', 0, $4, $5
-         FROM unnest($2::text[], $3::text[]) WITH ORDINALITY AS j(kind, target, n)
+        "INSERT INTO knowledge_jobs (corpus, kind, target, state, attempts, max_attempts, next_attempt_at, lane)
+         SELECT $1, j.kind, j.target, 'pending', 0, $4, $5, j.lane
+         FROM unnest($2::text[], $3::text[], $6::text[])
+           WITH ORDINALITY AS j(kind, target, lane, n)
          ORDER BY j.n",
-        &[&corpus, &kinds, &targets, &MAX_JOB_ATTEMPTS, &now],
+        &[
+            &corpus,
+            &kinds,
+            &targets,
+            &MAX_JOB_ATTEMPTS,
+            &now,
+            &lanes,
+        ],
     )
     .await
     .map_err(db)?;
@@ -611,10 +626,12 @@ impl PgLedger {
             .map(|e| NewJob {
                 kind: JobKind::Extract,
                 target: e.id.clone(),
+                lane: batch.lane,
             })
             .chain(chs.iter().map(|c| NewJob {
                 kind: JobKind::Project,
                 target: c.id.clone(),
+                lane: batch.lane,
             }))
             .collect();
         report.jobs_enqueued = jobs.len();
@@ -1145,7 +1162,13 @@ impl Ledger for PgLedger {
         enqueue_tx(&*c, corpus, jobs, now).await
     }
 
-    async fn claim_jobs(&self, corpus: &str, now: Time, limit: usize) -> Result<Vec<Job>> {
+    async fn claim_jobs(
+        &self,
+        corpus: &str,
+        lane: Lane,
+        now: Time,
+        limit: usize,
+    ) -> Result<Vec<Job>> {
         let c = self.client().await?;
         let lease_until = now + chrono::Duration::seconds(LEASE_SECONDS);
         let mut jobs: Vec<Job> = c
@@ -1154,12 +1177,13 @@ impl Ledger for PgLedger {
                         lease = nextval('knowledge_job_lease_seq'), next_attempt_at = $3
                  WHERE id IN (
                    SELECT id FROM knowledge_jobs
-                   WHERE corpus = $1 AND state IN ('pending', 'retry_scheduled', 'running')
+                   WHERE lane = $5 AND corpus = $1
+                     AND state IN ('pending', 'retry_scheduled', 'running')
                      AND next_attempt_at <= $2
                    ORDER BY id LIMIT $4
                    FOR UPDATE SKIP LOCKED)
                  RETURNING *",
-                &[&corpus, &now, &lease_until, &(limit as i64)],
+                &[&corpus, &now, &lease_until, &(limit as i64), &lane.as_str()],
             )
             .await
             .map_err(db)?
@@ -1351,7 +1375,9 @@ impl Ledger for PgLedger {
             Some(c) if !c.is_closed() => c,
             _ => open(&self.url).await?,
         };
-        let answered = c.query(DUE_CORPORA, &[&now, &1i64]).await;
+        let answered = c
+            .query(NEXT_DUE_CORPUS, &[&Lane::Interactive.as_str(), &"", &now])
+            .await;
         *slot = Some(c);
         answered.map(|_| ()).map_err(db)
     }
@@ -1360,15 +1386,12 @@ impl Ledger for PgLedger {
         let c = self.client().await?;
         let mut queue = JobQueue::default();
         for r in c.query(JOB_QUEUE, &[&now]).await.map_err(db)? {
-            let state = JobState::parse(r.get("state"));
-            queue.counts.add(state, r.get("n"));
-            let due: Option<Time> = r.get("due");
-            if state != JobState::Running {
-                queue.oldest_due = match (queue.oldest_due, due) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                };
-            }
+            queue.add(
+                Lane::parse(r.get("lane")),
+                JobState::parse(r.get("state")),
+                r.get("n"),
+                r.get("due"),
+            );
         }
         Ok(queue)
     }
@@ -1405,14 +1428,13 @@ impl Ledger for PgLedger {
         Ok(n as usize)
     }
 
-    async fn due_corpora(&self, now: Time, limit: usize) -> Result<Vec<String>> {
+    async fn next_due_corpus(&self, lane: Lane, after: &str, now: Time) -> Result<Option<String>> {
         let c = self.client().await?;
-        Ok(c.query(DUE_CORPORA, &[&now, &(limit as i64)])
+        let row = c
+            .query_opt(NEXT_DUE_CORPUS, &[&lane.as_str(), &after, &now])
             .await
-            .map_err(db)?
-            .iter()
-            .map(|r| r.get(0))
-            .collect())
+            .map_err(db)?;
+        Ok(row.map(|r| r.get(0)))
     }
 
     async fn jobs(&self, corpus: &str) -> Result<Vec<Job>> {
@@ -1861,14 +1883,18 @@ async fn erase_orphan_facts(tx: &Transaction<'_>) -> Result<()> {
         let dead = delete_unsupported_facts(tx, corpus, &ids).await?;
         splice_dead(tx, corpus, &dead).await?;
         sweep_entities(tx, corpus).await?;
-        let jobs: Vec<NewJob> = dead
+        let targets: Vec<String> = dead
             .iter()
-            .map(|id| NewJob {
-                kind: JobKind::Unproject,
-                target: format!("{}\u{1f}{id}", namespace(corpus, &facts[id])),
-            })
+            .map(|id| format!("{}\u{1f}{id}", namespace(corpus, &facts[id])))
             .collect();
-        enqueue_tx(tx, corpus, &jobs, now).await?;
+        tx.execute(
+            "INSERT INTO knowledge_jobs
+               (corpus, kind, target, state, attempts, max_attempts, next_attempt_at)
+             SELECT $1, 'unproject', target, 'pending', 0, $3, $4 FROM unnest($2::text[]) AS target",
+            &[&corpus, &targets, &MAX_JOB_ATTEMPTS, &now],
+        )
+        .await
+        .map_err(db)?;
         let partitions: BTreeSet<&String> = dead.iter().map(|id| &facts[id]).collect();
         for partition in partitions {
             bump(tx, corpus, partition).await?;

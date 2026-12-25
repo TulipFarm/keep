@@ -267,8 +267,13 @@ over a small or shared host:
   stay queued. The response reports them (see
   [Sources for a host application](#sources-for-a-host-application)).
 - **A throttled worker.** Every 5 seconds a background worker runs queued
-  jobs for every scope, in batches of 16, sleeping `KEEP_JOB_PAUSE_MS`
-  between groups so requests get the CPU first.
+  jobs, one batch per user in turn, sleeping `KEEP_JOB_PAUSE_MS` between
+  groups so requests get the CPU first. Batches hold 16 interactive jobs or
+  8 bulk jobs.
+- **Interactive work first.** While interactive and bulk jobs both wait, the
+  worker gives bulk every fifth batch, so an import never holds up new work
+  and still finishes. The local model follows the same rule for each text, so
+  a search waits behind one or two texts of an import, not a whole batch. See [Large imports](#sources-for-a-host-application).
 
 For a container that should use at most about one core, set
 `KEEP_ONNX_SESSIONS=1`, `KEEP_ONNX_THREADS=1`, `KEEP_ONNX_SPIN=0`,
@@ -389,8 +394,8 @@ SIGTERM both send what is left before the server exits.
 | `keep_http_responses_total` | `keep.http.responses` | `status` | Every HTTP response on the API address, including rejected ones |
 | `keep_phase_duration_seconds` | `keep.phase.duration` | `phase` | Histogram of internal phases, such as `knowledge.embed` |
 | `keep_phase_items_total` | `keep.phase.items` | `phase` | Items each phase handled |
-| `keep_jobs` | `keep.jobs` | `state` | Knowledge jobs: `pending`, `running`, `retry_scheduled` or `failed` |
-| `keep_job_oldest_due_age_seconds` | `keep.job.oldest_due.age` | | How long the oldest due job has waited |
+| `keep_jobs` | `keep.jobs` | `lane`, `state` | Knowledge jobs by lane (`interactive` or `bulk`) and state: `pending`, `running`, `retry_scheduled` or `failed` |
+| `keep_job_oldest_due_age_seconds` | `keep.job.oldest_due.age` | `lane` | How long the oldest due job of each lane has waited |
 | `keep_model_call_duration_seconds` | `keep.model.call.duration` | `outcome` | Histogram of model calls, including the wait for a free slot |
 | `keep_model_tokens_total` | `keep.model.tokens` | `direction` | `input` and `output` tokens |
 
@@ -540,6 +545,14 @@ send only the batches not yet stored, without `replace`. Retrying the first
 batch with `replace` drops every episode not in it until the later batches
 are sent again.
 
+**Large imports.** Pass `"priority": "bulk"` when loading many sources that
+nobody is waiting for, such as a first sync. The call answers once the text
+is stored, with `enrichment.state` `pending` and no job counts. Word search
+finds the text at once; its vectors and facts follow when the worker reaches
+them. Searches and `interactive` ingests (the default) go first. Ingesting
+the same `source_id` again without `priority` runs that source's waiting jobs
+in the call. `knowledge_rebuild_projection` also queues its work as bulk.
+
 **Enrichment.** The response's `jobs` counts this call's job run:
 `succeeded`, `retried`, `failed` and `deferred`, the jobs handed back
 unstarted at the deadline. `enrichment.state` is `complete`, `pending`
@@ -594,7 +607,7 @@ Keep never reports success for work it has not done.
   `failed` (jobs gave up after 3 attempts; `knowledge_rebuild_projection`
   redoes them) or `unknown` (the job counts could not be read).
 - `keep serve` and `keep mcp` run a background worker every 5 seconds that
-  retries due jobs for every user. It logs only when its state changes.
+  runs due jobs for every user, interactive jobs before bulk ones. It logs only when its state changes.
   It also deletes finished jobs older than
   `KEEP_SUCCEEDED_JOB_RETENTION_DAYS` (7) or, for failed ones,
   `KEEP_FAILED_JOB_RETENTION_DAYS` (30), up to 20,000 of each per run, so
