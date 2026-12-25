@@ -18,6 +18,7 @@ use crate::operation::{
     DocumentError, DocumentResult, DocumentState, OperationCounts, OperationPage, OperationRef,
     PageRequest, Recorded, writable,
 };
+use crate::summary::{StoredSummary, SummaryClaim, SummarySaved, content_digest};
 
 pub const LEASE_SECONDS: i64 = 300;
 
@@ -44,6 +45,8 @@ struct State {
     vectors: BTreeMap<Key, Kept>,
     operations: BTreeMap<Key, Operation>,
     next_document: i64,
+    summaries: BTreeMap<Key, StoredSummary>,
+    summary_queue: BTreeMap<Key, (Time, i32)>,
 }
 
 struct Operation {
@@ -144,6 +147,10 @@ impl State {
     ) -> PurgeReport {
         let s = self;
         let source_id = src.id.as_str();
+        if only.is_none() {
+            s.summaries.remove(&key(corpus, source_id));
+            s.summary_queue.remove(&key(corpus, source_id));
+        }
         let mut report = PurgeReport {
             partition: src.partition.clone(),
             ..Default::default()
@@ -420,6 +427,12 @@ impl Ledger for MemoryLedger {
         s.enqueue(corpus, &jobs, batch.now);
         if report.source_created || report.replaced || report.episodes_added > 0 {
             s.bump(corpus, &src.partition);
+        }
+        if report.changed_episodes() {
+            s.summaries.remove(&key(corpus, &src.id));
+            if let Some(due) = batch.summary_due {
+                s.summary_queue.insert(key(corpus, &src.id), (due, 0));
+            }
         }
         if let Some(operation) = &batch.operation {
             let result = DocumentResult::of(&src.id, &report);
@@ -1324,6 +1337,84 @@ impl Ledger for MemoryLedger {
         Ok(old.len())
     }
 
+    async fn summary(&self, corpus: &str, source_id: &str) -> Result<Option<StoredSummary>> {
+        Ok(self.lock().summaries.get(&key(corpus, source_id)).cloned())
+    }
+
+    async fn save_summary(
+        &self,
+        corpus: &str,
+        source_id: &str,
+        summary: &StoredSummary,
+    ) -> Result<SummarySaved> {
+        let mut s = self.lock();
+        let k = key(corpus, source_id);
+        if !s.sources.contains_key(&k) {
+            return Ok(SummarySaved::SourceMissing);
+        }
+        let held: Vec<Episode> = s
+            .episodes
+            .values()
+            .filter(|e| e.corpus == corpus && e.source_id == source_id)
+            .cloned()
+            .collect();
+        if content_digest(&held) != summary.digest {
+            return Ok(SummarySaved::Changed);
+        }
+        s.summaries.insert(k, summary.clone());
+        Ok(SummarySaved::Saved)
+    }
+
+    async fn claim_summary(
+        &self,
+        now: Time,
+        lease: chrono::Duration,
+    ) -> Result<Option<SummaryClaim>> {
+        let mut s = self.lock();
+        let next = s
+            .summary_queue
+            .iter_mut()
+            .filter(|(_, (due, _))| *due <= now)
+            .min_by_key(|(_, (due, _))| *due);
+        Ok(next.map(|((corpus, source_id), (due, attempts))| {
+            *due = now + lease;
+            SummaryClaim {
+                corpus: corpus.clone(),
+                source_id: source_id.clone(),
+                due_at: *due,
+                attempts: *attempts,
+            }
+        }))
+    }
+
+    async fn postpone_summary(
+        &self,
+        claim: &SummaryClaim,
+        until: Time,
+        attempts: i32,
+    ) -> Result<()> {
+        let mut s = self.lock();
+        let held = s
+            .summary_queue
+            .get_mut(&key(&claim.corpus, &claim.source_id));
+        if let Some(held) = held.filter(|(due, _)| *due == claim.due_at) {
+            *held = (until, attempts);
+        }
+        Ok(())
+    }
+
+    async fn finish_summary(&self, claim: &SummaryClaim) -> Result<()> {
+        let mut s = self.lock();
+        let k = key(&claim.corpus, &claim.source_id);
+        if s.summary_queue
+            .get(&k)
+            .is_some_and(|(due, _)| *due == claim.due_at)
+        {
+            s.summary_queue.remove(&k);
+        }
+        Ok(())
+    }
+
     async fn erasure_journal(&self) -> Result<Vec<ErasureEntry>> {
         Ok(self.lock().journal.clone())
     }
@@ -1340,6 +1431,8 @@ impl Ledger for MemoryLedger {
         s.index_cache.retain(|k, _| keep(k));
         s.vectors.retain(|k, _| keep(k));
         s.operations.retain(|k, _| keep(k));
+        s.summaries.retain(|k, _| keep(k));
+        s.summary_queue.retain(|k, _| keep(k));
         s.jobs.retain(|j| j.corpus != corpus);
         let parts: Vec<String> = s
             .generations

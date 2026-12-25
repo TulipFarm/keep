@@ -267,8 +267,12 @@ is used only if its generation still matches, so after a delete or a
 permission change, the next read rebuilds from current data. A stale index
 cannot reveal a removed source.
 
-Community detection and LLM-written summaries are interfaces only. They are
-disabled by default (`DisabledSummarizer`).
+Community detection and LLM-written summaries of the index are interfaces
+only. They are disabled by default (`DisabledSummarizer`). Summaries of one
+source are separate: the ledger keeps the latest with a digest of the turns
+it was written from (`content_digest`), and deletes it with the first
+change; see
+[ADR 0011](adr/0011-stored-summaries.md).
 
 6. Projection stores each chunk's vector in the ledger, keyed by a digest
    of the embedder (provider, model, revision, dimensions) and the text, and

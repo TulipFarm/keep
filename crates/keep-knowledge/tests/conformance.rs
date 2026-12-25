@@ -6,6 +6,7 @@ use keep_knowledge::extract::{Claim, FactExtractor, RuleExtractor};
 use keep_knowledge::model::{
     Episode, FactStatus, JobCounts, JobKind, JobState, Lane, NewJob, TimeBasis, digest_hex,
 };
+use keep_knowledge::summary::{StoredSummary, SummarySaved, content_digest};
 use keep_knowledge::temporal::ValidMatch;
 use keep_knowledge::{
     Access, AsOf, EvidenceAllowance, Fetched, IndexRequest, ItemRef, Knowledge, KnowledgeConfig,
@@ -150,6 +151,82 @@ async fn suite(label: &str, env: &Env) {
     bulk_jobs_wait_their_turn(env).await;
     eprintln!("[{label}] finished jobs are pruned oldest first");
     finished_jobs_are_pruned_oldest_first(env).await;
+    eprintln!("[{label}] summaries wait for quiet and are claimed once");
+    summaries_wait_for_quiet_and_are_claimed_once(env).await;
+}
+
+async fn summaries_wait_for_quiet_and_are_claimed_once(env: &Env) {
+    let c = "summary_queue";
+    let quiet = chrono::Duration::minutes(10);
+    let lease = chrono::Duration::minutes(5);
+    let k = env
+        .k
+        .sharing_storage(env.clock.clone())
+        .with_summaries_after(quiet);
+    let ledger = k.ledger();
+    let start = env.k.now();
+    let at = |minutes: i64| start + chrono::Duration::minutes(minutes);
+    let say = async |id: &str, text: &str| {
+        let from = source("standup", "team", "talks", "Standup");
+        k.ingest(c, from, vec![turn(id, day(2024, 1, 1), text)])
+            .await
+            .unwrap();
+    };
+    let summary = |text: &str, digest: String| StoredSummary {
+        text: text.into(),
+        model: "stub".into(),
+        prompt_version: "v1".into(),
+        digest,
+        created_at: start,
+    };
+    let digest = async || content_digest(&ledger.source_episodes(c, "standup").await.unwrap());
+
+    say("s1", "Lena leads Zephyr.").await;
+    env.clock.set(at(6));
+    say("s2", "Priya joined.").await;
+    say("s2", "Priya joined.").await;
+    assert_eq!(ledger.claim_summary(at(15), lease).await.unwrap(), None);
+    let crashed = ledger.claim_summary(at(16), lease).await.unwrap().unwrap();
+    assert_eq!((crashed.corpus.as_str(), crashed.attempts), (c, 0));
+    assert_eq!(crashed.source_id, "standup");
+    assert_eq!(ledger.claim_summary(at(20), lease).await.unwrap(), None);
+    let held = ledger.claim_summary(at(21), lease).await.unwrap().unwrap();
+
+    ledger.finish_summary(&crashed).await.unwrap();
+    ledger.postpone_summary(&held, at(30), 1).await.unwrap();
+    assert_eq!(ledger.claim_summary(at(29), lease).await.unwrap(), None);
+    let retried = ledger.claim_summary(at(30), lease).await.unwrap().unwrap();
+    assert_eq!(retried.attempts, 1);
+
+    let old = digest().await;
+    env.clock.set(at(31));
+    say("s3", "Tomas left.").await;
+    let outdated = summary("Lena and Priya.", old);
+    let saved = ledger.save_summary(c, "standup", &outdated).await.unwrap();
+    assert_eq!(saved, SummarySaved::Changed);
+    assert_eq!(ledger.summary(c, "standup").await.unwrap(), None);
+    ledger.finish_summary(&retried).await.unwrap();
+    ledger.postpone_summary(&retried, at(32), 5).await.unwrap();
+    assert_eq!(ledger.claim_summary(at(40), lease).await.unwrap(), None);
+    let last = ledger.claim_summary(at(41), lease).await.unwrap().unwrap();
+    assert_eq!(last.attempts, 0);
+
+    let current = summary("Lena, Priya and Tomas.", digest().await);
+    let saved = ledger.save_summary(c, "standup", &current).await.unwrap();
+    assert_eq!(saved, SummarySaved::Saved);
+    ledger.finish_summary(&last).await.unwrap();
+    assert_eq!(ledger.claim_summary(at(900), lease).await.unwrap(), None);
+    assert_eq!(ledger.summary(c, "standup").await.unwrap(), Some(current));
+    assert_eq!(ledger.summary("elsewhere", "standup").await.unwrap(), None);
+
+    say("s4", "Lena is away.").await;
+    assert_eq!(ledger.summary(c, "standup").await.unwrap(), None);
+    let late = summary("Lena is away.", digest().await);
+    k.forget_source(c, "standup").await.unwrap().unwrap();
+    let saved = ledger.save_summary(c, "standup", &late).await.unwrap();
+    assert_eq!(saved, SummarySaved::SourceMissing);
+    assert_eq!(ledger.claim_summary(at(900), lease).await.unwrap(), None);
+    env.clock.set(start);
 }
 
 struct LaneProbe {

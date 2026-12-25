@@ -8,6 +8,7 @@ use crate::model::{
     JobState, Lane, NewJob, Source, Time,
 };
 use crate::operation::{DocumentResult, OperationPage, OperationRef, PageRequest, Recorded};
+use crate::summary::{StoredSummary, SummaryClaim, SummarySaved};
 
 #[derive(Debug, thiserror::Error)]
 pub enum KnowledgeError {
@@ -40,6 +41,7 @@ pub struct IngestBatch {
     pub replace: bool,
     pub lane: Lane,
     pub operation: Option<OperationRef>,
+    pub summary_due: Option<Time>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +59,12 @@ pub struct IngestReport {
     pub purged: Option<PurgeReport>,
     #[serde(skip)]
     pub document: Option<DocumentResult>,
+}
+
+impl IngestReport {
+    pub(crate) fn changed_episodes(&self) -> bool {
+        self.episodes_added > 0 || self.episodes_removed > 0
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -389,6 +397,26 @@ pub trait Ledger: Send + Sync {
     ) -> Result<Option<OperationPage>>;
     async fn drop_operations(&self, corpus: &str, partition: Option<&str>) -> Result<()>;
     async fn prune_operations(&self, before: Time, limit: usize) -> Result<usize>;
+
+    async fn summary(&self, corpus: &str, source_id: &str) -> Result<Option<StoredSummary>>;
+    async fn save_summary(
+        &self,
+        corpus: &str,
+        source_id: &str,
+        summary: &StoredSummary,
+    ) -> Result<SummarySaved>;
+    async fn claim_summary(
+        &self,
+        now: Time,
+        lease: chrono::Duration,
+    ) -> Result<Option<SummaryClaim>>;
+    async fn postpone_summary(
+        &self,
+        claim: &SummaryClaim,
+        until: Time,
+        attempts: i32,
+    ) -> Result<()>;
+    async fn finish_summary(&self, claim: &SummaryClaim) -> Result<()>;
 
     async fn erasure_journal(&self) -> Result<Vec<ErasureEntry>>;
     async fn delete_corpus(&self, corpus: &str) -> Result<Vec<String>>;

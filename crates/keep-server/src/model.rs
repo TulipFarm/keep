@@ -143,6 +143,20 @@ pub struct ModelArgs {
     #[arg(help = "Use the model only for `knowledge_summarize`; extraction stays rule-based.")]
     #[arg(long, env = "KEEP_NO_MODEL_EXTRACTION", global = true)]
     pub no_model_extraction: bool,
+    #[arg(
+        help = "Opt-in: write a summary of each conversation once it has been quiet for `--summary-quiet-secs`. Needs a model endpoint and makes about one model call per conversation each time it goes quiet. Without this, summaries are written only when `knowledge_summarize` asks."
+    )]
+    #[arg(long, env = "KEEP_AUTO_SUMMARIZE", global = true)]
+    pub auto_summarize: bool,
+    #[arg(help = "Seconds without a new turn before a conversation is summarized.")]
+    #[arg(
+        long,
+        env = "KEEP_SUMMARY_QUIET_SECS",
+        default_value_t = 600,
+        value_parser = clap::value_parser!(u64).range(1..=604_800),
+        global = true
+    )]
+    pub summary_quiet_secs: u64,
 }
 
 #[derive(Clone)]
@@ -152,6 +166,8 @@ pub struct ModelSetup {
     pub reply_tokens: u32,
     pub concurrency: usize,
     pub extraction: bool,
+    pub timeout: Duration,
+    pub summary_quiet: Option<Duration>,
     pub budget: Option<Arc<BudgetLedger>>,
     pub endpoint: Value,
 }
@@ -177,6 +193,8 @@ impl ModelSetup {
             reply_tokens: 2048,
             concurrency,
             extraction: true,
+            timeout: Duration::from_secs(60),
+            summary_quiet: None,
             budget: None,
             endpoint: Value::Null,
         }
@@ -188,6 +206,7 @@ impl ModelSetup {
             "model": self.id,
             "endpoint": self.endpoint,
             "extraction": self.extraction,
+            "autoSummarize": self.summary_quiet.is_some(),
             "concurrency": self.concurrency,
             "usage": usage,
         })
@@ -205,6 +224,9 @@ impl ModelArgs {
             .as_deref()
             .filter(|e| !e.trim().is_empty())
         else {
+            if self.auto_summarize {
+                bail!("KEEP_AUTO_SUMMARIZE (or --auto-summarize) needs KEEP_MODEL_ENDPOINT");
+            }
             return Ok(None);
         };
         let name = self
@@ -281,6 +303,10 @@ impl ModelArgs {
         setup.id = format!("{name}@{}", info.host);
         setup.reply_tokens = self.model_reply_tokens;
         setup.extraction = !self.no_model_extraction;
+        setup.timeout = Duration::from_secs(self.model_timeout_secs);
+        setup.summary_quiet = self
+            .auto_summarize
+            .then(|| Duration::from_secs(self.summary_quiet_secs));
         setup.budget = Some(budget);
         setup.endpoint = serde_json::to_value(&info).unwrap_or_default();
         Ok(Some(setup))
