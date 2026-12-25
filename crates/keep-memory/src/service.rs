@@ -1007,22 +1007,21 @@ impl MemoryService {
 
         tree.erasure_generation += 1;
         tree.tree_revision += 1;
-        let erasure_seq = self
-            .journal
-            .append(ErasureRecord {
-                seq: 0,
-                tree_id: tree_id.to_owned(),
-                memory_id: match selector {
-                    ForgetSelector::File { memory_id }
-                    | ForgetSelector::Entry { memory_id, .. } => Some(memory_id.clone()),
-                    ForgetSelector::Text { memory_id, .. } => memory_id.clone(),
-                },
-                selector: selector.kind().to_owned(),
-                generation: tree.erasure_generation,
-                purged_revisions: purged_revisions.clone(),
-                recorded_at: now,
-            })
-            .await?;
+        let record = ErasureRecord {
+            seq: 0,
+            tree_id: tree_id.to_owned(),
+            memory_id: match selector {
+                ForgetSelector::File { memory_id } | ForgetSelector::Entry { memory_id, .. } => {
+                    Some(memory_id.clone())
+                }
+                ForgetSelector::Text { memory_id, .. } => memory_id.clone(),
+            },
+            selector: selector.kind().to_owned(),
+            generation: tree.erasure_generation,
+            purged_revisions: purged_revisions.clone(),
+            recorded_at: now,
+        };
+        let erasure_seq = self.record_erasure(tx.as_mut(), record).await?;
 
         let forget_ctx = OpCtx {
             dependencies: BTreeSet::new(),
@@ -1067,6 +1066,15 @@ impl MemoryService {
         })
     }
 
+    async fn record_erasure(&self, tx: &mut dyn LedgerTx, record: ErasureRecord) -> Result<u64> {
+        if !self.journal.independent()
+            && let Some(seq) = tx.journal(&record).await?
+        {
+            return Ok(seq);
+        }
+        self.journal.append(record).await
+    }
+
     pub async fn tree_ids(&self, prefix: &str) -> Result<Vec<String>> {
         self.ledger.begin().await?.tree_ids(prefix).await
     }
@@ -1089,17 +1097,16 @@ impl MemoryService {
                 .collect();
             out.files_purged += 1;
             out.revisions_purged += purged_revisions.len();
-            self.journal
-                .append(ErasureRecord {
-                    seq: 0,
-                    tree_id: tree_id.to_owned(),
-                    memory_id: Some(file.memory_id.clone()),
-                    selector: "file".to_owned(),
-                    generation: tree.erasure_generation,
-                    purged_revisions,
-                    recorded_at: now,
-                })
-                .await?;
+            let record = ErasureRecord {
+                seq: 0,
+                tree_id: tree_id.to_owned(),
+                memory_id: Some(file.memory_id.clone()),
+                selector: "file".to_owned(),
+                generation: tree.erasure_generation,
+                purged_revisions,
+                recorded_at: now,
+            };
+            self.record_erasure(tx.as_mut(), record).await?;
             tx.purge_file(&file.memory_id).await?;
             for mut r in tx.receipts_for_file(&file.memory_id).await? {
                 r.digest = None;

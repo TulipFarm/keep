@@ -59,7 +59,7 @@ async fn new_work_overtakes_a_bulk_import_even_after_a_restart() {
         let left = waiting(&s, "archive").await;
         assert!(left > 0, "the import finished before newer work");
 
-        if storage.postgres.is_some() {
+        if storage.survives_a_restart() {
             drop(s);
             let s = Server::start(&storage, "", QUEUED);
             ingest(&s, "budget", 4, Some("interactive")).await;

@@ -41,7 +41,9 @@ use crate::embedder;
 use crate::error::{ApiError, ErrorCode};
 use crate::model::ModelSetup;
 use crate::scope::{Scope, ScopeArg};
-use crate::settings::{Settings, check_embedder, database_receipt_key, file_receipt_key};
+use crate::settings::{
+    SQLITE_MIGRATIONS, Settings, check_embedder, database_receipt_key, file_receipt_key,
+};
 use crate::telemetry::{Metered, Telemetry, ToolCall};
 
 const REBUILD_EXTRA_ROUNDS: usize = 50;
@@ -143,6 +145,77 @@ impl ServiceOptions {
             telemetry: None,
         }
     }
+}
+
+async fn open_sqlite(args: &ServiceArgs) -> anyhow::Result<(MemoryService, Knowledge, Settings)> {
+    let migrations = [
+        keep_ledger::SQLITE_MIGRATIONS,
+        keep_knowledge::sqlite_ledger::SQLITE_MIGRATIONS,
+        SQLITE_MIGRATIONS,
+    ]
+    .concat();
+    let db = keep_sqlite::Db::open(&args.sqlite_file()?, &migrations)?;
+    let memory = MemoryService::new(
+        Arc::new(keep_ledger::SqliteMemoryLedger::new(db.clone())),
+        Arc::new(keep_ledger::SqliteErasureJournal::new(db.clone())),
+    );
+    let knowledge = profile::sqlite(db.clone())
+        .await
+        .context("opening Knowledge")?;
+    Ok((memory, knowledge, Settings::Sqlite(db)))
+}
+
+async fn open_postgres(args: &ServiceArgs) -> anyhow::Result<(MemoryService, Knowledge, Settings)> {
+    let url = args
+        .postgres_url
+        .as_deref()
+        .context("KEEP_POSTGRES_URL (or --postgres-url) is required for this storage profile")?;
+    let with_ca;
+    let url = match &args.postgres_ca {
+        Some(ca) => {
+            with_ca = with_root_cert(url, ca);
+            with_ca.as_str()
+        }
+        None => url,
+    };
+
+    keep_postgres::connect::target(url).map_err(|e| anyhow!("KEEP_POSTGRES_URL: {e}"))?;
+    let schema = args.postgres_schema.as_deref();
+    let ledger = keep_ledger::PgMemoryLedger::connect_in_schema(url, schema)
+        .await
+        .context("connecting the Memory ledger")?;
+    let journal = keep_ledger::PgErasureJournal::connect(url, schema, false)
+        .await
+        .context("connecting the Memory erasure journal")?;
+    let memory = MemoryService::new(Arc::new(ledger), Arc::new(journal));
+    let kurl = match schema {
+        Some(s) => in_schema(url, s),
+        None => url.to_owned(),
+    };
+    let knowledge = match args.storage {
+        StorageProfile::PostgresVector => profile::postgres_vector(&kurl).await,
+        StorageProfile::PostgresQdrant => {
+            let Some(q) = args.qdrant_url.as_deref() else {
+                bail!("KEEP_QDRANT_URL (or --qdrant-url) is required for postgres-qdrant");
+            };
+            let ca = match &args.qdrant_ca {
+                Some(path) => Some(
+                    std::fs::read(path)
+                        .with_context(|| format!("reading KEEP_QDRANT_CA {}", path.display()))?,
+                ),
+                None => None,
+            };
+            warn_plaintext_qdrant(q);
+            profile::postgres_qdrant_with_ca(&kurl, q, args.qdrant_api_key.clone(), ca.as_deref())
+                .await
+        }
+        StorageProfile::InMemory | StorageProfile::Sqlite => {
+            unreachable!("not a Postgres profile")
+        }
+    }
+    .context("connecting Knowledge")?;
+    let settings = Settings::connect(&kurl, schema).await?;
+    Ok((memory, knowledge, settings))
 }
 
 pub struct KeepService {
@@ -293,58 +366,11 @@ impl KeepService {
             }
             return Ok(Self { knowledge, ..svc });
         }
-        let url = args.postgres_url.as_deref().context(
-            "KEEP_POSTGRES_URL (or --postgres-url) is required for this storage profile",
-        )?;
-        let with_ca;
-        let url = match &args.postgres_ca {
-            Some(ca) => {
-                with_ca = with_root_cert(url, ca);
-                with_ca.as_str()
-            }
-            None => url,
+        let (memory, knowledge, settings) = match args.storage {
+            StorageProfile::Sqlite => open_sqlite(args).await?,
+            _ => open_postgres(args).await?,
         };
-
-        keep_postgres::connect::target(url).map_err(|e| anyhow!("KEEP_POSTGRES_URL: {e}"))?;
-        let schema = args.postgres_schema.as_deref();
-        let ledger = keep_ledger::PgMemoryLedger::connect_in_schema(url, schema)
-            .await
-            .context("connecting the Memory ledger")?;
-        let journal = keep_ledger::PgErasureJournal::connect(url, schema, false)
-            .await
-            .context("connecting the Memory erasure journal")?;
-        let memory = MemoryService::new(Arc::new(ledger), Arc::new(journal));
-        let kurl = match schema {
-            Some(s) => in_schema(url, s),
-            None => url.to_owned(),
-        };
-        let knowledge = match args.storage {
-            StorageProfile::PostgresVector => profile::postgres_vector(&kurl).await,
-            StorageProfile::PostgresQdrant => {
-                let Some(q) = args.qdrant_url.as_deref() else {
-                    bail!("KEEP_QDRANT_URL (or --qdrant-url) is required for postgres-qdrant");
-                };
-                let ca =
-                    match &args.qdrant_ca {
-                        Some(path) => Some(std::fs::read(path).with_context(|| {
-                            format!("reading KEEP_QDRANT_CA {}", path.display())
-                        })?),
-                        None => None,
-                    };
-                warn_plaintext_qdrant(q);
-                profile::postgres_qdrant_with_ca(
-                    &kurl,
-                    q,
-                    args.qdrant_api_key.clone(),
-                    ca.as_deref(),
-                )
-                .await
-            }
-            StorageProfile::InMemory => unreachable!("handled above"),
-        }
-        .context("connecting Knowledge")?
-        .with_config(config);
-        let settings = Settings::connect(&kurl, schema).await?;
+        let knowledge = knowledge.with_config(config);
         check_embedder(&settings, knowledge.vectors(), &args.collection, &record).await?;
         if opts.receipt_key.is_none() {
             opts.receipt_key = Some(database_receipt_key(&settings).await?);

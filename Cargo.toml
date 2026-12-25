@@ -5,6 +5,7 @@ members = [
     "crates/keep-store",
     "crates/keep-postgres",
     "crates/keep-qdrant",
+    "crates/keep-sqlite",
     "crates/keep-bench",
     "crates/keep-memory",
     "crates/keep-ledger",
@@ -29,6 +30,7 @@ keep-providers = { path = "crates/keep-providers" }
 keep-store = { path = "crates/keep-store" }
 keep-postgres = { path = "crates/keep-postgres" }
 keep-qdrant = { path = "crates/keep-qdrant" }
+keep-sqlite = { path = "crates/keep-sqlite" }
 keep-memory = { path = "crates/keep-memory" }
 keep-ledger = { path = "crates/keep-ledger" }
 keep-knowledge = { path = "crates/keep-knowledge" }
@@ -49,6 +51,7 @@ rmcp = { version = "3.11", features = ["server", "transport-io"] }
 rand_chacha = "0.10"
 schemars = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

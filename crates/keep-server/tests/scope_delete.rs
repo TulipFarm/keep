@@ -397,9 +397,9 @@ async fn curation_racing_a_delete_never_restores_a_deleted_fact() {
             &tokens_file(),
             &[("KEEP_AUTO_CURATE", "true")],
         ));
-        let (rounds, facts, step) = match storage.postgres {
-            Some(_) => (6, 8, 60),
-            None => (40, 60, 3),
+        let (rounds, facts, step) = match storage.survives_a_restart() {
+            true => (6, 8, 60),
+            false => (40, 60, 3),
         };
         for round in 0..rounds {
             let writers: Vec<_> = (0..4)

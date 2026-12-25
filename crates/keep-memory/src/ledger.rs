@@ -33,6 +33,10 @@ pub trait LedgerTx: Send {
     async fn put_receipt(&mut self, receipt: &Receipt) -> Result<()>;
     async fn receipts_for_file(&mut self, memory_id: &str) -> Result<Vec<Receipt>>;
 
+    async fn journal(&mut self, _record: &ErasureRecord) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
     async fn commit(self: Box<Self>) -> Result<()>;
 }
 

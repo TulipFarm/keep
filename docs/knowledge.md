@@ -332,6 +332,7 @@ failure erases what is left. The server's `scope_delete` uses it.
 | Profile | Ledger | Vectors |
 | --- | --- | --- |
 | `in-memory` | In process | In process |
+| `sqlite` | One file | The same file, compared exactly |
 | `postgres-vector` | Postgres | pgvector |
 | `postgres-qdrant` | Postgres | Qdrant |
 
@@ -341,6 +342,12 @@ disjoint table prefixes, separate migration records
 (`knowledge_schema_migrations`, `memory_schema_migrations`) and no foreign
 keys between them, so either may migrate first. A test in `keep-bench`
 checks both orders.
+
+The SQLite ledger uses the same table names in the file that Memory uses. Its
+word search is SQLite's FTS5 with Porter stemming, ranked by BM25. How rare a
+word is gets counted over the whole file, not per project, so scores differ
+from the other profiles. See [ADR 0014](adr/0014-one-file-with-sqlite.md).
+
 The vector store is a projection: `rebuild_projection` recreates it from the
 ledger. If no vector store is configured, search falls back to lexical only.
 
@@ -350,8 +357,8 @@ ledger. If no vector store is configured, search falls back to lexical only.
 cargo test -p keep-knowledge          # unit tests and the in-memory profile
 ```
 
-The same conformance suite (`tests/conformance.rs`) runs against all three
-profiles. To include the database profiles, start the local stack and set:
+The same conformance suite (`tests/conformance.rs`) runs against all four
+profiles, SQLite included. To include the database profiles, start the local stack and set:
 
 ```sh
 docker compose --profile postgres-qdrant up -d

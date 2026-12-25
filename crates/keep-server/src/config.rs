@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use anyhow::Context as _;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use keep_knowledge::engine::{JobRetention, LexicalMode};
@@ -79,6 +80,8 @@ pub enum StorageProfile {
     #[value(help = "Everything in this process; lost on exit. For tests and trying it out.")]
     #[default]
     InMemory,
+    #[value(help = "Everything in one file on this machine, used by one server at a time.")]
+    Sqlite,
     #[value(help = "Postgres for records, pgvector for vectors.")]
     PostgresVector,
     #[value(help = "Postgres for records, Qdrant as a rebuildable vector projection.")]
@@ -89,6 +92,7 @@ impl StorageProfile {
     pub fn as_str(self) -> &'static str {
         match self {
             StorageProfile::InMemory => "in-memory",
+            StorageProfile::Sqlite => "sqlite",
             StorageProfile::PostgresVector => "postgres-vector",
             StorageProfile::PostgresQdrant => "postgres-qdrant",
         }
@@ -100,6 +104,11 @@ pub struct ServiceArgs {
     #[arg(help = "Where Memory and Knowledge are stored.")]
     #[arg(long, env = "KEEP_STORAGE", value_enum, default_value_t, global = true)]
     pub storage: StorageProfile,
+    #[arg(
+        help = "The file for the sqlite profile, created if missing. Defaults to `keep.db` in `~/.keep`. Keep it on a local disk, not a network share."
+    )]
+    #[arg(long, env = "KEEP_SQLITE_PATH", global = true)]
+    pub sqlite_path: Option<PathBuf>,
     #[arg(help = "Postgres connection URL for the postgres-* profiles.")]
     #[arg(long, env = "KEEP_POSTGRES_URL", hide_env_values = true, global = true)]
     pub postgres_url: Option<String>,
@@ -318,10 +327,14 @@ pub struct ServiceArgs {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum LexicalKind {
-    #[value(help = "Postgres FTS on Postgres storage; in-memory BM25 for in-memory storage.")]
+    #[value(
+        help = "The ledger's own search on Postgres and SQLite storage; in-memory BM25 for in-memory storage."
+    )]
     #[default]
     Auto,
-    #[value(help = "Use the storage ledger's own lexical search (Postgres FTS on Postgres).")]
+    #[value(
+        help = "Use the storage ledger's own lexical search (Postgres FTS, or SQLite FTS5 with BM25)."
+    )]
     Ledger,
     #[value(help = "Build an in-memory BM25 index over the corpus.")]
     Bm25,
@@ -401,9 +414,9 @@ impl ServiceArgs {
         match self.lexical {
             LexicalKind::Auto => match self.storage {
                 StorageProfile::InMemory => LexicalMode::Bm25(Default::default()),
-                StorageProfile::PostgresVector | StorageProfile::PostgresQdrant => {
-                    LexicalMode::Ledger
-                }
+                StorageProfile::Sqlite
+                | StorageProfile::PostgresVector
+                | StorageProfile::PostgresQdrant => LexicalMode::Ledger,
             },
             LexicalKind::Ledger => LexicalMode::Ledger,
             LexicalKind::Bm25 => LexicalMode::Bm25(Default::default()),
@@ -424,6 +437,15 @@ impl ServiceArgs {
             window: std::time::Duration::from_secs(self.evidence_budget_window_secs),
             per: self.evidence_budget_per,
         }))
+    }
+
+    pub fn sqlite_file(&self) -> anyhow::Result<PathBuf> {
+        match &self.sqlite_path {
+            Some(file) => Ok(file.clone()),
+            None => crate::recovery::keep_home()
+                .map(|home| home.join("keep.db"))
+                .context("cannot find a home directory: set KEEP_SQLITE_PATH or --sqlite-path"),
+        }
     }
 
     pub fn data_dir(&self) -> anyhow::Result<PathBuf> {

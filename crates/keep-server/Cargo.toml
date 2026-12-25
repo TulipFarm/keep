@@ -41,6 +41,7 @@ rand.workspace = true
 keep-store.workspace = true
 keep-postgres.workspace = true
 keep-qdrant.workspace = true
+keep-sqlite.workspace = true
 tokio-postgres.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

@@ -251,6 +251,56 @@ fn missing_data_stops_recovery_until_a_fresh_start_is_asked_for() {
 }
 
 #[test]
+fn a_missing_sqlite_file_is_not_replaced_until_a_fresh_start_is_asked_for() {
+    let it = Install::new();
+    it.write("env", &format!("{}KEEP_STORAGE=sqlite\n", it.read("env")));
+    let mut agent = it.agent();
+    let read = json!({ "path": "/topics/1.md" });
+    assert_eq!(agent.call("memory_write", note(1))["created"], true);
+    it.kill();
+    assert_eq!(
+        agent.call("memory_read", read.clone())["text"],
+        "- Fact 1.\n"
+    );
+    it.kill();
+
+    std::fs::rename(it.path("keep.db"), it.path("moved.db")).unwrap();
+    for (tool, args) in [("memory_write", note(2)), ("keep_init", json!({}))] {
+        let e = agent.call_err(tool, args);
+        assert_eq!(e["reason"], "DATABASE_MISSING", "{e}");
+        assert_eq!(e["retryable"], false);
+        let message = e["message"].to_string();
+        assert!(message.contains("keep init --fresh"), "{e}");
+        assert!(message.contains("keep.db"), "{e}");
+    }
+    assert!(!it.init(&[]).status.success());
+    let served = Command::new(env!("CARGO_BIN_EXE_keep"))
+        .args(["--storage", "sqlite", "serve", "--bind"])
+        .arg(format!("127.0.0.1:{}", it.port))
+        .envs(it.envs())
+        .output()
+        .unwrap();
+    assert!(!served.status.success());
+    let why = String::from_utf8_lossy(&served.stderr);
+    assert!(why.contains("keep init --fresh"), "{why}");
+    assert!(!it.path("keep.db").exists());
+
+    std::fs::rename(it.path("moved.db"), it.path("keep.db")).unwrap();
+    assert_eq!(
+        agent.call("memory_read", read.clone())["text"],
+        "- Fact 1.\n"
+    );
+    it.kill();
+
+    std::fs::remove_file(it.path("keep.db")).unwrap();
+    assert!(it.path("keep.db-wal").exists());
+    let fresh = it.init(&["--fresh"]);
+    assert!(fresh.status.success(), "{fresh:?}");
+    assert_eq!(agent.call_err("memory_read", read)["code"], "not_found");
+    assert_eq!(agent.call("memory_write", note(1))["created"], true);
+}
+
+#[test]
 fn problems_recovery_cannot_fix_are_named() {
     let it = Install::with_docker(&["volume", "no-docker"]);
     let e = it.agent().call_err("keep_init", json!({}));

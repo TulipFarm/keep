@@ -151,6 +151,8 @@ fn shown(body: &Value) -> Value {
 fn check_golden(storage: &Storage, now: &Value) {
     let ranking = if storage.postgres.is_some() {
         "postgres"
+    } else if storage.sqlite.is_some() {
+        "sqlite"
     } else {
         "in_memory"
     };

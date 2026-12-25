@@ -41,8 +41,8 @@ keep --project billing-api mcp --server http://127.0.0.1:7357
 ```
 
 The daemon may use any storage profile, including `in-memory`: every agent
-talks to the same process. Use a Postgres profile when Memory must survive a
-restart. `--user` and `--project` given to `keep mcp --server` become that
+talks to the same process. Use `sqlite` or a Postgres profile when Memory must
+survive a restart. `--user` and `--project` given to `keep mcp --server` become that
 agent's default scope; scope fields it leaves out fall back to the daemon's
 defaults. The token comes from `KEEP_API_TOKEN`, or give each agent a scoped
 token (see [Tokens and scopes](#tokens-and-scopes)). For an `https://`
@@ -81,7 +81,7 @@ Recovery never deletes data. When it cannot continue, the error is
 | Reason | Meaning | What to do |
 | --- | --- | --- |
 | `KEEP_PAUSED` | Stopped with `~/.keep/stop.sh` | Run `~/.keep/start.sh` |
-| `DATABASE_MISSING` | The database's Docker volume no longer exists | Restore it, or run `keep init --fresh` to start empty |
+| `DATABASE_MISSING` | The database's Docker volume, or the SQLite file, no longer exists | Restore it, or run `keep init --fresh` to start empty |
 | `DOCKER_NOT_RUNNING` | Docker is not running or not installed | Start Docker |
 | `DATABASE_START_FAILED` | The database container did not start | Read `docker compose -p keep-db logs` |
 | `PORT_IN_USE` | Another program answers on Keep's port | Stop that program |
@@ -98,12 +98,64 @@ update the script.
 | `--storage` / `KEEP_STORAGE` | Records | Vectors | Shared between processes |
 | --- | --- | --- | --- |
 | `in-memory` (default) | this process | this process | no; lost on exit |
+| `sqlite` | one file | the same file | no; one daemon owns the file |
 | `postgres-vector` | Postgres | pgvector | yes |
 | `postgres-qdrant` | Postgres | Qdrant (a rebuildable projection) | yes |
 
 `postgres-vector` needs pgvector 0.8 or newer. A search that matches more than
 10,000 items uses an approximate index, so it returns as many results as asked
 but can miss some of the nearest ones. Smaller searches are exact.
+
+#### One file with SQLite
+
+`sqlite` needs no database server and no Docker:
+
+```sh
+keep --storage sqlite serve
+```
+
+Everything is kept in `~/.keep/keep.db`, or in `keep.db` under `KEEP_HOME`.
+Choose another file with `--sqlite-path`. Keep creates the file and makes it
+readable only by you. Put it on a local disk, not on a network share.
+
+If `keep.db` disappears, Keep refuses to start instead of beginning again with
+an empty one. Put the file back, or run `keep init --fresh`. Keep knows from
+`keep.db.lock`, which stays beside the file.
+
+One daemon owns the file. A second one is refused with a message that says so,
+so connect every agent to the running daemon with `keep mcp --server`.
+
+A write is on disk before Keep answers. When you forget something, its text is
+gone from the file and from SQLite's log (`keep.db-wal`) before Keep answers.
+If another program is reading the file at that moment, the log is cleaned
+after the next write that finds no reader, or when Keep starts again. Copies
+you made of the file keep what they had.
+
+To copy the file, stop the daemon first and copy `keep.db`. If `keep.db-wal`
+is still there, copy it as well.
+
+Search compares the question with every passage in the project, so its time
+grows with the project. Measured on a laptop with 16 GB of memory and vectors
+of 384 dimensions:
+
+| Passages in the project | Typical search | Slowest 5% | File size |
+| --- | --- | --- | --- |
+| 10,000 | 19 ms | 58 ms | 81 MB |
+| 50,000 | 71 ms | 189 ms | 359 MB |
+| 100,000 | 107 ms | 133 ms | 705 MB |
+
+The first search after the computer starts reads the project's vectors from
+disk. With 100,000 passages that took 3 to 4 seconds. A project of 1,000 passages in the
+same 705 MB file took 35 ms.
+
+Use a Postgres profile when one project grows past about 100,000 passages, or
+when several servers must share the data. At 250,000 passages a typical search
+took 323 ms, but some took more than 15 seconds.
+
+Data is not moved between profiles. An existing Postgres installation keeps
+working as it is.
+
+#### Sharing without a daemon
 
 Without a daemon, agents share memory only through a Postgres profile, and
 each `keep mcp` opens storage itself:
@@ -150,6 +202,7 @@ the subcommand.
 | Flag | Environment | Default | Meaning |
 | --- | --- | --- | --- |
 | `--storage` | `KEEP_STORAGE` | `in-memory` | Storage profile, as in the table above |
+| `--sqlite-path` | `KEEP_SQLITE_PATH` | `~/.keep/keep.db` | The file for the `sqlite` profile; created if missing |
 | `--postgres-url` | `KEEP_POSTGRES_URL` | | Postgres URL for the `postgres-*` profiles |
 | `--postgres-schema` | `KEEP_POSTGRES_SCHEMA` | search path | Schema for all tables; created if missing |
 | `--qdrant-url` | `KEEP_QDRANT_URL` | | Qdrant URL for `postgres-qdrant` |
@@ -1126,6 +1179,8 @@ This is an alpha.
 
 - In-memory storage lives in one process. Agents share it only through a
   `keep serve` daemon, and it is lost when that daemon stops.
+- A SQLite file is used by one daemon at a time, and data is not moved between
+  storage profiles.
 - Evidence budgets are kept in the server's memory: they reset on restart and
   are not shared between several daemons.
 - The local embedder is English only. Switching embedders needs a new

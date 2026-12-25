@@ -106,7 +106,7 @@ async fn an_asked_for_summary_is_reused_until_the_source_changes() {
         assert!(!says(&cut, "Marigold"), "{cut}");
         assert_eq!(model.calls(), 3);
 
-        if storage.postgres.is_some() {
+        if storage.survives_a_restart() {
             drop(s);
             let s = model.serve(&storage, &[]);
             s.reused("trip").await;
@@ -218,7 +218,7 @@ async fn a_source_forgotten_or_changed_during_the_call_leaves_no_summary() {
 #[tokio::test(flavor = "multi_thread")]
 async fn waiting_summaries_survive_a_restart_and_servers_share_them() {
     for storage in Storage::all("sum_shared").await {
-        if storage.postgres.is_none() {
+        if !storage.survives_a_restart() {
             continue;
         }
         let model = Model::start().await;
@@ -230,7 +230,10 @@ async fn waiting_summaries_survive_a_restart_and_servers_share_them() {
         drop(s);
         let before = model.calls();
         assert!(before < 12);
-        let (a, _b) = (model.serve(&storage, AUTO), model.serve(&storage, AUTO));
+        let a = model.serve(&storage, AUTO);
+        let _b = storage
+            .servers_can_share_it()
+            .then(|| model.serve(&storage, AUTO));
         model.called(12).await;
         tokio::time::sleep(SETTLE).await;
         let interrupted = model.calls() - 12;

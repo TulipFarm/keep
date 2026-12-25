@@ -2982,3 +2982,46 @@ async fn batched_postgres_writes_match_one_at_a_time_writes() {
     )
     .await;
 }
+
+fn sqlite_file(dir: &tempfile::TempDir) -> keep_sqlite::Db {
+    keep_sqlite::Db::open(
+        &dir.path().join("keep.db"),
+        keep_knowledge::sqlite_ledger::SQLITE_MIGRATIONS,
+    )
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sqlite_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || async { profile::sqlite(sqlite_file(&dir)).await.unwrap() };
+    suite("sqlite", &Env::new(open().await)).await;
+    suite("sqlite bm25", &Env::new(visible_first(open().await))).await;
+    job_retries(Env::new(open().await)).await;
+    replace_during_extraction(Env::new(open().await)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sqlite_writes_match_the_in_memory_ledger() {
+    use keep_knowledge::ledger::Ledger;
+    let dir = tempfile::tempdir().unwrap();
+    let expected = ingest_snapshot(Arc::new(keep_knowledge::MemoryLedger::new())).await;
+    let lite = Arc::new(
+        keep_knowledge::SqliteLedger::new(sqlite_file(&dir))
+            .await
+            .unwrap(),
+    );
+    let got = ingest_snapshot(lite.clone()).await;
+    assert_eq!(got.0, expected.0, "jobs");
+    assert_eq!(got.1, expected.1, "chunks");
+    assert_eq!(got.2, expected.2, "facts");
+    assert_eq!(got.3, expected.3, "vector hits");
+
+    let mut ids = lite.point_ids("equiv").await.unwrap();
+    ids.push("missing".into());
+    let mut one_by_one = Vec::new();
+    for id in &ids {
+        one_by_one.push(lite.projection("equiv", id).await.unwrap());
+    }
+    assert_eq!(lite.projections("equiv", &ids).await.unwrap(), one_by_one);
+}
