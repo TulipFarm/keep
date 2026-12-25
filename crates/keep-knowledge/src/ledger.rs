@@ -96,6 +96,21 @@ impl ChangeSet {
             && self.evidence.is_empty()
             && self.versions.is_empty()
     }
+
+    pub fn relied_on_facts(&self) -> BTreeSet<&str> {
+        let mut ids: BTreeSet<&str> = self.evidence.iter().map(|e| e.fact_id.as_str()).collect();
+        for v in &self.versions {
+            ids.insert(&v.fact_id);
+            ids.extend(v.version.cause.as_deref());
+        }
+        for f in &self.new_facts {
+            ids.extend(f.versions.iter().filter_map(|v| v.cause.as_deref()));
+        }
+        for f in &self.new_facts {
+            ids.remove(f.id.as_str());
+        }
+        ids
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
