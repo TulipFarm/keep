@@ -1,3 +1,4 @@
+pub mod assembly;
 pub mod budget;
 pub mod chunking;
 pub mod engine;

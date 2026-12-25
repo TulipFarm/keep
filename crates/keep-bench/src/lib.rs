@@ -26,4 +26,3 @@ pub mod runner;
 pub mod spend;
 pub mod stats;
 pub mod v5;
-pub mod v8;
