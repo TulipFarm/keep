@@ -42,6 +42,7 @@ pub fn router(service: Arc<KeepService>, auth: impl Into<Auth>, max_body_bytes: 
         .route("/v1/tools", get(tools))
         .route("/v1/{area}/{op}", post(call))
         .route("/v1/knowledge/search", post(search).layer(large))
+        .route("/v1/knowledge/context", post(context).layer(large))
         .route(
             "/v1/knowledge/ingest_batch",
             post(ingest_batch).layer(large),
@@ -230,6 +231,14 @@ async fn search(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<axum::Json<Value>, ErrorResponse> {
     run(state, "knowledge", "search", headers, body).await
+}
+
+async fn context(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<axum::Json<Value>, ErrorResponse> {
+    run(state, "knowledge", "context", headers, body).await
 }
 
 async fn ingest_batch(

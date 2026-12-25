@@ -1100,6 +1100,34 @@ impl Ledger for PgLedger {
         Ok(out)
     }
 
+    async fn entities_among(
+        &self,
+        corpus: &str,
+        partitions: &[String],
+        normalized: &[String],
+        sources: Option<&[String]>,
+    ) -> Result<Vec<String>> {
+        let c = self.client().await?;
+        Ok(c.query(
+            "SELECT id FROM (
+                 SELECT id FROM knowledge_entities
+                 WHERE corpus = $1 AND partition_label = ANY($2) AND norm_name = ANY($3)
+                 UNION
+                 SELECT en.id FROM knowledge_entity_aliases a
+                 JOIN knowledge_entities en ON en.corpus = a.corpus AND en.id = a.entity_id
+                 WHERE a.corpus = $1 AND a.norm_alias = ANY($3) AND en.partition_label = ANY($2)
+                   AND ($4::text[] IS NULL OR a.source_id = ANY($4))
+             ) named
+             ORDER BY id",
+            &[&corpus, &partitions, &normalized, &sources],
+        )
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| r.get(0))
+        .collect())
+    }
+
     async fn aliases_from(
         &self,
         corpus: &str,
@@ -2164,6 +2192,20 @@ impl Ledger for PgLedger {
             digest: r.get(3),
             created_at: r.get(4),
         }))
+    }
+
+    async fn source_digest(&self, corpus: &str, source_id: &str) -> Result<String> {
+        let c = self.client().await?;
+        let held = c
+            .query(
+                "SELECT id, content_hash FROM knowledge_episodes WHERE corpus = $1 AND source_id = $2",
+                &[&corpus, &source_id],
+            )
+            .await
+            .map_err(db)?;
+        Ok(digest_of(
+            held.iter().map(|r| (r.get(0), r.get(1))).collect(),
+        ))
     }
 
     async fn save_summary(

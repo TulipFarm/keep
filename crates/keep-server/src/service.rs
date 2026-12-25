@@ -6,6 +6,7 @@ use anyhow::{Context as _, anyhow, bail};
 use axum::http::HeaderMap;
 use chrono::{DateTime, NaiveDate, Utc};
 use keep_knowledge::engine::JobRetention;
+use keep_knowledge::engine::context::is_lasting;
 use keep_knowledge::ledger::MAX_JOB_ATTEMPTS;
 use keep_knowledge::memory_ledger::LEASE_SECONDS;
 use keep_knowledge::model::{FactStatus, JobCounts, Lane, digest_hex};
@@ -16,9 +17,9 @@ use keep_knowledge::session_extract::{SessionExtractor, SessionInput, SessionTur
 use keep_knowledge::session_summary::SessionSummarizer;
 use keep_knowledge::summary::{StoredSummary, SummaryClaim, SummarySaved, content_digest};
 use keep_knowledge::{
-    Access, AsOf, DEFAULT_EVIDENCE_TOKENS, EpisodeInput, EvidenceAllowance, IndexRequest,
-    Knowledge, KnowledgeConfig, KnowledgeError, MAX_EVIDENCE_TOKENS, SearchRequest, SourceInput,
-    SourceKind, profile,
+    Access, AsOf, ContextRequest as KnowledgeContext, DEFAULT_EVIDENCE_TOKENS, EpisodeInput,
+    EvidenceAllowance, IndexRequest, Knowledge, KnowledgeConfig, KnowledgeError,
+    MAX_EVIDENCE_TOKENS, SearchRequest, Section, SourceInput, SourceKind, SummaryVersion, profile,
 };
 use keep_memory::context::{DEFAULT_CONTEXT_TOKENS, LABEL_KNOWLEDGE, MAX_CONTEXT_TOKENS};
 use keep_memory::portable::{InstructionPolicy, export_bundle};
@@ -281,7 +282,11 @@ impl KeepService {
                 };
             }
             let svc = Self::in_memory(opts);
-            let mut knowledge = svc.knowledge.with_config(config).with_embedder(embedder);
+            let mut knowledge = svc
+                .knowledge
+                .with_config(config)
+                .with_embedder(embedder)
+                .with_relevance_cutoff(args.relevance_cutoff);
             if let Some(r) = reranker {
                 knowledge = knowledge.with_reranker(r, args.reranker_top_n);
             }
@@ -344,7 +349,9 @@ impl KeepService {
             opts.receipt_key = Some(database_receipt_key(&settings).await?);
         }
         let embedder = embedder::load(args).await?;
-        let mut knowledge = knowledge.with_embedder(embedder);
+        let mut knowledge = knowledge
+            .with_embedder(embedder)
+            .with_relevance_cutoff(args.relevance_cutoff);
         if let Some(r) = reranker {
             knowledge = knowledge.with_reranker(r, args.reranker_top_n);
         }
@@ -567,6 +574,14 @@ impl KeepService {
             .map(|s| s.text))
     }
 
+    fn summary_version(&self) -> Option<SummaryVersion> {
+        let (summarizer, model) = (self.summarizer.as_ref()?, self.model.as_ref()?);
+        Some(SummaryVersion {
+            model: model.id.clone(),
+            prompt_version: summarizer.prompt_version().into(),
+        })
+    }
+
     fn summary_record(
         &self,
         text: String,
@@ -657,6 +672,7 @@ impl KeepService {
             "knowledge_ingest_batch" => self.knowledge_ingest_batch(parse(args)?).await,
             "knowledge_operation" => self.knowledge_operation(parse(args)?).await,
             "knowledge_search" => self.knowledge_search(parse(args)?, caller).await,
+            "knowledge_context" => self.knowledge_context(parse(args)?, caller).await,
             "knowledge_fetch" => self.knowledge_fetch(parse(args)?, caller).await,
             "knowledge_index" => self.knowledge_index(parse(args)?).await,
             "knowledge_cite" => self.knowledge_cite(parse(args)?).await,
@@ -1393,10 +1409,6 @@ impl KeepService {
         const LEARNED_PATH: &str = "/you/learned.md";
         const LEARNED_MAX_BYTES: usize = 7_500;
         const MAX_CAS_RETRIES: usize = 4;
-        const DURABLE_PREDICATES: &[&str] = &[
-            "prefers", "dislikes", "uses", "works_at", "lives_in", "role", "leads", "owns",
-            "language", "timezone", "favorite",
-        ];
         let corpus = scope.corpus();
         let partition = scope.partition();
         let inputs = self
@@ -1417,9 +1429,7 @@ impl KeepService {
                 if !seen_facts.insert(fact.id.clone()) {
                     continue;
                 }
-                let pred_lc = fact.predicate.to_lowercase();
-                let durable = DURABLE_PREDICATES.iter().any(|p| pred_lc.contains(p))
-                    || ent.name.eq_ignore_ascii_case("user");
+                let durable = is_lasting(&fact.predicate) || ent.name.eq_ignore_ascii_case("user");
                 if !durable {
                     continue;
                 }
@@ -1721,6 +1731,47 @@ impl KeepService {
         self.settle(held, &allowance);
         let res = res?;
         let mut out = to_value(&res);
+        out["scope"] = json!(scope.label());
+        out["allowance"] = json!({ "limit": allowance.limit(), "used": allowance.used() });
+        Ok(out)
+    }
+
+    pub async fn knowledge_context(
+        &self,
+        req: KnowledgeContextReq,
+        caller: &str,
+    ) -> Result<Value, ApiError> {
+        let scope = self.scope(req.scope.as_ref())?;
+        if req.query.trim().is_empty() {
+            return Err(ApiError::invalid("query is empty"));
+        }
+        let include = match req.include {
+            None => BTreeSet::from(Section::ALL),
+            Some(parts) if parts.is_empty() => {
+                return Err(ApiError::invalid("include is empty; leave it out for all"));
+            }
+            Some(parts) => parts
+                .into_iter()
+                .map(|p| match p {
+                    ContextPart::Profile => Section::Profile,
+                    ContextPart::Facts => Section::Facts,
+                    ContextPart::Summaries => Section::Summaries,
+                    ContextPart::Excerpts => Section::Excerpts,
+                })
+                .collect(),
+        };
+        let request = KnowledgeContext {
+            corpus: scope.corpus(),
+            access: listed_access(&scope, req.source_ids, req.collections, MAX_SEARCH_SOURCES)?,
+            query: req.query,
+            as_of: as_of(req.as_of.as_deref(), req.valid_at.as_deref())?,
+            include,
+            summaries: self.summary_version(),
+        };
+        let (mut allowance, held) = self.allowance_for(caller, req.budget_tokens)?;
+        let res = self.knowledge.context(&request, &mut allowance).await;
+        self.settle(held, &allowance);
+        let mut out = to_value(&res?);
         out["scope"] = json!(scope.label());
         out["allowance"] = json!({ "limit": allowance.limit(), "used": allowance.used() });
         Ok(out)

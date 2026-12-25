@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod live;
+pub mod model;
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};

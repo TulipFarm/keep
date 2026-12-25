@@ -867,6 +867,7 @@ fn args(storage: StorageProfile, pg: &str, qdrant: Option<&str>, name: &str) -> 
         reranker: keep_server::config::RerankerKind::None,
         reranker_top_n: 20,
         auto_curate: false,
+        relevance_cutoff: None,
         data_dir: None,
         evidence_budget_tokens: None,
         evidence_budget_window_secs: 3600,

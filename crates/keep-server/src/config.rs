@@ -220,7 +220,18 @@ pub struct ServiceArgs {
     #[arg(long, env = "KEEP_DATA_DIR", global = true)]
     pub data_dir: Option<PathBuf>,
     #[arg(
-        help = "Cap the Knowledge evidence (tokens returned by knowledge_search and knowledge_fetch) each caller may draw per window. Off by default."
+        help = "Lowest vector similarity, from -1 to 1, at which knowledge_context treats its best match as relevant. Defaults to the value measured for the reranker or embedder in use, or no cut-off when none was measured. -1 turns it off."
+    )]
+    #[arg(
+        long,
+        env = "KEEP_RELEVANCE_CUTOFF",
+        value_parser = cutoff,
+        allow_negative_numbers = true,
+        global = true
+    )]
+    pub relevance_cutoff: Option<f32>,
+    #[arg(
+        help = "Cap the Knowledge evidence (tokens returned by knowledge_search, knowledge_context and knowledge_fetch) each caller may draw per window. Off by default."
     )]
     #[arg(long, env = "KEEP_EVIDENCE_BUDGET_TOKENS", global = true)]
     pub evidence_budget_tokens: Option<usize>,
@@ -357,6 +368,13 @@ impl RerankerKind {
             RerankerKind::None => "none",
             RerankerKind::Local => "local",
         }
+    }
+}
+
+fn cutoff(s: &str) -> Result<f32, String> {
+    match s.trim().parse::<f32>() {
+        Ok(v) if (-1.0..=1.0).contains(&v) => Ok(v),
+        _ => Err("must be a number from -1 to 1".into()),
     }
 }
 
