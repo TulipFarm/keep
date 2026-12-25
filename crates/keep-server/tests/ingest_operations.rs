@@ -66,12 +66,6 @@ impl Server {
     }
 }
 
-async fn number(storage: &Storage, sql: &str) -> i64 {
-    let (client, schema) = storage.client().await.unwrap();
-    let sql = sql.replace("knowledge_", &format!("{schema}.knowledge_"));
-    client.query_one(&sql, &[]).await.unwrap().get(0)
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn bad_documents_are_reported_and_the_rest_are_indexed() {
     for storage in Storage::all("op_bad").await {
@@ -182,7 +176,7 @@ async fn bad_documents_are_reported_and_the_rest_are_indexed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_killed_server_loses_and_repeats_nothing() {
     for storage in Storage::all("op_kill").await {
-        if storage.postgres.is_none() {
+        if !storage.survives_a_restart() {
             continue;
         }
         let first = json!({ "scope": scope("notes"), "idempotency_key": "import-1",
@@ -221,7 +215,9 @@ async fn a_killed_server_loses_and_repeats_nothing() {
         assert!(answered < 7, "the import finished before the kill");
         let expire = "WITH held AS (UPDATE knowledge_jobs SET next_attempt_at = now()
                       WHERE state = 'running' RETURNING 1) SELECT count(*) FROM held";
-        number(&storage, expire).await;
+        if storage.servers_can_share_it() {
+            storage.number(expire).await;
+        }
 
         let s = Server::start(&storage, "", FAST);
         let kept = s.operation("notes", &id).await;
@@ -254,11 +250,13 @@ async fn a_killed_server_loses_and_repeats_nothing() {
         got.sort_by_key(|v| v.to_string());
         assert_eq!(got, want);
         for table in ["knowledge_sources", "knowledge_episodes"] {
-            let rows = number(&storage, &format!("SELECT count(*) FROM {table}")).await;
+            let rows = storage
+                .number(&format!("SELECT count(*) FROM {table}"))
+                .await;
             assert_eq!(rows, 400, "{table}");
         }
         let jobs = "SELECT count(*) FROM knowledge_jobs WHERE kind = 'extract'";
-        assert_eq!(number(&storage, jobs).await, 400, "a document ran twice");
+        assert_eq!(storage.number(jobs).await, 400, "a document ran twice");
         drop(s);
         storage.drop_all().await;
     }
@@ -288,9 +286,9 @@ async fn a_repeated_call_stores_nothing_twice() {
             .map(|k| jobs[*k].as_i64().unwrap())
             .sum();
         assert!(total >= 60, "{status}");
-        if storage.postgres.is_some() {
+        if storage.survives_a_restart() {
             let jobs = "SELECT count(*) FROM knowledge_jobs WHERE kind = 'extract'";
-            assert_eq!(number(&storage, jobs).await, 30);
+            assert_eq!(storage.number(jobs).await, 30);
         }
 
         let closed = s.batch(call.clone()).await;
@@ -449,7 +447,7 @@ async fn erased_documents_leave_the_operation() {
 #[tokio::test(flavor = "multi_thread")]
 async fn text_the_database_refuses_does_not_stop_the_import() {
     for storage in Storage::all("op_nul").await {
-        if storage.postgres.is_none() {
+        if !storage.survives_a_restart() {
             continue;
         }
         let s = Server::start(&storage, "", FAST);

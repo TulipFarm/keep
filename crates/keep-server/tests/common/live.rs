@@ -1,8 +1,10 @@
 use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
+use keep_sqlite::rusqlite::{Connection, OpenFlags, types::ValueRef};
 use serde_json::Value;
 
 pub const ADMIN: &str = "tok-admin";
@@ -10,17 +12,20 @@ pub const WAIT: Duration = Duration::from_secs(30);
 
 pub struct Storage {
     pub envs: Vec<(String, String)>,
+    pub sqlite: Option<(tempfile::TempDir, PathBuf)>,
     pub postgres: Option<(String, String)>,
     pub qdrant: Option<(String, String)>,
 }
 
 impl Storage {
     pub async fn all(test: &str) -> Vec<Self> {
-        let mut out = vec![Self {
+        let in_memory = Self {
             envs: vec![("KEEP_STORAGE".into(), "in-memory".into())],
+            sqlite: None,
             postgres: None,
             qdrant: None,
-        }];
+        };
+        let mut out = vec![in_memory, Self::sqlite()];
         let Ok(pg) = std::env::var("KEEP_TEST_POSTGRES_URL") else {
             eprintln!("skipping Postgres: KEEP_TEST_POSTGRES_URL is not set");
             return out;
@@ -55,11 +60,12 @@ impl Storage {
             }
             out.push(Self {
                 envs,
+                sqlite: None,
                 postgres: Some((pg.clone(), name.clone())),
                 qdrant: qdrant.map(|q| (q, name)),
             });
         }
-        if let Some((client, _)) = out[1].client().await {
+        if let Some((client, _)) = out[2].client().await {
             let made = client
                 .batch_execute("CREATE EXTENSION IF NOT EXISTS vector SCHEMA public")
                 .await;
@@ -69,6 +75,45 @@ impl Storage {
             }
         }
         out
+    }
+
+    pub fn sqlite() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("keep.db");
+        Self {
+            envs: vec![
+                ("KEEP_STORAGE".into(), "sqlite".into()),
+                ("KEEP_SQLITE_PATH".into(), file.to_str().unwrap().into()),
+            ],
+            sqlite: Some((dir, file)),
+            postgres: None,
+            qdrant: None,
+        }
+    }
+
+    pub fn survives_a_restart(&self) -> bool {
+        self.sqlite.is_some() || self.postgres.is_some()
+    }
+
+    pub fn servers_can_share_it(&self) -> bool {
+        self.postgres.is_some()
+    }
+
+    pub fn sqlite_file(&self) -> &Path {
+        &self.sqlite.as_ref().unwrap().1
+    }
+
+    pub fn read_sqlite(&self) -> Connection {
+        Connection::open_with_flags(self.sqlite_file(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+    }
+
+    pub async fn number(&self, sql: &str) -> i64 {
+        if self.sqlite.is_some() {
+            return self.read_sqlite().query_row(sql, [], |r| r.get(0)).unwrap();
+        }
+        let (client, schema) = self.client().await.unwrap();
+        let sql = sql.replace("knowledge_", &format!("{schema}.knowledge_"));
+        client.query_one(&sql, &[]).await.unwrap().get(0)
     }
 
     pub async fn client(&self) -> Option<(tokio_postgres::Client, String)> {
@@ -84,6 +129,9 @@ impl Storage {
     }
 
     pub async fn rows_with(&self, word: &str) -> Vec<String> {
+        if self.sqlite.is_some() {
+            return self.sqlite_rows_with(word);
+        }
         let Some((client, schema)) = self.client().await else {
             return Vec::new();
         };
@@ -107,6 +155,63 @@ impl Storage {
             }
         }
         out
+    }
+
+    fn sqlite_rows_with(&self, word: &str) -> Vec<String> {
+        let db = self.read_sqlite();
+        let mut tables = db
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table'
+                 AND name NOT LIKE 'knowledge\\_words%' ESCAPE '\\'",
+            )
+            .unwrap();
+        let tables: Vec<String> = tables
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let mut out = Vec::new();
+        for table in tables {
+            let mut select = db.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
+            let names: Vec<String> = select.column_names().map(|n| n.into()).collect();
+            let mut rows = select.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                let row: serde_json::Map<String, Value> = names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| {
+                        let value = match row.get_ref(i).unwrap() {
+                            ValueRef::Integer(n) => n.into(),
+                            ValueRef::Real(n) => n.into(),
+                            ValueRef::Text(t) => String::from_utf8_lossy(t).into(),
+                            ValueRef::Null | ValueRef::Blob(_) => Value::Null,
+                        };
+                        (name.clone(), value)
+                    })
+                    .collect();
+                let row = Value::Object(row).to_string();
+                if row.contains(word) {
+                    out.push(format!("{table}: {row}"));
+                }
+            }
+        }
+        for file in self.sqlite_files_with(word) {
+            out.push(format!("bytes of {file}"));
+        }
+        out
+    }
+
+    pub fn sqlite_files_with(&self, word: &str) -> Vec<String> {
+        let word = word.to_ascii_lowercase();
+        std::fs::read_dir(self.sqlite_file().parent().unwrap())
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .filter(|path| {
+                let bytes = std::fs::read(path).unwrap().to_ascii_lowercase();
+                bytes.windows(word.len()).any(|w| w == word.as_bytes())
+            })
+            .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
+            .collect()
     }
 
     pub async fn drop_all(&self) {
@@ -134,6 +239,14 @@ pub struct Server {
 
 impl Server {
     pub fn start(storage: &Storage, tokens_toml: &str, envs: &[(&str, &str)]) -> Self {
+        Self::try_start(storage, tokens_toml, envs).unwrap_or_else(|why| panic!("{why}"))
+    }
+
+    pub fn try_start(
+        storage: &Storage,
+        tokens_toml: &str,
+        envs: &[(&str, &str)],
+    ) -> Result<Self, String> {
         let dir = tempfile::tempdir().unwrap();
         let tokens = dir.path().join("tokens.toml");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_keep"));
@@ -165,11 +278,18 @@ impl Server {
                 let _ = tx.send(line);
             }
         });
-        Self {
-            child,
-            url: listening(&lines),
-            http: reqwest::Client::new(),
-            _dir: dir,
+        match listening(&lines) {
+            Ok(url) => Ok(Self {
+                child,
+                url,
+                http: reqwest::Client::new(),
+                _dir: dir,
+            }),
+            Err(why) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(why)
+            }
         }
     }
 
@@ -199,16 +319,16 @@ impl Drop for Server {
     }
 }
 
-fn listening(lines: &Receiver<String>) -> String {
+fn listening(lines: &Receiver<String>) -> Result<String, String> {
     let end = Instant::now() + WAIT;
     let mut seen = Vec::new();
     while let Ok(line) = lines.recv_timeout(end.saturating_duration_since(Instant::now())) {
         if line.contains("listening on")
             && let Some(at) = line.find("http://")
         {
-            return line[at..].split_whitespace().next().unwrap().to_owned();
+            return Ok(line[at..].split_whitespace().next().unwrap().to_owned());
         }
         seen.push(line);
     }
-    panic!("keep did not start:\n{}", seen.join("\n"));
+    Err(format!("keep did not start:\n{}", seen.join("\n")))
 }

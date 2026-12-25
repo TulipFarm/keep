@@ -23,8 +23,9 @@ crates/
   keep-store/       Index contracts & in-memory implementations
   keep-postgres/    Postgres storage adapter
   keep-qdrant/      Qdrant vector adapter
+  keep-sqlite/      SQLite storage adapter: single-owner file, transactions, exact vector search
   keep-memory/      Memory primitive: codec, ops, in-memory ledger, context assembly, export/import, conformance suite
-  keep-ledger/      Postgres Memory ledger (migrations prefixed `memory_`)
+  keep-ledger/      Postgres & SQLite Memory ledgers (migrations prefixed `memory_`)
   keep-knowledge/   Knowledge primitive: ingestion, retrieval, book index, forgetting (migrations prefixed `knowledge_`)
   keep-bench/       Benchmark harness library (`src/`) & CLI (`src/main.rs`)
   keep-rs/          Standalone Rust HTTP client SDK (`keep-rs` on crates.io)
@@ -47,6 +48,7 @@ cargo test --workspace --locked                         # offline suite
 cargo run -p keep-bench -- dry-run fixtures/manifests/longmemeval-mock.toml
 cargo run -p keep-server -- --project demo mcp          # MCP stdio, in-memory
 cargo run -p keep-server -- --project demo serve        # HTTP on 127.0.0.1:7357
+cargo run -p keep-server -- --storage sqlite --sqlite-path /tmp/demo.db serve  # kept in one file
 ```
 
 **Opt-in Postgres/Qdrant integration tests** (skip when env vars are unset):

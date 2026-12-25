@@ -65,9 +65,9 @@ async fn main() -> anyhow::Result<()> {
             if cli.service.storage == StorageProfile::InMemory {
                 eprintln!(
                     "keep: note: in-memory storage lives in this process only. Memory is \
-                     not shared with other agents and is lost on exit. To share it, run one \
-                     `keep serve` and connect each agent with `keep mcp --server URL`, or \
-                     use a postgres storage profile."
+                     not shared with other agents and is lost on exit. To keep it, use \
+                     `--storage sqlite`. To share it, run one `keep serve` with that storage \
+                     and connect each agent with `keep mcp --server URL`."
                 );
             }
             let telemetry = service.telemetry().cloned();

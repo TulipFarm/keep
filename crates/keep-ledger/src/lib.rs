@@ -1,3 +1,7 @@
+mod sqlite;
+
+pub use sqlite::{SQLITE_MIGRATIONS, SqliteErasureJournal, SqliteMemoryLedger};
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use keep_memory::model::{

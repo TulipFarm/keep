@@ -845,6 +845,7 @@ fn unique(prefix: &str) -> String {
 fn args(storage: StorageProfile, pg: &str, qdrant: Option<&str>, name: &str) -> ServiceArgs {
     ServiceArgs {
         storage,
+        sqlite_path: None,
         postgres_url: Some(pg.to_owned()),
         postgres_schema: Some(name.to_owned()),
         qdrant_url: qdrant.map(str::to_owned),

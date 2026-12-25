@@ -248,11 +248,11 @@ there is no live sync.
 
 ## Storage
 
-The service works against a ledger interface with two implementations. The
+The service works against a ledger interface with three implementations. The
 in-memory ledger is used for tests and the benchmark. The Postgres ledger
 keeps trees, files, revisions, entries, receipts and the erasure journal in
-tables prefixed `memory_`, and applies its own migrations. Both pass the same
-conformance suite (`keep_memory::conformance`).
+tables prefixed `memory_`, and applies its own migrations. The SQLite ledger
+keeps the same tables in one file. All three pass the same conformance suite (`keep_memory::conformance`).
 
 ```sh
 KEEP_TEST_POSTGRES_URL='postgres://keep:keep-local-only@127.0.0.1:15433/keep' \

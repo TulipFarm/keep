@@ -55,7 +55,7 @@ fn failure(reason: &str, message: impl Into<String>) -> ApiError {
     ApiError::new(ErrorCode::Unavailable, message).with_reason(reason)
 }
 
-fn keep_home() -> Option<PathBuf> {
+pub(crate) fn keep_home() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("KEEP_HOME") {
         return Some(dir.into());
     }
@@ -176,6 +176,7 @@ impl LocalKeep {
         }
         let mut done = Vec::new();
         let fresh = trigger == Trigger::Init { fresh: true };
+        self.check_sqlite_file(fresh)?;
         if self.start_database(fresh).await? {
             done.push("started the database");
         }
@@ -326,6 +327,32 @@ impl LocalKeep {
             .is_some_and(|s| s == "postgres-qdrant")
     }
 
+    fn check_sqlite_file(&self, fresh: bool) -> Result<(), ApiError> {
+        if self.env.get("KEEP_STORAGE").is_none_or(|s| s != "sqlite") {
+            return Ok(());
+        }
+        let file = match self.env.get("KEEP_SQLITE_PATH") {
+            Some(path) => self.home.join(path),
+            None => self.home.join("keep.db"),
+        };
+        if !keep_sqlite::is_missing(&file) {
+            return Ok(());
+        }
+        if fresh {
+            return keep_sqlite::allow_empty(&file)
+                .map_err(|e| failure("START_FAILED", format!("{}: {e}", file.display())));
+        }
+        Err(failure(
+            "DATABASE_MISSING",
+            format!(
+                "Keep's saved data is missing: {} does not exist. Nothing was started. Put the \
+                 file back from a copy, or ask the user to run `keep init --fresh` to start with \
+                 an empty Keep.",
+                file.display()
+            ),
+        ))
+    }
+
     async fn start_database(&self, fresh: bool) -> Result<bool, ApiError> {
         let (Some(mut ps), Some(mut up)) = (self.compose(), self.compose()) else {
             return Ok(false);
@@ -469,6 +496,7 @@ impl LocalKeep {
         }
         cmd.arg("serve")
             .envs(&self.env)
+            .env("KEEP_HOME", &self.home)
             .current_dir(&self.home)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)

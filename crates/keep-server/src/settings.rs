@@ -2,12 +2,22 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use keep_providers::Embedder;
+use keep_sqlite::{Db, Migration, Query as _};
 use keep_store::{StoreError, VectorIndex};
 use serde::{Deserialize, Serialize};
 use tokio_postgres::Client;
 
-pub struct Settings {
-    client: Client,
+pub const SQLITE_MIGRATIONS: &[Migration] = &[(
+    "server_0001_settings",
+    "CREATE TABLE keep_server_settings (
+         key TEXT PRIMARY KEY,
+         value TEXT NOT NULL
+     ) STRICT",
+)];
+
+pub enum Settings {
+    Postgres(Client),
+    Sqlite(Db),
 }
 
 impl Settings {
@@ -33,28 +43,28 @@ impl Settings {
             )
             .await
             .context("creating keep_server_settings")?;
-        Ok(Self { client })
+        Ok(Self::Postgres(client))
     }
 
     pub async fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
-        Ok(self
-            .client
-            .query_opt(
-                "SELECT value FROM keep_server_settings WHERE key = $1",
-                &[&key],
-            )
-            .await?
-            .map(|r| r.get(0)))
+        const GET: &str = "SELECT value FROM keep_server_settings WHERE key = $1";
+        Ok(match self {
+            Self::Postgres(client) => client.query_opt(GET, &[&key]).await?.map(|r| r.get(0)),
+            Self::Sqlite(db) => db.read(|conn| conn.one(GET, [key], |r| r.get(0))).await?,
+        })
     }
 
     pub async fn get_or_insert(&self, key: &str, value: &str) -> anyhow::Result<String> {
-        self.client
-            .execute(
-                "INSERT INTO keep_server_settings (key, value) VALUES ($1, $2)
-                 ON CONFLICT (key) DO NOTHING",
-                &[&key, &value],
-            )
-            .await?;
+        const INSERT: &str = "INSERT INTO keep_server_settings (key, value) VALUES ($1, $2)
+             ON CONFLICT (key) DO NOTHING";
+        match self {
+            Self::Postgres(client) => {
+                client.execute(INSERT, &[&key, &value]).await?;
+            }
+            Self::Sqlite(db) => {
+                db.write(|tx| tx.run(INSERT, [key, value])).await?;
+            }
+        }
         self.get(key)
             .await?
             .context("settings row vanished after insert")

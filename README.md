@@ -64,7 +64,8 @@ It is organized around two distinct primitives:
   and explicit error/unavailable states that are never dropped from
   denominators.
 - **Built for real operations.** Written in Rust with `#![forbid(unsafe_code)]`,
-  shared conformance suites across `in-memory`, `pgvector`, and `Qdrant`,
+  shared conformance suites across `in-memory`, `SQLite`, `pgvector`, and
+  `Qdrant`,
   constant-time scoped token auth, TLS by default for remote databases,
   bounded local ONNX CPU controls, and content-addressed vector reuse.
 
@@ -113,8 +114,9 @@ What exists today:
 | `keep-store` | Lexical (BM25) and vector index contracts with in-memory implementations |
 | `keep-postgres` | pgvector adapter |
 | `keep-qdrant` | Qdrant adapter |
+| `keep-sqlite` | SQLite adapter: one private file, its transactions and exact vector search |
 | `keep-memory` | The Memory primitive: lossless Markdown entries, revisions, compare-and-swap edits, trash, undo, forget, context assembly, export and import |
-| `keep-ledger` | Postgres storage for Memory, with its own migrations |
+| `keep-ledger` | Postgres and SQLite storage for Memory, with its own migrations |
 | `keep-knowledge` | The Knowledge primitive: bi-temporal facts with evidence, hybrid search, a permission-safe book index and forgetting. See [docs/knowledge.md](docs/knowledge.md) |
 | `keep-bench` | The benchmark harness library and `keep-bench` CLI |
 | `keep-server` | The `keep` binary: Memory and Knowledge for coding agents over MCP (stdio) and HTTP. See [docs/server.md](docs/server.md) |
@@ -191,7 +193,7 @@ for keep-mk8 and report keep-mk7.
 `scripts/run-g2-azure.sh` requires a dry-run estimate and a `--max-usd` cap;
 see [docs/benchmarks/running-g2.md](docs/benchmarks/running-g2.md).
 
-Local storage backends for the two storage profiles:
+Local storage backends for the two Postgres profiles (`sqlite` needs none):
 
 ```sh
 docker compose --profile postgres-vector up -d   # Postgres + pgvector on 127.0.0.1:15433
