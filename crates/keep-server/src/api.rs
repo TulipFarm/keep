@@ -335,7 +335,7 @@ pub struct KnowledgeSearchReq {
     #[serde(default)]
     pub valid_at: Option<String>,
     #[schemars(
-        description = "Only results derived from these source ids. An empty list matches nothing. At most 1000 ids."
+        description = "Only results derived from these source ids. An empty list matches nothing. At most 20000 ids."
     )]
     #[serde(default)]
     pub source_ids: Option<Vec<String>>,

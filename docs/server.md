@@ -150,7 +150,7 @@ the subcommand.
 | `serve --tokens-file` | `KEEP_TOKENS_FILE` | none | Scoped tokens (TOML) |
 | `serve --tls-cert`, `--tls-key` | `KEEP_TLS_CERT`, `KEEP_TLS_KEY` | none | Serve HTTPS with this PEM certificate chain and key |
 | `serve --insecure-http` | `KEEP_INSECURE_HTTP` | off | Allow plain HTTP on a non-loopback address |
-| `serve --max-body-bytes` | `KEEP_MAX_BODY_BYTES` | 1 MiB | Largest accepted request body |
+| `serve --max-body-bytes` | `KEEP_MAX_BODY_BYTES` | 1 MiB | Largest accepted request body. `knowledge_search` always accepts at least 4 MiB, to fit a long `source_ids` list |
 | `serve --metrics-bind` | `KEEP_METRICS_BIND` | off | Serve Prometheus metrics on this separate address; see [Metrics and traces](#metrics-and-traces) |
 | | `KEEP_API_TOKEN` | none | Administrator bearer token: full access. `keep mcp --server` sends it. |
 | | `KEEP_RECEIPT_KEY` | persisted | Hex key that signs receipts; overrides the stored one |
@@ -509,7 +509,8 @@ episodes a replace purged.
 
 **Allowlists.** `knowledge_search`, `knowledge_fetch`, `knowledge_cite`,
 `knowledge_traverse` and `knowledge_index` take optional `source_ids` and
-`collections` lists (at most 1,000 entries each):
+`collections` lists. Each holds at most 1,000 entries, except `source_ids` on
+`knowledge_search`, which takes up to 20,000:
 
 - Only passages, facts and index entries derived from a listed source are
   returned. With both lists, a source must be in both. An empty list

@@ -1,0 +1,70 @@
+{
+  "body over the general limit": {
+    "code": "payload_too_large",
+    "message": "request body is too large",
+    "status": 413
+  },
+  "other reads over their limit": {
+    "knowledge/cite": {
+      "code": "invalid",
+      "message": "source_ids lists more than 1000 entries",
+      "status": 400
+    },
+    "knowledge/fetch": {
+      "code": "invalid",
+      "message": "source_ids lists more than 1000 entries",
+      "status": 400
+    },
+    "knowledge/index": {
+      "code": "invalid",
+      "message": "source_ids lists more than 1000 entries",
+      "status": 400
+    },
+    "knowledge/summarize": {
+      "code": "invalid",
+      "message": "source_ids lists more than 1000 entries",
+      "status": 400
+    },
+    "knowledge/traverse": {
+      "code": "invalid",
+      "message": "source_ids lists more than 1000 entries",
+      "status": 400
+    }
+  },
+  "search": {
+    "another scope's id listed": {
+      "degraded": [],
+      "hits": []
+    },
+    "body over the search limit": {
+      "code": "payload_too_large",
+      "message": "request body is too large",
+      "status": 413
+    },
+    "both ids listed": {
+      "degraded": [],
+      "hits": [
+        "listed: Fact: Priya works at Zephyr (since unknown; active)",
+        "listed: [undated] : Priya works at Zephyr in Lisbon.",
+        "unlisted: [undated] : Priya works at Zephyr in Oslo."
+      ]
+    },
+    "one id over the limit": {
+      "code": "invalid",
+      "message": "source_ids lists more than 20000 entries",
+      "status": 400
+    },
+    "one of the listed ids holds a match": {
+      "degraded": [],
+      "hits": [
+        "listed: Fact: Priya works at Zephyr (since unknown; active)",
+        "listed: [undated] : Priya works at Zephyr in Lisbon."
+      ]
+    },
+    "too many collections": {
+      "code": "invalid",
+      "message": "collections lists more than 1000 entries",
+      "status": 400
+    }
+  }
+}

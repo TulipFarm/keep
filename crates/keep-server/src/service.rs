@@ -1331,7 +1331,7 @@ impl KeepService {
         }
         let request = SearchRequest {
             corpus: scope.corpus(),
-            access: read_access(&scope, req.source_ids, req.collections)?,
+            access: listed_access(&scope, req.source_ids, req.collections, MAX_SEARCH_SOURCES)?,
             query: req.query,
             as_of: as_of(req.as_of.as_deref(), req.valid_at.as_deref())?,
             limit: req.limit.unwrap_or(10),
@@ -1692,6 +1692,7 @@ impl KeepService {
 }
 
 const MAX_READ_FILTER: usize = 1000;
+const MAX_SEARCH_SOURCES: usize = 20_000;
 const MAX_FORGET_SOURCES: usize = 1000;
 
 fn read_access(
@@ -1699,11 +1700,23 @@ fn read_access(
     source_ids: Option<Vec<String>>,
     collections: Option<Vec<String>>,
 ) -> Result<Access, ApiError> {
+    listed_access(scope, source_ids, collections, MAX_READ_FILTER)
+}
+
+fn listed_access(
+    scope: &Scope,
+    source_ids: Option<Vec<String>>,
+    collections: Option<Vec<String>>,
+    max_sources: usize,
+) -> Result<Access, ApiError> {
     let mut access = scope.access();
-    for (field, list) in [("source_ids", &source_ids), ("collections", &collections)] {
-        if list.as_ref().is_some_and(|l| l.len() > MAX_READ_FILTER) {
+    for (field, list, max) in [
+        ("source_ids", &source_ids, max_sources),
+        ("collections", &collections, MAX_READ_FILTER),
+    ] {
+        if list.as_ref().is_some_and(|l| l.len() > max) {
             return Err(ApiError::invalid(format!(
-                "{field} lists more than {MAX_READ_FILTER} entries"
+                "{field} lists more than {max} entries"
             )));
         }
     }

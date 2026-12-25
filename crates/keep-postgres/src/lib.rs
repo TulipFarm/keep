@@ -39,6 +39,7 @@ const HNSW_MAX_DIMENSIONS: usize = 2000;
 const HNSW_EF_SEARCH_DEFAULT: usize = 40;
 const HNSW_EF_SEARCH_MAX: usize = 1000;
 const EXACT_SEARCH_MAX_ITEMS: usize = 10_000;
+const INDEXED_TAGS_MAX: usize = 64;
 const UPSERT_BATCH_SIZE: usize = 128;
 
 fn collection_ddl(table: &str, dimensions: usize) -> String {
@@ -74,6 +75,16 @@ fn build_upsert_sql(table: &str, count: usize) -> String {
         " ON CONFLICT (namespace, id) DO UPDATE SET embedding = EXCLUDED.embedding, tags = EXCLUDED.tags",
     );
     sql
+}
+
+fn tag_filter(tags: Option<&[String]>, param: &str) -> String {
+    match tags {
+        None => format!("{param}::text[] IS NULL"),
+        Some(t) if t.len() <= INDEXED_TAGS_MAX => format!("tags && {param}::text[]"),
+        Some(_) => {
+            format!("EXISTS (SELECT 1 FROM unnest(tags) tag WHERE tag = ANY({param}::text[]))")
+        }
+    }
 }
 
 async fn ddl(client: &Client, sql: &str) -> Result<(), tokio_postgres::Error> {
@@ -132,6 +143,7 @@ impl PgVectorIndex {
         let q = Vector::from(query.to_vec());
         let limit = i64::try_from(k).map_err(backend)?;
         let params: [&(dyn ToSql + Sync); 4] = [&q, &namespace, &limit, &tags];
+        let wanted = tag_filter(tags, "$4");
         let mut client = self.client().await?;
         let mut rows = Vec::new();
         let mut complete = false;
@@ -151,7 +163,7 @@ impl PgVectorIndex {
                 .query(
                     &format!(
                         "SELECT id, (1 - (embedding <=> $1))::real AS score FROM {table}
-                         WHERE namespace = $2 AND ($4::text[] IS NULL OR tags && $4)
+                         WHERE namespace = $2 AND {wanted}
                          ORDER BY embedding <=> $1, id
                          LIMIT $3"
                     ),
@@ -168,7 +180,7 @@ impl PgVectorIndex {
                     &format!(
                         "WITH scored AS MATERIALIZED (
                              SELECT id, embedding <=> $1 AS distance FROM {table}
-                             WHERE namespace = $2 AND ($4::text[] IS NULL OR tags && $4)
+                             WHERE namespace = $2 AND {wanted}
                          )
                          SELECT id, (1 - distance)::real AS score FROM scored
                          ORDER BY distance, id
@@ -195,12 +207,13 @@ impl PgVectorIndex {
         namespace: &str,
         tags: Option<&[String]>,
     ) -> Result<bool, StoreError> {
+        let wanted = tag_filter(tags, "$2");
         let row = client
             .query_one(
                 &format!(
                     "SELECT count(*) FROM (
                          SELECT 1 FROM {table}
-                         WHERE namespace = $1 AND ($2::text[] IS NULL OR tags && $2)
+                         WHERE namespace = $1 AND {wanted}
                          LIMIT {}
                      ) matches",
                     EXACT_SEARCH_MAX_ITEMS + 1

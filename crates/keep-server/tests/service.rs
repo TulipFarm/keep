@@ -478,7 +478,7 @@ async fn host_scenario(svc: &KeepService) {
         svc,
         "knowledge_search",
         json!({ "scope": scope, "query": query,
-                "source_ids": vec!["x"; 1001] }),
+                "source_ids": vec!["x"; 20_001] }),
     )
     .await;
     assert_eq!(e.code, ErrorCode::Invalid);
