@@ -143,6 +143,19 @@ fn list_marker(line: &str) -> bool {
     }
 }
 
+pub fn marker_len(text: &str) -> usize {
+    if !list_marker(text.split_inclusive('\n').next().unwrap_or_default()) {
+        return 0;
+    }
+    let mark = text.find([' ', '\t']).unwrap_or(0);
+    let rest = &text[mark..];
+    mark + rest.len() - rest.trim_start_matches([' ', '\t']).len()
+}
+
+pub fn bullet_text(text: &str) -> &str {
+    text[marker_len(text)..].trim()
+}
+
 pub fn parse(text: &str, mode: EntryMode) -> Vec<Block> {
     if text.is_empty() {
         return Vec::new();

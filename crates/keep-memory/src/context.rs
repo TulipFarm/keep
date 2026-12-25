@@ -416,8 +416,11 @@ impl crate::service::MemoryService {
         req: &ContextRequest<'_>,
         tokenizer: &dyn Tokenizer,
     ) -> Result<ContextBlock> {
-        let (tree, files) = self.snapshot(tree_id).await?;
-        assemble(&tree, &files, req, tokenizer)
+        let (tree, mut files) = self.snapshot(tree_id).await?;
+        let hidden = hide_expired(&mut files, self.now());
+        let mut block = assemble(&tree, &files, req, tokenizer)?;
+        note_expired(&mut block, hidden);
+        Ok(block)
     }
 
     pub async fn context_layers(
@@ -426,9 +429,13 @@ impl crate::service::MemoryService {
         req: &ContextRequest<'_>,
         tokenizer: &dyn Tokenizer,
     ) -> Result<ContextBlock> {
+        let now = self.now();
+        let mut hidden = 0;
         let mut snaps = Vec::with_capacity(trees.len());
         for (id, origin) in trees {
-            snaps.push((self.snapshot(id).await?, *origin));
+            let mut snap = self.snapshot(id).await?;
+            hidden += hide_expired(&mut snap.1, now);
+            snaps.push((snap, *origin));
         }
         let layers: Vec<Layer<'_>> = snaps
             .iter()
@@ -438,7 +445,27 @@ impl crate::service::MemoryService {
                 origin: Some(origin),
             })
             .collect();
-        assemble_layers(&layers, req, tokenizer)
+        let mut block = assemble_layers(&layers, req, tokenizer)?;
+        note_expired(&mut block, hidden);
+        Ok(block)
+    }
+}
+
+fn hide_expired(files: &mut [FileView], now: chrono::DateTime<chrono::Utc>) -> usize {
+    let mut hidden = 0;
+    for v in files {
+        let before = v.revision.entries.len();
+        v.revision.entries.retain(|e| !e.annotation.expired(now));
+        hidden += before - v.revision.entries.len();
+    }
+    hidden
+}
+
+fn note_expired(block: &mut ContextBlock, hidden: usize) {
+    if hidden > 0 {
+        block
+            .notes
+            .push(format!("{hidden} expired entries left out"));
     }
 }
 

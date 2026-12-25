@@ -142,31 +142,12 @@ pub struct SourceInput {
     pub metadata: BTreeMap<String, String>,
 }
 
-pub const MAX_METADATA_KEYS: usize = 16;
-
-pub const MAX_METADATA_KEY_BYTES: usize = 64;
-
-pub const MAX_METADATA_VALUE_BYTES: usize = 1024;
+pub use keep_core::metadata::{
+    MAX_METADATA_KEY_BYTES, MAX_METADATA_KEYS, MAX_METADATA_VALUE_BYTES,
+};
 
 pub fn validate_metadata(m: &BTreeMap<String, String>) -> Result<()> {
-    if m.len() > MAX_METADATA_KEYS {
-        return Err(KnowledgeError::Invalid(format!(
-            "metadata has more than {MAX_METADATA_KEYS} keys"
-        )));
-    }
-    for (k, v) in m {
-        if k.trim().is_empty() || k.len() > MAX_METADATA_KEY_BYTES {
-            return Err(KnowledgeError::Invalid(format!(
-                "metadata keys must be 1 to {MAX_METADATA_KEY_BYTES} bytes"
-            )));
-        }
-        if v.len() > MAX_METADATA_VALUE_BYTES {
-            return Err(KnowledgeError::Invalid(format!(
-                "metadata values must be at most {MAX_METADATA_VALUE_BYTES} bytes"
-            )));
-        }
-    }
-    Ok(())
+    keep_core::metadata::check_metadata("metadata", m).map_err(KnowledgeError::Invalid)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

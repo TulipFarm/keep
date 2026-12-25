@@ -25,8 +25,9 @@ use keep_memory::context::{DEFAULT_CONTEXT_TOKENS, LABEL_KNOWLEDGE, MAX_CONTEXT_
 use keep_memory::portable::{InstructionPolicy, export_bundle};
 use keep_memory::service::FileView;
 use keep_memory::{
-    ContextBudget, ContextRequest, CreateFile, Edit, ForgetSelector, Head, InMemoryJournal,
-    InMemoryLedger, KnowledgeToc, ListQuery, MemoryError, MemoryService, MetadataPatch, OpCtx,
+    ContextBudget, ContextRequest, CreateFile, Edit, Entry, EntryInput, EntryKind, EntryOutcome,
+    EntryPatch, FileRef, ForgetSelector, Head, InMemoryJournal, InMemoryLedger, KnowledgeToc,
+    ListQuery, MemoryError, MemoryService, MetadataPatch, OpCtx,
 };
 use keep_providers::{ProviderError, Tokenizer, Usage, tokenizer_for};
 use serde::de::DeserializeOwned;
@@ -661,6 +662,10 @@ impl KeepService {
             "memory_list" => self.memory_list(parse(args)?).await,
             "memory_read" => self.memory_read(parse(args)?).await,
             "memory_write" => self.memory_write(parse(args)?).await,
+            "memory_entry_add" => self.memory_entry_add(parse(args)?).await,
+            "memory_entry_list" => self.memory_entry_list(parse(args)?).await,
+            "memory_entry_update" => self.memory_entry_update(parse(args)?).await,
+            "memory_entry_remove" => self.memory_entry_remove(parse(args)?).await,
             "memory_history" => self.memory_history(parse(args)?).await,
             "memory_undo" => self.memory_undo(parse(args)?).await,
             "memory_update_metadata" => self.memory_update_metadata(parse(args)?).await,
@@ -836,12 +841,25 @@ impl KeepService {
             "updatedAt": view.file.updated_at,
             "text": revision.text(),
         });
+        let now = Utc::now();
         if req.include_entries {
             out["entries"] = revision
                 .entries
                 .iter()
-                .map(|e| json!({ "entryId": e.entry_id, "text": e.text }))
+                .map(|e| {
+                    let mut v = entry_json(e, now);
+                    v["text"] = json!(e.text);
+                    v
+                })
                 .collect();
+        }
+        let expired = revision
+            .entries
+            .iter()
+            .filter(|e| e.annotation.expired(now))
+            .count();
+        if expired > 0 {
+            out["expiredEntries"] = json!(expired);
         }
         Ok(out)
     }
@@ -908,6 +926,110 @@ impl KeepService {
         v["path"] = json!(req.path);
         v["created"] = json!(created && !out.replayed);
         v["revisionId"] = json!(out.head.revision_id);
+        Ok(v)
+    }
+
+    pub async fn memory_entry_add(&self, req: MemoryEntryAddReq) -> Result<Value, ApiError> {
+        let scope = self.scope(req.scope.as_ref())?;
+        let file = file_ref(&req)?;
+        let tree = self.tree(&scope).await?;
+        let input = EntryInput {
+            text: req.text,
+            kind: req.kind,
+            fields: req.fields,
+            sources: req.sources,
+            expires_at: parse_time_opt("expires_at", req.expires_at.as_deref())?,
+            keep_newest: req.keep_newest,
+            description: req.description,
+        };
+        let ctx = self.ctx(&scope, req.idempotency_key);
+        let out = self.memory.add_entry(&ctx, &tree, &file, &input).await?;
+        let mut v = entry_write_json(&scope, &out);
+        v["created"] = json!(out.change.created && !out.write.replayed);
+        v["merged"] = json!(out.change.merged);
+        v["droppedSources"] = json!(out.change.dropped_sources);
+        v["trimmed"] = json!(out.change.trimmed);
+        v["expired"] = json!(out.change.expired);
+        Ok(v)
+    }
+
+    pub async fn memory_entry_list(&self, req: MemoryEntryListReq) -> Result<Value, ApiError> {
+        let scope = self.scope(req.scope.as_ref())?;
+        let tree = self.tree(&scope).await?;
+        let id = self.resolve(&tree, &req, false).await?;
+        let view = self.memory.view(&tree, &id).await?;
+        let now = Utc::now();
+        let mut entries: Vec<(usize, &Entry)> = view
+            .revision
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.kind == EntryKind::Bullet)
+            .filter(|(_, e)| req.kind.is_none() || e.annotation.kind == req.kind)
+            .collect();
+        let expired = entries
+            .iter()
+            .filter(|(_, e)| e.annotation.expired(now))
+            .count();
+        entries.retain(|(_, e)| req.include_expired || !e.annotation.expired(now));
+        entries.sort_by_key(|(i, e)| std::cmp::Reverse((e.updated_at, *i)));
+        Ok(json!({
+            "scope": scope.label(),
+            "memoryId": id,
+            "path": view.file.meta.path,
+            "revisionId": view.file.head_revision_id,
+            "entries": entries.iter().map(|(_, e)| entry_json(e, now)).collect::<Vec<_>>(),
+            "expired": expired,
+        }))
+    }
+
+    pub async fn memory_entry_update(&self, req: MemoryEntryUpdateReq) -> Result<Value, ApiError> {
+        let scope = self.scope(req.scope.as_ref())?;
+        let file = file_ref(&req)?;
+        let tree = self.tree(&scope).await?;
+        let patch = EntryPatch {
+            text: req.text,
+            kind: req.kind,
+            fields: req.fields,
+            sources: req.sources,
+            expires_at: match req.expires_at.as_deref() {
+                None => None,
+                Some("") => Some(None),
+                Some(t) => Some(Some(parse_time("expires_at", t)?)),
+            },
+        };
+        let expected = req.expected_revision_id.as_deref();
+        let out = self
+            .memory
+            .update_entry(
+                &self.ctx(&scope, None),
+                &tree,
+                &file,
+                expected,
+                &req.entry_id,
+                &patch,
+            )
+            .await?;
+        Ok(entry_write_json(&scope, &out))
+    }
+
+    pub async fn memory_entry_remove(&self, req: MemoryEntryRemoveReq) -> Result<Value, ApiError> {
+        let scope = self.scope(req.scope.as_ref())?;
+        let file = file_ref(&req)?;
+        let tree = self.tree(&scope).await?;
+        let expected = req.expected_revision_id.as_deref();
+        let out = self
+            .memory
+            .remove_entries(
+                &self.ctx(&scope, None),
+                &tree,
+                &file,
+                expected,
+                &req.entry_ids,
+            )
+            .await?;
+        let mut v = entry_write_json(&scope, &out);
+        v["removed"] = json!(out.change.removed);
         Ok(v)
     }
 
@@ -2252,6 +2374,49 @@ fn write_json(scope: &Scope, out: &keep_memory::service::WriteOutcome) -> Value 
     let mut v = to_value(out);
     v["scope"] = json!(scope.label());
     v["revisionId"] = json!(out.head.revision_id);
+    v
+}
+
+fn file_ref(req: &impl NamesFile) -> Result<FileRef, ApiError> {
+    match (req.memory_id(), req.path()) {
+        (Some(id), _) => Ok(FileRef::Id(id.to_owned())),
+        (None, Some(path)) => Ok(FileRef::Path(path.to_owned())),
+        (None, None) => Err(ApiError::invalid("give a path or a memory_id")),
+    }
+}
+
+fn entry_json(e: &Entry, now: DateTime<Utc>) -> Value {
+    let mut v = json!({
+        "entryId": e.entry_id,
+        "text": keep_memory::codec::bullet_text(&e.text),
+        "createdAt": e.created_at,
+        "updatedAt": e.updated_at,
+    });
+    let a = &e.annotation;
+    if let Some(kind) = &a.kind {
+        v["kind"] = json!(kind);
+    }
+    if !a.fields.is_empty() {
+        v["fields"] = json!(a.fields);
+    }
+    if !a.sources.is_empty() {
+        v["sources"] = json!(a.sources);
+    }
+    if let Some(t) = a.expires_at {
+        v["expiresAt"] = json!(t);
+        if a.expired(now) {
+            v["expired"] = json!(true);
+        }
+    }
+    v
+}
+
+fn entry_write_json(scope: &Scope, out: &EntryOutcome) -> Value {
+    let mut v = write_json(scope, &out.write);
+    v["path"] = json!(out.path);
+    if let Some(e) = &out.entry {
+        v["entry"] = entry_json(e, Utc::now());
+    }
     v
 }
 

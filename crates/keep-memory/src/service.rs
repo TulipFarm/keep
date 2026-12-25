@@ -1,9 +1,12 @@
+pub mod entries;
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Duration, Utc};
 use keep_core::memory::{BehaviorHint, Category, MemoryLimits};
+use keep_core::metadata::check_metadata;
 use keep_core::{canonical_json, sha256_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -14,8 +17,8 @@ use crate::digest::hmac_sha256_hex;
 use crate::error::{LimitKind, MemoryError, Result};
 use crate::ledger::{ErasureJournal, LedgerTx, MemoryLedger};
 use crate::model::{
-    Annotation, ChangeKind, Entry, ErasureRecord, FileMeta, FileRecord, Head, Receipt,
-    ReceiptOutcome, Revision, TreeRecord,
+    Annotation, ChangeKind, Entry, EntryChange, ErasureRecord, FileMeta, FileRecord, Head,
+    MAX_SOURCES, Receipt, ReceiptOutcome, Revision, TreeRecord,
 };
 use crate::path;
 
@@ -260,6 +263,8 @@ pub struct WriteOutcome {
     pub tree_revision: u64,
     pub changed: bool,
     pub replayed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<EntryChange>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -333,6 +338,7 @@ enum Content {
     Same,
     Text(String),
     Entries(Vec<Entry>),
+    Confirmed(Vec<Entry>),
     Realign(Vec<Entry>, String),
 }
 
@@ -384,7 +390,7 @@ impl MemoryService {
         &self.limits
     }
 
-    fn now(&self) -> DateTime<Utc> {
+    pub(crate) fn now(&self) -> DateTime<Utc> {
         micros(self.clock.now())
     }
 
@@ -1340,14 +1346,16 @@ impl MemoryService {
             parents,
         } = draft;
         let old_entries: &[Entry] = head.as_ref().map(|h| h.entries.as_slice()).unwrap_or(&[]);
+        let confirmed = matches!(content, Content::Confirmed(_));
         let entries = match content {
             Content::Same => old_entries.to_vec(),
-            Content::Entries(e) => e,
+            Content::Entries(e) | Content::Confirmed(e) => e,
             Content::Text(text) => self.align_text(old_entries, &text, &meta, ctx, now)?,
             Content::Realign(base, text) => self.align_text(&base, &text, &meta, ctx, now)?,
         };
         let version = version_hash(&meta, &entries);
         if let (Some(file), Some(h)) = (&current, &head)
+            && !confirmed
             && h.version == version
             && h.meta == meta
         {
@@ -1537,6 +1545,7 @@ impl MemoryService {
                     tree_revision: o.tree_revision,
                     changed: false,
                     replayed: true,
+                    entry: o.entry.clone(),
                 })),
                 (None, _) | (_, None) => Err(MemoryError::IdempotencyKeyRetired),
                 _ => Err(MemoryError::IdempotencyConflict),
@@ -1571,6 +1580,7 @@ impl MemoryService {
                 version: Some(outcome.head.version.clone()),
                 seq: Some(outcome.seq),
                 tree_revision: outcome.tree_revision,
+                entry: outcome.entry.clone(),
             }),
             created_at: now,
         })
@@ -1596,6 +1606,7 @@ fn outcome(file: &FileRecord, tree: &TreeRecord, changed: bool) -> WriteOutcome 
         tree_revision: tree.tree_revision,
         changed,
         replayed: false,
+        entry: None,
     }
 }
 
@@ -1701,11 +1712,20 @@ fn validate_display_name(name: &str) -> Result<()> {
 }
 
 fn validate_annotation(a: &Annotation) -> Result<()> {
-    if a.sources.len() > 16 || a.sources.iter().any(|s| s.len() > 512) {
+    if a.sources.len() > MAX_SOURCES || a.sources.iter().any(|s| s.len() > 512) {
+        return Err(MemoryError::InvalidRequest(format!(
+            "at most {MAX_SOURCES} sources of up to 512 bytes"
+        )));
+    }
+    if a.kind
+        .as_ref()
+        .is_some_and(|k| k.trim().is_empty() || k.len() > 64 || k.chars().any(char::is_control))
+    {
         return Err(MemoryError::InvalidRequest(
-            "at most 16 sources of up to 512 bytes".into(),
+            "a kind is 1 to 64 bytes on one line".into(),
         ));
     }
+    check_metadata("fields", &a.fields).map_err(MemoryError::InvalidRequest)?;
     if a.note.as_ref().is_some_and(|n| n.len() > 1024) {
         return Err(MemoryError::InvalidRequest(
             "notes are at most 1 KiB".into(),
@@ -1755,6 +1775,10 @@ fn scrub(head: &Revision, selector: &ForgetSelector) -> (FileMeta, Content) {
                     {
                         e.annotation.note = None;
                     }
+                    e.annotation.kind.take_if(|k| k.contains(text.as_str()));
+                    e.annotation
+                        .fields
+                        .retain(|k, v| !k.contains(text.as_str()) && !v.contains(text.as_str()));
                     e
                 })
                 .filter(|e| !e.text.is_empty())
