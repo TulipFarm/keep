@@ -213,6 +213,8 @@ the subcommand.
 | `--model-budget-input-tokens` | `KEEP_MODEL_BUDGET_INPUT_TOKENS` | 100000000 | Most input tokens per process |
 | `--model-budget-output-tokens` | `KEEP_MODEL_BUDGET_OUTPUT_TOKENS` | 20000000 | Most output tokens per process |
 | `--no-model-extraction` | `KEEP_NO_MODEL_EXTRACTION` | off | Use the model for `knowledge_summarize` only; extraction stays rule-based |
+| `--auto-summarize` | `KEEP_AUTO_SUMMARIZE` | off | Write a summary of each conversation once it goes quiet; see [Stored summaries](#stored-summaries). Needs a model endpoint |
+| `--summary-quiet-secs` | `KEEP_SUMMARY_QUIET_SECS` | 600 | Seconds without a new turn before a conversation is summarized; 1 to 604800 |
 
 ### Embeddings
 
@@ -321,6 +323,36 @@ Azure styles unless `KEEP_MODEL_AUTH_HEADER` says otherwise.
 
 The same model serves `knowledge_summarize`. Without a model configured that
 tool returns `unavailable` with reason `MODEL_NOT_CONFIGURED`.
+
+### Stored summaries
+
+`knowledge_summarize` with a `source_id` keeps the summary it writes. The
+next call returns the kept one with `reused: true` and zero `usage`, and
+makes no model call. A new summary is written when the source's turns
+changed, or when the server uses another model or prompt. Summaries of
+`text` and `episodes` are never kept.
+
+A summary is deleted as soon as a turn is added to its source or removed
+from it, and when the source is forgotten. If the source is forgotten while
+the model is writing, nothing is stored and the call returns `not_found`.
+
+By default a summary is written only when a caller asks. With
+`--auto-summarize`, the server also writes one for each conversation (a
+source ingested as `episodes`) that has had no new turn for
+`--summary-quiet-secs`:
+
+- It costs about one model call per conversation each time it goes quiet,
+  within the same `--model-budget-*` limits. This includes conversations
+  from a bulk import, so leave it off for an import you do not want to pay
+  to summarize.
+- Documents ingested as `text` are summarized only when asked, and so are
+  conversations ingested while the switch was off.
+- Each server writes one summary at a time. With a Postgres profile the
+  waiting list survives a restart, and several servers share it.
+- A failed call is tried three times, with a growing wait. After that the
+  conversation waits until it changes or a caller asks. When the model
+  budget is spent, the server tries again every hour.
+- Without `KEEP_MODEL_ENDPOINT` the server refuses to start.
 
 ### Receipts and the data directory
 
@@ -464,7 +496,7 @@ input schema is in `tools/list`, or `GET /v1/tools` over HTTP.
 | `knowledge_forget_source` | `POST /v1/knowledge/forget_source` | Erase one source and everything derived only from it. Returns a receipt. |
 | `knowledge_forget_sources` | `POST /v1/knowledge/forget_sources` | Erase 1 to 1,000 `source_ids` in one pass. Returns `forgotten`, a receipt per erased source, and `missing`, the ids the scope does not hold. |
 | `knowledge_status` | `POST /v1/knowledge/status` | Background job counts and enrichment state for the scope only |
-| `knowledge_summarize` | `POST /v1/knowledge/summarize` | A few sentences summarizing one readable `source_id`, some `text`, or `episodes` (at most 200 turns, 200,000 characters), written by the configured model; see [Model-backed extraction](#model-backed-extraction-and-summaries). Needs `read`. |
+| `knowledge_summarize` | `POST /v1/knowledge/summarize` | A few sentences summarizing one readable `source_id`, some `text`, or `episodes` (at most 200 turns, 200,000 characters), written by the configured model. A source's summary is kept and `reused` until it changes; see [Stored summaries](#stored-summaries). Needs `read`. |
 | `scope_delete` | `POST /v1/scope/delete` | Erase all Memory and Knowledge of a project, of the personal scope, or of a user with every project. Needs the `admin` permission; see [Erasing a whole scope](#erasing-a-whole-scope). |
 | `knowledge_rebuild_projection` | `POST /v1/knowledge/rebuild_projection` | Re-embed the scope user's whole corpus into the vector index from the records. Needs the `admin` permission. |
 
@@ -995,4 +1027,4 @@ This is an alpha.
 - `knowledge_ingest` does not return an operation id; poll
   `knowledge_status`, or use `knowledge_ingest_batch`.
 - Model-backed extraction reads each episode alone, and `knowledge_ingest`
-  waits for it. Summaries are not stored.
+  waits for it.

@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
+use keep_knowledge::assembly;
 use keep_knowledge::engine::{EpisodeInput, SourceInput};
 use keep_knowledge::fusion::rrf;
 use keep_knowledge::session_extract::SessionExtractor;
@@ -66,7 +67,7 @@ struct FactsState {
     missing: usize,
     summarizer: Option<Arc<SessionSummarizer>>,
     summary_tokens: usize,
-    summaries: HashMap<String, Arc<Vec<crate::facts::SummaryLine>>>,
+    summaries: HashMap<String, Arc<Vec<assembly::SummaryLine>>>,
     source_times: HashMap<String, HashMap<String, crate::v5::SourceSnippet>>,
 }
 
@@ -315,8 +316,8 @@ impl KnowledgeArms {
         opts: FactOptions,
         window: Option<&TimeWindow>,
         prune: Option<&FactPrune>,
-    ) -> anyhow::Result<(crate::facts::FactsBlock, String)> {
-        use crate::facts::{FactLine, assemble, group_lines, rank_groups};
+    ) -> anyhow::Result<(assembly::FactsBlock, String)> {
+        use keep_knowledge::assembly::{FactLine, assemble, group_lines, rank_groups};
         let corpus = self.facts_corpus(history).await?;
         let loaded = self.load_facts(&corpus).await?;
         let as_of = query.asked_at.map_or_else(AsOf::now, AsOf::known_at);
@@ -426,7 +427,7 @@ impl KnowledgeArms {
             None
         };
         if let Some(g) = &grounding {
-            opening = format!("{}\n", crate::facts::grounding_line(g));
+            opening = format!("{}\n", assembly::grounding_line(g));
         }
         if let Some(w) = window {
             let inside: Vec<String> = lists[0]
@@ -439,12 +440,12 @@ impl KnowledgeArms {
                 .cloned()
                 .collect();
             lists.push(inside);
-            opening.push_str(&format!("{}\n", crate::facts::window_line(w)));
+            opening.push_str(&format!("{}\n", assembly::window_line(w)));
         }
         let mut fused: Vec<String> = rrf(&lists, rrf_k).into_iter().map(|(id, _)| id).collect();
         let mut expanded = 0;
         if opts.expand {
-            let extra = crate::facts::expansion(&lines, &fused, &lists[0], &people);
+            let extra = assembly::expansion(&lines, &fused, &lists[0], &people);
             expanded = extra.len();
             if !extra.is_empty() {
                 lists.push(extra);
@@ -470,9 +471,9 @@ impl KnowledgeArms {
         }
         let other_facts = grounding
             .as_ref()
-            .map(|g| crate::v5::other_fact_ids(&lines, g))
+            .map(|g| assembly::other_fact_ids(&lines, g))
             .unwrap_or_default();
-        let other = |group: &crate::facts::FactGroup| {
+        let other = |group: &assembly::FactGroup| {
             group
                 .lines
                 .iter()
@@ -486,7 +487,7 @@ impl KnowledgeArms {
             }
         }
         let mut ranked = if opts.fact_selection {
-            crate::v5::individual_groups(lines, &fused)
+            assembly::individual_groups(lines, &fused)
         } else {
             rank_groups(group_lines(lines), &fused)
         };
@@ -499,10 +500,10 @@ impl KnowledgeArms {
             self.tokenizer.count(&opening) + 1
         };
         let mut block = match &grounding {
-            Some(g) => crate::facts::assemble_grounded(
+            Some(g) => assembly::assemble_grounded(
                 &ranked,
                 other,
-                &crate::facts::other_heading(g),
+                &assembly::other_heading(g),
                 budget.saturating_sub(opening_tokens),
                 self.tokenizer.as_ref(),
             ),
@@ -551,24 +552,24 @@ impl KnowledgeArms {
         if opts.expand {
             method.push_str(&format!(
                 " expand(seeds={},added={expanded})",
-                crate::facts::EXPAND_SEEDS
+                assembly::EXPAND_SEEDS
             ));
         }
         Ok((block, method))
     }
 
-    fn session_summaries(&mut self, history: &History) -> Arc<Vec<crate::facts::SummaryLine>> {
+    fn session_summaries(&mut self, history: &History) -> Arc<Vec<assembly::SummaryLine>> {
         let state = self.facts.as_mut().expect("facts enabled");
         if let Some(s) = state.summaries.get(&history.id) {
             return s.clone();
         }
-        let mut lines: Vec<crate::facts::SummaryLine> = match &state.summarizer {
+        let mut lines: Vec<assembly::SummaryLine> = match &state.summarizer {
             Some(summarizer) => history
                 .sessions
                 .iter()
                 .filter_map(|s| {
                     let text = summarizer.cached(&crate::facts::session_input(s))?;
-                    (!text.is_empty()).then(|| crate::facts::SummaryLine {
+                    (!text.is_empty()).then(|| assembly::SummaryLine {
                         session: s.id.clone(),
                         date: s.date.map(|d| d.date_naive()),
                         text,
@@ -589,7 +590,7 @@ impl KnowledgeArms {
         query: &Query,
         budget: usize,
         window: Option<&TimeWindow>,
-    ) -> anyhow::Result<(crate::facts::SummariesBlock, String)> {
+    ) -> anyhow::Result<(assembly::SummariesBlock, String)> {
         let all = self.session_summaries(history);
         let asked = query.asked_at.map(|t| t.date_naive());
         let known: Vec<usize> = (0..all.len())
@@ -609,9 +610,9 @@ impl KnowledgeArms {
         .into_iter()
         .map(|h| h.id)
         .collect();
-        let as_lines: Vec<crate::facts::FactLine> = known
+        let as_lines: Vec<assembly::FactLine> = known
             .iter()
-            .map(|&i| crate::facts::FactLine {
+            .map(|&i| assembly::FactLine {
                 id: i.to_string(),
                 subject: String::new(),
                 predicate: String::new(),
@@ -645,8 +646,7 @@ impl KnowledgeArms {
             .into_iter()
             .filter_map(|(id, _)| id.parse().ok())
             .collect();
-        let block =
-            crate::facts::assemble_summaries(&all, &ranked, budget, self.tokenizer.as_ref());
+        let block = assembly::assemble_summaries(&all, &ranked, budget, self.tokenizer.as_ref());
         let method = format!(
             "summaries=summarize({}) rank=rrf(k={rrf_k};bm25,dense{}) {} of {} sessions budget={budget}",
             self.facts
@@ -689,7 +689,7 @@ impl KnowledgeArms {
 
     async fn dense_facts(
         &mut self,
-        lines: &[crate::facts::FactLine],
+        lines: &[assembly::FactLine],
         question: &str,
     ) -> anyhow::Result<Vec<String>> {
         let state = self.facts.as_mut().expect("facts enabled");
@@ -1150,7 +1150,7 @@ impl KnowledgeArms {
         let turns = TurnIndex::new(history);
         let people = participants(history);
         let focused = focus
-            .then(|| crate::v8::focus_query(&query.text, &people))
+            .then(|| assembly::focus_query(&query.text, &people))
             .flatten();
         let ranked_query = match &focused {
             Some(text) => Query {
@@ -1460,7 +1460,7 @@ impl KnowledgeArms {
                     .await?;
                 (b, format!("{m};"))
             } else {
-                (crate::facts::SummariesBlock::default(), String::new())
+                (assembly::SummariesBlock::default(), String::new())
             };
             let mut header = String::new();
             if !profile.text.is_empty() {
@@ -1719,7 +1719,7 @@ struct FactPrune {
 }
 
 impl FactPrune {
-    fn keeps(&self, line: &crate::facts::FactLine, changed: bool) -> bool {
+    fn keeps(&self, line: &assembly::FactLine, changed: bool) -> bool {
         self.only.contains(&line.id)
             && (changed
                 || line.age_days.is_some()
@@ -1937,7 +1937,7 @@ fn memory_unit(turn_id: &str, line: &str, turns: &TurnIndex) -> Unit {
 #[cfg(test)]
 mod tests {
     use super::FactPrune;
-    use crate::facts::FactLine;
+    use keep_knowledge::assembly::FactLine;
     use keep_knowledge::model::{FactStatus, TimeBasis};
 
     fn fact(id: &str, turns: &[&str], age_days: Option<i64>) -> FactLine {

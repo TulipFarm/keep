@@ -1,3 +1,4 @@
+pub mod assembly;
 pub mod budget;
 pub mod chunking;
 pub mod engine;
@@ -17,6 +18,7 @@ pub mod session_extract;
 pub mod session_summary;
 mod snapshot;
 pub mod subject;
+pub mod summary;
 pub mod temporal;
 pub mod time_ref;
 

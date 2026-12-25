@@ -21,6 +21,7 @@ use crate::operation::{
     DocumentError, DocumentResult, DocumentState, OperationCounts, OperationPage, OperationRef,
     PageRequest, Recorded, writable,
 };
+use crate::summary::{StoredSummary, SummaryClaim, SummarySaved, digest_of};
 
 const MIGRATIONS: &[(&str, &str)] = &[
     (
@@ -51,6 +52,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "knowledge_0008_ingest_operations",
         include_str!("../migrations/knowledge_0008_ingest_operations.sql"),
+    ),
+    (
+        "knowledge_0009_summaries",
+        include_str!("../migrations/knowledge_0009_summaries.sql"),
     ),
 ];
 
@@ -798,6 +803,27 @@ impl PgLedger {
         enqueue_tx(&tx, corpus, &jobs, batch.now).await?;
         if report.source_created || report.replaced || report.episodes_added > 0 {
             bump(&tx, corpus, &src.partition).await?;
+        }
+        if report.changed_episodes() {
+            if old.is_some() {
+                tx.execute(
+                    "DELETE FROM knowledge_summaries WHERE corpus = $1 AND source_id = $2",
+                    &[&corpus, &src.id],
+                )
+                .await
+                .map_err(db)?;
+            }
+            if let Some(due) = batch.summary_due {
+                tx.execute(
+                    "INSERT INTO knowledge_summary_queue (corpus, source_id, due_at)
+                     VALUES ($1, $2, $3)
+                     ON CONFLICT (corpus, source_id)
+                     DO UPDATE SET due_at = excluded.due_at, attempts = 0",
+                    &[&corpus, &src.id, &due],
+                )
+                .await
+                .map_err(db)?;
+            }
         }
         if let Some(operation) = &batch.operation {
             let result = DocumentResult::of(&src.id, &report);
@@ -2119,6 +2145,138 @@ impl Ledger for PgLedger {
             .await
             .map_err(db)?;
         Ok(n as usize)
+    }
+
+    async fn summary(&self, corpus: &str, source_id: &str) -> Result<Option<StoredSummary>> {
+        let c = self.client().await?;
+        let row = c
+            .query_opt(
+                "SELECT body, model, prompt_version, content_digest, created_at
+                 FROM knowledge_summaries WHERE corpus = $1 AND source_id = $2",
+                &[&corpus, &source_id],
+            )
+            .await
+            .map_err(db)?;
+        Ok(row.map(|r| StoredSummary {
+            text: r.get(0),
+            model: r.get(1),
+            prompt_version: r.get(2),
+            digest: r.get(3),
+            created_at: r.get(4),
+        }))
+    }
+
+    async fn save_summary(
+        &self,
+        corpus: &str,
+        source_id: &str,
+        summary: &StoredSummary,
+    ) -> Result<SummarySaved> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        let source = tx
+            .query_opt(
+                "SELECT 1 FROM knowledge_sources WHERE corpus = $1 AND id = $2 FOR UPDATE",
+                &[&corpus, &source_id],
+            )
+            .await
+            .map_err(db)?;
+        if source.is_none() {
+            return Ok(SummarySaved::SourceMissing);
+        }
+        let held = tx
+            .query(
+                "SELECT id, content_hash FROM knowledge_episodes WHERE corpus = $1 AND source_id = $2",
+                &[&corpus, &source_id],
+            )
+            .await
+            .map_err(db)?;
+        if digest_of(held.iter().map(|r| (r.get(0), r.get(1))).collect()) != summary.digest {
+            return Ok(SummarySaved::Changed);
+        }
+        tx.execute(
+            "INSERT INTO knowledge_summaries
+             (corpus, source_id, body, model, prompt_version, content_digest, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (corpus, source_id) DO UPDATE SET
+               body = excluded.body, model = excluded.model,
+               prompt_version = excluded.prompt_version,
+               content_digest = excluded.content_digest, created_at = excluded.created_at",
+            &[
+                &corpus,
+                &source_id,
+                &summary.text,
+                &summary.model,
+                &summary.prompt_version,
+                &summary.digest,
+                &summary.created_at,
+            ],
+        )
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(SummarySaved::Saved)
+    }
+
+    async fn claim_summary(
+        &self,
+        now: Time,
+        lease: chrono::Duration,
+    ) -> Result<Option<SummaryClaim>> {
+        let c = self.client().await?;
+        let row = c
+            .query_opt(
+                "WITH next AS MATERIALIZED (
+                   SELECT corpus, source_id FROM knowledge_summary_queue
+                   WHERE due_at <= $1 ORDER BY due_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+                 UPDATE knowledge_summary_queue q SET due_at = $2 FROM next
+                 WHERE q.corpus = next.corpus AND q.source_id = next.source_id
+                 RETURNING q.corpus, q.source_id, q.due_at, q.attempts",
+                &[&now, &(now + lease)],
+            )
+            .await
+            .map_err(db)?;
+        Ok(row.map(|r| SummaryClaim {
+            corpus: r.get(0),
+            source_id: r.get(1),
+            due_at: r.get(2),
+            attempts: r.get(3),
+        }))
+    }
+
+    async fn postpone_summary(
+        &self,
+        claim: &SummaryClaim,
+        until: Time,
+        attempts: i32,
+    ) -> Result<()> {
+        let c = self.client().await?;
+        c.execute(
+            "UPDATE knowledge_summary_queue SET due_at = $4, attempts = $5
+             WHERE corpus = $1 AND source_id = $2 AND due_at = $3",
+            &[
+                &claim.corpus,
+                &claim.source_id,
+                &claim.due_at,
+                &until,
+                &attempts,
+            ],
+        )
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn finish_summary(&self, claim: &SummaryClaim) -> Result<()> {
+        let c = self.client().await?;
+        c.execute(
+            "DELETE FROM knowledge_summary_queue
+             WHERE corpus = $1 AND source_id = $2 AND due_at = $3",
+            &[&claim.corpus, &claim.source_id, &claim.due_at],
+        )
+        .await
+        .map_err(db)?;
+        Ok(())
     }
 
     async fn erasure_journal(&self) -> Result<Vec<ErasureEntry>> {

@@ -6,12 +6,15 @@ use anyhow::{Context as _, anyhow, bail};
 use axum::http::HeaderMap;
 use chrono::{DateTime, NaiveDate, Utc};
 use keep_knowledge::engine::JobRetention;
+use keep_knowledge::ledger::MAX_JOB_ATTEMPTS;
+use keep_knowledge::memory_ledger::LEASE_SECONDS;
 use keep_knowledge::model::{FactStatus, JobCounts, Lane, digest_hex};
 use keep_knowledge::operation::{
     DocumentError, DocumentResult, DocumentState, OperationRef, PageRequest,
 };
 use keep_knowledge::session_extract::{SessionExtractor, SessionInput, SessionTurn, text_turns};
 use keep_knowledge::session_summary::SessionSummarizer;
+use keep_knowledge::summary::{StoredSummary, SummaryClaim, SummarySaved, content_digest};
 use keep_knowledge::{
     Access, AsOf, DEFAULT_EVIDENCE_TOKENS, EpisodeInput, EvidenceAllowance, IndexRequest,
     Knowledge, KnowledgeConfig, KnowledgeError, MAX_EVIDENCE_TOKENS, SearchRequest, SourceInput,
@@ -24,7 +27,7 @@ use keep_memory::{
     ContextBudget, ContextRequest, CreateFile, Edit, ForgetSelector, Head, InMemoryJournal,
     InMemoryLedger, KnowledgeToc, ListQuery, MemoryError, MemoryService, MetadataPatch, OpCtx,
 };
-use keep_providers::{ProviderError, Tokenizer, tokenizer_for};
+use keep_providers::{ProviderError, Tokenizer, Usage, tokenizer_for};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -52,6 +55,13 @@ const WORKER_BATCHES: usize = 200;
 
 pub const WORKER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
+const SUMMARY_BUDGET_WAIT: chrono::Duration = chrono::Duration::hours(1);
+
+struct SourceText {
+    session: SessionInput,
+    digest: String,
+}
+
 pub struct ServiceOptions {
     pub defaults: Scope,
 
@@ -77,6 +87,40 @@ pub struct ServiceOptions {
     pub auto_curate: bool,
 
     pub telemetry: Option<Arc<Telemetry>>,
+}
+
+fn seconds(d: std::time::Duration) -> chrono::Duration {
+    chrono::Duration::seconds(d.as_secs() as i64)
+}
+
+fn source_not_found(id: &str) -> ApiError {
+    ApiError::not_found(format!("source {id:?}"))
+}
+
+fn model_error(e: ProviderError) -> ApiError {
+    match e {
+        ProviderError::BudgetExhausted { .. } => {
+            ApiError::new(ErrorCode::BudgetExceeded, format!("model budget: {e}"))
+                .with_reason("MODEL_BUDGET_EXHAUSTED")
+        }
+        e => ApiError::new(ErrorCode::Unavailable, format!("model call failed: {e}"))
+            .with_reason("PROVIDER"),
+    }
+}
+
+fn check_summary_size(session: &SessionInput) -> Result<(), ApiError> {
+    let chars: usize = session.turns.iter().map(|t| t.text.chars().count()).sum();
+    if chars > MAX_SUMMARIZE_CHARS {
+        return Err(ApiError::new(
+            ErrorCode::LimitExceeded,
+            format!("{chars} characters to summarize; the limit is {MAX_SUMMARIZE_CHARS}"),
+        )
+        .with_reason("SUMMARIZE_TOO_LARGE"));
+    }
+    if session.turns.iter().all(|t| t.text.trim().is_empty()) {
+        return Err(ApiError::invalid("nothing to summarize: the text is empty"));
+    }
+    Ok(())
 }
 
 impl ServiceOptions {
@@ -141,6 +185,9 @@ impl KeepService {
                 let sx =
                     SessionExtractor::new(Some(m.chat.clone()), m.id.clone(), None, m.reply_tokens);
                 knowledge = knowledge.with_session_extractor(Arc::new(sx), m.concurrency);
+            }
+            if let Some(quiet) = m.summary_quiet {
+                knowledge = knowledge.with_summaries_after(seconds(quiet));
             }
             summarizer = Some(
                 SessionSummarizer::new(Some(m.chat.clone()), m.id.clone(), None, m.reply_tokens)
@@ -379,25 +426,161 @@ impl KeepService {
     ) -> tokio::task::JoinHandle<()> {
         let service = Arc::clone(self);
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(every);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut failing = false;
+            tokio::join!(service.job_loop(every), service.summary_loop(every));
+        })
+    }
+
+    async fn job_loop(&self, every: std::time::Duration) {
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut failing = false;
+        loop {
+            tick.tick().await;
+            match self.run_due_jobs().await {
+                Ok(_) if failing => {
+                    failing = false;
+                    eprintln!("keep: background jobs running again");
+                }
+                Ok(_) => {}
+                Err(e) if !failing => {
+                    failing = true;
+                    eprintln!("keep: background jobs paused: {}", e.code.as_str());
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    async fn summary_loop(&self, every: std::time::Duration) {
+        let (Some(summarizer), Some(model)) = (&self.summarizer, &self.model) else {
+            return;
+        };
+        let Some(quiet) = model.summary_quiet else {
+            return;
+        };
+        let mut tick = tokio::time::interval(every.min(quiet / 4));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut failing = false;
+        loop {
+            tick.tick().await;
             loop {
-                tick.tick().await;
-                match service.run_due_jobs().await {
-                    Ok(_) if failing => {
+                match self.summarize_next(summarizer, model, seconds(quiet)).await {
+                    Ok(true) if failing => {
                         failing = false;
-                        eprintln!("keep: background jobs running again");
+                        eprintln!("keep: automatic summaries running again");
                     }
-                    Ok(_) => {}
-                    Err(e) if !failing => {
-                        failing = true;
-                        eprintln!("keep: background jobs paused: {}", e.code.as_str());
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        if !failing {
+                            failing = true;
+                            let why = e.reason.as_deref().unwrap_or(e.code.as_str());
+                            eprintln!("keep: automatic summaries paused: {why}");
+                        }
+                        break;
                     }
-                    Err(_) => {}
                 }
             }
-        })
+        }
+    }
+
+    async fn summarize_next(
+        &self,
+        summarizer: &SessionSummarizer,
+        model: &ModelSetup,
+        quiet: chrono::Duration,
+    ) -> Result<bool, ApiError> {
+        let ledger = self.knowledge.ledger();
+        let lease = seconds(model.timeout) + chrono::Duration::seconds(LEASE_SECONDS);
+        let Some(claim) = ledger.claim_summary(self.knowledge.now(), lease).await? else {
+            return Ok(false);
+        };
+        let SummaryClaim {
+            corpus, source_id, ..
+        } = &claim;
+        let text = match self.source_text(corpus, source_id).await {
+            Ok(text) if check_summary_size(&text.session).is_ok() => text,
+            Err(e) if e.code == ErrorCode::Unavailable => return Err(e),
+            _ => {
+                ledger.finish_summary(&claim).await?;
+                return Ok(true);
+            }
+        };
+        let stored = self
+            .stored_summary(corpus, source_id, &text.digest, summarizer, model)
+            .await?;
+        if stored.is_some() {
+            ledger.finish_summary(&claim).await?;
+            return Ok(true);
+        }
+        let written = match summarizer.summarize(&text.session).await {
+            Ok(s) if s.text.is_empty() => Err(ProviderError::Malformed {
+                message: "the summary is empty".into(),
+            }),
+            other => other,
+        };
+        let now = self.knowledge.now();
+        match written {
+            Ok(s) => {
+                let summary = self.summary_record(s.text, text.digest, summarizer, model);
+                match ledger.save_summary(corpus, source_id, &summary).await? {
+                    SummarySaved::Changed => {
+                        ledger.postpone_summary(&claim, now + quiet, 0).await?;
+                    }
+                    _ => ledger.finish_summary(&claim).await?,
+                }
+                Ok(true)
+            }
+            Err(e) => {
+                let attempts = claim.attempts + 1;
+                if matches!(e, ProviderError::BudgetExhausted { .. }) {
+                    ledger
+                        .postpone_summary(&claim, now + SUMMARY_BUDGET_WAIT, claim.attempts)
+                        .await?;
+                } else if attempts >= MAX_JOB_ATTEMPTS {
+                    ledger.finish_summary(&claim).await?;
+                } else {
+                    ledger
+                        .postpone_summary(&claim, now + quiet * attempts, attempts)
+                        .await?;
+                }
+                Err(model_error(e))
+            }
+        }
+    }
+
+    async fn stored_summary(
+        &self,
+        corpus: &str,
+        source_id: &str,
+        digest: &str,
+        summarizer: &SessionSummarizer,
+        model: &ModelSetup,
+    ) -> Result<Option<String>, ApiError> {
+        let stored = self.knowledge.ledger().summary(corpus, source_id).await?;
+        Ok(stored
+            .filter(|s| {
+                s.digest == digest
+                    && s.model == model.id
+                    && s.prompt_version == summarizer.prompt_version()
+            })
+            .map(|s| s.text))
+    }
+
+    fn summary_record(
+        &self,
+        text: String,
+        digest: String,
+        summarizer: &SessionSummarizer,
+        model: &ModelSetup,
+    ) -> StoredSummary {
+        StoredSummary {
+            text,
+            model: model.id.clone(),
+            prompt_version: summarizer.prompt_version().into(),
+            digest,
+            created_at: self.knowledge.now(),
+        }
     }
 
     pub fn telemetry(&self) -> Option<&Arc<Telemetry>> {
@@ -1383,8 +1566,18 @@ impl KeepService {
     pub async fn knowledge_summarize(&self, req: KnowledgeSummarizeReq) -> Result<Value, ApiError> {
         let scope = self.scope(req.scope.as_ref())?;
         let access = read_access(&scope, req.source_ids, req.collections)?;
+        let corpus = scope.corpus();
+        let mut source = None;
         let session = match (req.source_id, req.text, req.episodes) {
-            (Some(id), None, None) => self.source_session(&scope, &access, &id).await?,
+            (Some(id), None, None) => {
+                match self.knowledge.ledger().source(&corpus, &id).await? {
+                    Some(s) if access.allows_source(&s) => {}
+                    _ => return Err(source_not_found(&id)),
+                }
+                let text = self.source_text(&corpus, &id).await?;
+                source = Some((id, text.digest));
+                text.session
+            }
             (None, Some(text), None) => SessionInput {
                 id: "text".into(),
                 date: None,
@@ -1420,17 +1613,7 @@ impl KeepService {
                 ));
             }
         };
-        let chars: usize = session.turns.iter().map(|t| t.text.chars().count()).sum();
-        if chars > MAX_SUMMARIZE_CHARS {
-            return Err(ApiError::new(
-                ErrorCode::LimitExceeded,
-                format!("{chars} characters to summarize; the limit is {MAX_SUMMARIZE_CHARS}"),
-            )
-            .with_reason("SUMMARIZE_TOO_LARGE"));
-        }
-        if session.turns.iter().all(|t| t.text.trim().is_empty()) {
-            return Err(ApiError::invalid("nothing to summarize: the text is empty"));
-        }
+        check_summary_size(&session)?;
         let (Some(summarizer), Some(model)) = (&self.summarizer, &self.model) else {
             return Err(ApiError::new(
                 ErrorCode::Unavailable,
@@ -1438,39 +1621,40 @@ impl KeepService {
             )
             .with_reason("MODEL_NOT_CONFIGURED"));
         };
-        let summary = summarizer.summarize(&session).await.map_err(|e| match e {
-            ProviderError::BudgetExhausted { .. } => {
-                ApiError::new(ErrorCode::BudgetExceeded, format!("model budget: {e}"))
-                    .with_reason("MODEL_BUDGET_EXHAUSTED")
+        let answer = |text: String, usage: Usage, reused: bool| {
+            json!({
+                "scope": scope.label(),
+                "summary": text,
+                "model": model.id,
+                "reused": reused,
+                "usage": {
+                    "inputTokens": usage.input_tokens,
+                    "outputTokens": usage.output_tokens,
+                },
+            })
+        };
+        if let Some((id, digest)) = &source
+            && let Some(text) = self
+                .stored_summary(&corpus, id, digest, summarizer, model)
+                .await?
+        {
+            return Ok(answer(text, Usage::default(), true));
+        }
+        let summary = summarizer.summarize(&session).await.map_err(model_error)?;
+        if let Some((id, digest)) = source.filter(|_| !summary.text.is_empty()) {
+            let record = self.summary_record(summary.text.clone(), digest, summarizer, model);
+            let ledger = self.knowledge.ledger();
+            if let Ok(SummarySaved::SourceMissing) =
+                ledger.save_summary(&corpus, &id, &record).await
+            {
+                return Err(source_not_found(&id));
             }
-            e => ApiError::new(ErrorCode::Unavailable, format!("model call failed: {e}"))
-                .with_reason("PROVIDER"),
-        })?;
-        Ok(json!({
-            "scope": scope.label(),
-            "summary": summary.text,
-            "model": model.id,
-            "usage": {
-                "inputTokens": summary.usage.input_tokens,
-                "outputTokens": summary.usage.output_tokens,
-            },
-        }))
+        }
+        Ok(answer(summary.text, summary.usage, false))
     }
 
-    async fn source_session(
-        &self,
-        scope: &Scope,
-        access: &Access,
-        id: &str,
-    ) -> Result<SessionInput, ApiError> {
-        let corpus = scope.corpus();
-        let not_found = || ApiError::not_found(format!("source {id:?}"));
-        let ledger = self.knowledge.ledger();
-        match ledger.source(&corpus, id).await? {
-            Some(s) if access.allows_source(&s) => {}
-            _ => return Err(not_found()),
-        }
-        let episodes = ledger.source_episodes(&corpus, id).await?;
+    async fn source_text(&self, corpus: &str, id: &str) -> Result<SourceText, ApiError> {
+        let mut episodes = self.knowledge.ledger().source_episodes(corpus, id).await?;
         if episodes.len() > MAX_SUMMARIZE_EPISODES * 10 {
             return Err(ApiError::new(
                 ErrorCode::LimitExceeded,
@@ -1481,15 +1665,21 @@ impl KeepService {
             )
             .with_reason("SUMMARIZE_TOO_LARGE"));
         }
+        let digest = content_digest(&episodes);
+        let dated = episodes.iter().all(|e| e.occurred_at.is_some());
+        episodes.sort_by_key(|e| (e.occurred_at.filter(|_| dated), e.recorded_at, e.ordinal));
         let date = episodes.iter().find_map(|e| e.occurred_at);
         let turns = episodes
             .iter()
             .flat_map(|e| text_turns(&e.id, &e.speaker, &e.text))
             .collect();
-        Ok(SessionInput {
-            id: id.to_owned(),
-            date,
-            turns,
+        Ok(SourceText {
+            session: SessionInput {
+                id: id.to_owned(),
+                date,
+                turns,
+            },
+            digest,
         })
     }
 

@@ -362,6 +362,7 @@ pub struct Knowledge {
 
     job_pause: Duration,
     job_retention: JobRetention,
+    summary_quiet: Option<chrono::Duration>,
     worker: Arc<tokio::sync::Mutex<Worker>>,
 }
 
@@ -515,6 +516,7 @@ impl Knowledge {
             entity_vectors: Arc::default(),
             job_pause: Duration::ZERO,
             job_retention: JobRetention::default(),
+            summary_quiet: None,
             worker: Arc::default(),
         }
     }
@@ -564,6 +566,11 @@ impl Knowledge {
         self
     }
 
+    pub fn with_summaries_after(mut self, quiet: chrono::Duration) -> Self {
+        self.summary_quiet = Some(quiet);
+        self
+    }
+
     pub fn sharing_storage(&self, clock: Arc<dyn Clock>) -> Self {
         Self {
             ledger: self.ledger.clone(),
@@ -581,6 +588,7 @@ impl Knowledge {
             entity_vectors: self.entity_vectors.clone(),
             job_pause: self.job_pause,
             job_retention: self.job_retention,
+            summary_quiet: self.summary_quiet,
             worker: self.worker.clone(),
         }
     }
@@ -728,6 +736,10 @@ impl Knowledge {
         drop(chunking);
         let _t = timing::span("knowledge.ledger_ingest").items(chunks.len());
         let new_points: BTreeSet<String> = chunks.iter().map(|c| c.id.clone()).collect();
+        let summary_due = self
+            .summary_quiet
+            .filter(|_| source.kind == SourceKind::Conversation)
+            .map(|quiet| now + quiet);
         let report = self
             .ledger
             .ingest(IngestBatch {
@@ -747,6 +759,7 @@ impl Knowledge {
                 replace,
                 lane,
                 operation,
+                summary_due,
             })
             .await?;
         if let Some(purged) = &report.purged {

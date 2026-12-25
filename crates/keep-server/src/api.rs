@@ -835,7 +835,8 @@ pub const TOOLS: &[ToolSpec] = &[
         true,
         false,
         "Summarize an ingested source, some text or conversation turns in a few \
-         sentences with the configured model. Unavailable when no model is configured."
+         sentences with the configured model. A source's summary is kept and reused \
+         until the source changes. Unavailable when no model is configured."
     ),
     tool!(
         "knowledge_status",

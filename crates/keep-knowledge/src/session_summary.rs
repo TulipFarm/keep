@@ -109,6 +109,10 @@ impl SessionSummarizer {
         self.max_output_tokens
     }
 
+    pub fn prompt_version(&self) -> &'static str {
+        self.prompt_version
+    }
+
     pub fn has_model(&self) -> bool {
         self.model.is_some()
     }

@@ -1086,6 +1086,101 @@ fn locomo_facts_manifest(dir: &std::path::Path) -> keep_bench::manifest::LoadedM
 }
 
 #[tokio::test]
+async fn every_fact_option_builds_the_same_contexts_as_before_the_move() {
+    use keep_bench::ablation::{FactOptions, KeepPath, Representation};
+    use keep_bench::memory_arm::MemoryArm;
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let v4 = FactOptions {
+        temporal: true,
+        preferences: true,
+        assistant_route: true,
+        subjects: true,
+        summaries: true,
+        expand: true,
+        ..Default::default()
+    };
+    let v5 = FactOptions {
+        subjects: true,
+        provenance: true,
+        relative_dates: true,
+        decompose: true,
+        fact_selection: true,
+        ..Default::default()
+    };
+    let v8 = FactOptions {
+        temporal: true,
+        assistant_route: true,
+        subjects: true,
+        focus: true,
+        verbatim_first: true,
+        ..Default::default()
+    };
+    let mut digest = Sha256::new();
+    let mut texts = String::new();
+    for lm in [locomo_facts_manifest(dir.path()), common::load(FACTS)] {
+        let m = &lm.manifest;
+        let data = keep_bench::prepare::prepare(&lm, false).unwrap().dataset;
+        let mut k = fact_arms(&lm, m.retrieval.clone()).await;
+        let summarizer = Arc::new(keep_bench::facts::summarizer(
+            m.extract_model().unwrap(),
+            Some(Arc::new(keep_bench::mocks::extractor())),
+        ));
+        let sessions = data
+            .histories
+            .iter()
+            .flat_map(|h| h.sessions.iter().map(keep_bench::facts::session_input))
+            .collect();
+        let stats = keep_bench::facts::warm_cache(summarizer.clone(), sessions, 4, 1).await;
+        assert_eq!((stats.failed, stats.missing), (0, 0), "{stats:?}");
+        k.enable_summaries(summarizer, 96);
+        let mut memory = MemoryArm::default();
+        let mut questions = data.questions.clone();
+        questions.extend(data.questions.iter().cloned().map(|mut q| {
+            q.query.text.push_str(" Was it last month?");
+            q
+        }));
+        for q in &questions {
+            let h = data.history(&q.history_id).unwrap();
+            for path in [KeepPath::K3, KeepPath::Mk3] {
+                for (name, opts) in [("v4", v4), ("v5", v5), ("v8", v8)] {
+                    let mem = (path == KeepPath::Mk3).then_some(&mut memory);
+                    let keep_bench::baselines::Built::Ready(c) = k
+                        .build_ranked(path, Representation::Structured, mem, h, &q.query, opts)
+                        .await
+                    else {
+                        panic!("{path:?} {name} {}", q.id)
+                    };
+                    digest.update(format!("{}|{path:?}|{name}|{c:?}\n", q.id));
+                    texts.push_str(&c.text);
+                }
+            }
+        }
+    }
+    let missing: Vec<&str> = [
+        keep_bench::facts::FACTS_HEADER,
+        keep_bench::facts::SUMMARIES_HEADER,
+        "The question asks about ",
+        "Facts about ",
+        "Question time reference: ",
+        " before the question",
+        " entries:",
+        "Source [",
+    ]
+    .into_iter()
+    .filter(|part| !texts.contains(part))
+    .collect();
+    assert!(missing.is_empty(), "no context exercises {missing:?}");
+    assert_eq!(
+        hex::encode(digest.finalize()),
+        "ec26e0d83887ed55d3fe9fdb3345f33a7bc905774620634358d966f809dbc8b7",
+        "a fact context changed"
+    );
+}
+
+#[tokio::test]
 async fn v5_source_facts_and_decomposed_context_fit_the_same_budget() {
     use keep_bench::ablation::{FactOptions, KeepPath, Representation};
     use keep_bench::baselines::Built;
