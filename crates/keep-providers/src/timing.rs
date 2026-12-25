@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const UNKNOWN: u8 = 0;
@@ -8,7 +8,10 @@ const OFF: u8 = 1;
 const ON: u8 = 2;
 
 static STATE: AtomicU8 = AtomicU8::new(UNKNOWN);
+static SINK: OnceLock<Sink> = OnceLock::new();
 static STATS: Mutex<BTreeMap<&'static str, Stat>> = Mutex::new(BTreeMap::new());
+
+pub type Sink = Box<dyn Fn(&'static str, Duration, u64) + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stat {
@@ -33,7 +36,14 @@ pub fn set_enabled(on: bool) {
     STATE.store(if on { ON } else { OFF }, Ordering::Relaxed);
 }
 
+pub fn set_sink(sink: Sink) -> bool {
+    SINK.set(sink).is_ok()
+}
+
 pub fn record(phase: &'static str, elapsed: Duration, items: u64) {
+    if let Some(sink) = SINK.get() {
+        sink(phase, elapsed, items);
+    }
     if !enabled() {
         return;
     }
@@ -69,7 +79,7 @@ impl Drop for Span {
 pub fn span(phase: &'static str) -> Span {
     Span {
         phase,
-        start: enabled().then(Instant::now),
+        start: (enabled() || SINK.get().is_some()).then(Instant::now),
         items: 0,
     }
 }

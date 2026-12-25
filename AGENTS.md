@@ -11,6 +11,7 @@ Open-source Rust Memory and Knowledge server (`keep serve` / MCP) with Postgres 
 - **Dispatch guard & benchmark integrity:** never weaken the dispatch guard (remote calls require the manifest field, CLI flag, pinned models, and non-zero caps). Changing a manifest after seeing results requires a new manifest version.
 - **Offline tests only:** tests never download models/data or call real LLMs; use `fixtures/` (invented people/projects only) and mock providers. Server tests force `KEEP_EMBEDDER=hash` and a data dir under `target/`.
 - **Strict OSS & data hygiene:** never commit `data/`, `results/`, real conversations, credentials, or internal links.
+- **Content-free telemetry:** metric labels and span attributes come only from closed sets in the code, never from a user, project, source, path, query or stored text (`docs/adr/0006-content-free-telemetry.md`).
 - **No code comments:** `python3 scripts/check-comments.py` (`scripts/comment-ratchet.json`) bans non-directive comments across `.rs`, `.sh`, `.py`, `.ts`, `.js`, `.mjs` (including `///`, `//!`, `//`, `/* ... */`). Keep only shebangs, compiler/linter directives, and `#[schemars(description = ...)]` / `#[arg(help = ...)]` / `#[command(about = ...)]` runtime metadata. Record architectural decisions in `docs/adr/`.
 
 ## Repository Layout
@@ -27,7 +28,7 @@ crates/
   keep-knowledge/   Knowledge primitive: ingestion, retrieval, book index, forgetting (migrations prefixed `knowledge_`)
   keep-bench/       Benchmark harness library (`src/`) & CLI (`src/main.rs`)
   keep-rs/          Standalone Rust HTTP client SDK (`keep-rs` on crates.io)
-  keep-server/      `keep` binary: `Backend` (`backend.rs`) -> `KeepService` / `HttpBackend`, `mcp.rs`, `http.rs`, `auth.rs`, `tls.rs`, `embedder.rs`, `settings.rs`, `budget.rs`
+  keep-server/      `keep` binary: `Backend` (`backend.rs`) -> `KeepService` / `HttpBackend`, `mcp.rs`, `http.rs`, `auth.rs`, `tls.rs`, `embedder.rs`, `settings.rs`, `budget.rs`, `telemetry.rs`
 sdks/               TypeScript & Python client SDKs
 fixtures/           Synthetic datasets & manifests for offline tests
 manifests/          Templates for real-data benchmark runs

@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    Chunk, Entity, Episode, ErasureEntry, Evidence, Fact, FactVersion, Job, JobCounts, JobState,
-    NewJob, Source, Time,
+    Chunk, Entity, Episode, ErasureEntry, Evidence, Fact, FactVersion, Job, JobCounts, JobQueue,
+    JobState, NewJob, Source, Time,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -279,6 +279,7 @@ pub trait Ledger: Send + Sync {
         ns: &str,
         succeeded: bool,
     ) -> Result<JobCounts>;
+    async fn job_queue(&self, now: Time) -> Result<JobQueue>;
     async fn prune_jobs(&self, state: JobState, before: Time, limit: usize) -> Result<usize>;
     async fn drop_orphan_jobs(&self, corpus: &str) -> Result<usize>;
     async fn due_corpora(&self, now: Time, limit: usize) -> Result<Vec<String>>;

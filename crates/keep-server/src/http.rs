@@ -4,8 +4,9 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::{Value, json};
@@ -16,6 +17,7 @@ use crate::backend::SESSION_HEADER;
 use crate::config::check_bind;
 use crate::error::{ApiError, ErrorCode};
 use crate::service::KeepService;
+use crate::telemetry::Telemetry;
 use crate::tls::TlsListener;
 
 pub const DEFAULT_MAX_BODY_BYTES: usize = 1 << 20;
@@ -38,7 +40,54 @@ pub fn router(service: Arc<KeepService>, auth: impl Into<Auth>, max_body_bytes: 
         .route("/v1/{area}/{op}", post(call))
         .fallback(fallback)
         .layer(DefaultBodyLimit::max(max_body_bytes))
+        .layer(middleware::from_fn_with_state(state.clone(), count))
         .with_state(state)
+}
+
+async fn count(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+    if let Some(t) = state.service.telemetry() {
+        t.http_response(response.status().as_u16());
+    }
+    response
+}
+
+async fn serve_metrics(bind: SocketAddr, telemetry: Arc<Telemetry>) -> anyhow::Result<()> {
+    let tcp = tokio::net::TcpListener::bind(bind)
+        .await
+        .map_err(|e| anyhow::anyhow!("binding the metrics address {bind}: {e}"))?;
+    eprintln!("keep: metrics on http://{}/metrics", tcp.local_addr()?);
+    let app = Router::new().route(
+        "/metrics",
+        get(move || async move {
+            (
+                [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+                telemetry.render(),
+            )
+        }),
+    );
+    tokio::spawn(async move {
+        if let Err(e) = axum::serve(tcp, app).await {
+            eprintln!("keep: metrics stopped: {e}");
+        }
+    });
+    Ok(())
+}
+
+async fn stopped() {
+    let interrupt = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = interrupt => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = interrupt.await;
 }
 
 pub struct ServeConfig {
@@ -47,6 +96,7 @@ pub struct ServeConfig {
     pub max_body_bytes: usize,
     pub tls: Option<Arc<rustls::ServerConfig>>,
     pub insecure_http: bool,
+    pub metrics_bind: Option<SocketAddr>,
 }
 
 pub async fn serve(service: Arc<KeepService>, config: ServeConfig) -> anyhow::Result<()> {
@@ -56,11 +106,16 @@ pub async fn serve(service: Arc<KeepService>, config: ServeConfig) -> anyhow::Re
         max_body_bytes,
         tls,
         insecure_http,
+        metrics_bind,
     } = config;
     if let Some(warning) = check_bind(&bind, !auth.is_open(), tls.is_some(), insecure_http)
         .map_err(anyhow::Error::msg)?
     {
         eprintln!("keep: warning: {warning}");
+    }
+    let telemetry = service.telemetry().cloned();
+    if let (Some(bind), Some(t)) = (metrics_bind, &telemetry) {
+        serve_metrics(bind, t.clone()).await?;
     }
     let tcp = tokio::net::TcpListener::bind(bind).await?;
     eprintln!(
@@ -74,20 +129,20 @@ pub async fn serve(service: Arc<KeepService>, config: ServeConfig) -> anyhow::Re
         }
     );
     let app = router(service, auth, max_body_bytes);
-    let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
     match tls {
         Some(config) => {
             axum::serve(TlsListener::new(tcp, config)?, app)
-                .with_graceful_shutdown(shutdown)
+                .with_graceful_shutdown(stopped())
                 .await?
         }
         None => {
             axum::serve(tcp, app)
-                .with_graceful_shutdown(shutdown)
+                .with_graceful_shutdown(stopped())
                 .await?
         }
+    }
+    if let Some(t) = telemetry {
+        t.shutdown().await;
     }
     Ok(())
 }
@@ -193,7 +248,7 @@ async fn call(
     Ok(axum::Json(
         state
             .service
-            .call_as(spec.name, args, principal.label(), session)
+            .call_traced(spec.name, args, principal.label(), session, Some(&headers))
             .await?,
     ))
 }

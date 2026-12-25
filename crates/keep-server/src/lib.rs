@@ -11,6 +11,7 @@ pub mod model;
 pub mod scope;
 pub mod service;
 pub mod settings;
+pub mod telemetry;
 pub mod tls;
 
 pub use backend::{Backend, HttpBackend, ScopeDefaults};

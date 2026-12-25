@@ -2101,8 +2101,25 @@ async fn job_retries(env: Env) {
     );
     let due = k.ledger().due_corpora(k.now(), 100).await.unwrap();
     assert!(due.iter().any(|d| d == c), "{due:?}");
+    let before = k.ledger().job_queue(k.now()).await.unwrap();
+    assert!(before.counts.pending >= queued.pending, "{before:?}");
+    assert!(
+        before.oldest_due.is_some_and(|t| t <= k.now()),
+        "{before:?}"
+    );
     let first = k.run_jobs(c, 10).await.unwrap();
     assert_eq!(first.retried, 1, "{first:?}");
+    let after = k.ledger().job_queue(k.now()).await.unwrap();
+    assert_eq!(
+        after.counts.pending,
+        before.counts.pending - queued.pending,
+        "{after:?}"
+    );
+    assert_eq!(
+        after.counts.retry_scheduled,
+        before.counts.retry_scheduled + 1
+    );
+    assert_eq!(after.counts.succeeded, 0, "finished jobs are not counted");
     let waiting = k.job_counts(c, "team").await.unwrap();
     assert_eq!((waiting.retry_scheduled, waiting.outstanding()), (1, 1));
     assert!(waiting.succeeded >= 1, "projection finished: {waiting:?}");
@@ -2127,6 +2144,8 @@ async fn job_retries(env: Env) {
     env.clock.advance(chrono::Duration::minutes(5));
     let last = k.run_jobs(c, 10).await.unwrap();
     assert_eq!(last.failed, 1, "{last:?}");
+    let left = k.ledger().job_queue(k.now()).await.unwrap();
+    assert_eq!(left.counts.failed, before.counts.failed + 1, "{left:?}");
     let done = k.job_counts(c, "team").await.unwrap();
     assert_eq!((done.failed, done.outstanding()), (1, 0), "{done:?}");
     let jobs = k.ledger().jobs(c).await.unwrap();

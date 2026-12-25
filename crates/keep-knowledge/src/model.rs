@@ -380,6 +380,12 @@ pub struct JobCounts {
     pub failed: i64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JobQueue {
+    pub counts: JobCounts,
+    pub oldest_due: Option<Time>,
+}
+
 impl JobCounts {
     pub fn add(&mut self, state: JobState, n: i64) {
         match state {

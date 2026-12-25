@@ -7,6 +7,7 @@ use keep_server::config::{Cli, Command, StorageProfile, TokenCommand, api_token,
 use keep_server::http::ServeConfig;
 use keep_server::mcp::KeepMcp;
 use keep_server::service::WORKER_INTERVAL;
+use keep_server::telemetry::Telemetry;
 use keep_server::{HttpBackend, KeepService, ScopeDefaults, http, tls};
 
 #[tokio::main]
@@ -45,9 +46,11 @@ async fn main() -> anyhow::Result<()> {
             KeepMcp::new(Arc::new(backend)).serve_stdio().await
         }
         Command::Mcp(_) => {
-            let service = Arc::new(KeepService::open(&cli.service).await?);
+            let telemetry = Telemetry::from_env(false, cli.service.storage.as_str())?;
+            let service = Arc::new(KeepService::open_with(&cli.service, telemetry).await?);
             announce(&cli.service.storage, &service);
             service.spawn_worker(WORKER_INTERVAL);
+            service.spawn_job_metrics(WORKER_INTERVAL);
             if cli.service.storage == StorageProfile::InMemory {
                 eprintln!(
                     "keep: note: in-memory storage lives in this process only. Memory is \
@@ -56,7 +59,12 @@ async fn main() -> anyhow::Result<()> {
                      use a postgres storage profile."
                 );
             }
-            KeepMcp::new(service).serve_stdio().await
+            let telemetry = service.telemetry().cloned();
+            let served = KeepMcp::new(service).serve_stdio().await;
+            if let Some(t) = telemetry {
+                t.shutdown().await;
+            }
+            served
         }
         Command::Serve(args) => {
             let admin = api_token();
@@ -78,15 +86,19 @@ async fn main() -> anyhow::Result<()> {
             if auth.token_count() > 0 {
                 eprintln!("keep: {} scoped tokens loaded", auth.token_count());
             }
-            let service = Arc::new(KeepService::open(&cli.service).await?);
+            let telemetry =
+                Telemetry::from_env(args.metrics_bind.is_some(), cli.service.storage.as_str())?;
+            let service = Arc::new(KeepService::open_with(&cli.service, telemetry).await?);
             announce(&cli.service.storage, &service);
             service.spawn_worker(WORKER_INTERVAL);
+            service.spawn_job_metrics(WORKER_INTERVAL);
             let config = ServeConfig {
                 bind: args.bind,
                 auth,
                 max_body_bytes: args.max_body_bytes,
                 tls,
                 insecure_http: args.insecure_http,
+                metrics_bind: args.metrics_bind,
             };
             http::serve(service, config).await
         }

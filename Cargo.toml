@@ -39,6 +39,10 @@ async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["std", "serde", "clock"] }
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics"] }
+opentelemetry-http = { version = "0.33.1", default-features = false, features = ["reqwest-blocking"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "trace", "metrics"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics"] }
 pgvector = { version = "0.4", features = ["postgres"] }
 rand = "0.10"
 rmcp = { version = "3.11", features = ["server", "transport-io"] }

@@ -11,7 +11,7 @@ use crate::ledger::{
 };
 use crate::model::{
     Chunk, Entity, Episode, ErasureEntry, Evidence, Fact, FactStatus, Job, JobCounts, JobKind,
-    JobState, NewJob, Source, Time, digest_hex,
+    JobQueue, JobState, NewJob, Source, Time, digest_hex,
 };
 
 pub const LEASE_SECONDS: i64 = 300;
@@ -806,6 +806,21 @@ impl Ledger for MemoryLedger {
             }
         }
         Ok(counts)
+    }
+
+    async fn job_queue(&self, now: Time) -> Result<JobQueue> {
+        let s = self.lock();
+        let mut queue = JobQueue::default();
+        for j in s.jobs.iter().filter(|j| j.state != JobState::Succeeded) {
+            queue.counts.add(j.state, 1);
+            if matches!(j.state, JobState::Pending | JobState::RetryScheduled)
+                && j.next_attempt_at <= now
+            {
+                let at = j.next_attempt_at;
+                queue.oldest_due = Some(queue.oldest_due.map_or(at, |o| o.min(at)));
+            }
+        }
+        Ok(queue)
     }
 
     async fn prune_jobs(&self, state: JobState, before: Time, limit: usize) -> Result<usize> {
