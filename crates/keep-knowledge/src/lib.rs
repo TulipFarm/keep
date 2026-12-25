@@ -7,6 +7,7 @@ pub mod index;
 pub mod ledger;
 pub mod memory_ledger;
 pub mod model;
+pub mod operation;
 pub mod pg_ledger;
 pub mod profile;
 pub mod query_intent;

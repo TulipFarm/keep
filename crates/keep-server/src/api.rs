@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::ApiError;
@@ -258,7 +258,7 @@ pub struct MemoryForgetReq {
     pub text: Option<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[schemars(description = "One message or passage of a conversation.")]
 #[serde(deny_unknown_fields)]
 pub struct EpisodeArg {
@@ -319,6 +319,78 @@ pub struct KnowledgeIngestReq {
     )]
     #[serde(default)]
     pub priority: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(
+    description = "One document of a bulk import. The fields mean the same as in `knowledge_ingest`."
+)]
+#[serde(deny_unknown_fields)]
+pub struct BatchDocument {
+    #[schemars(description = "Stable id, unique within the call.")]
+    pub source_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub collection: Option<String>,
+    #[schemars(description = "`document` or `conversation`.")]
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[schemars(description = "A document's text. Give this or `episodes`.")]
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub occurred_at: Option<String>,
+    #[serde(default)]
+    pub episodes: Option<Vec<EpisodeArg>>,
+    #[serde(default)]
+    pub metadata: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub replace: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KnowledgeIngestBatchReq {
+    #[serde(default)]
+    pub scope: Option<ScopeArg>,
+    #[schemars(
+        description = "Add to this operation, from an earlier call. Leave out to start a new one."
+    )]
+    #[serde(default)]
+    pub operation_id: Option<String>,
+    #[schemars(
+        description = "Your own name for the import. Every call with the same key and scope uses the same operation, so a call whose answer was lost can be repeated. Give this or `operation_id`."
+    )]
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    #[schemars(description = "Up to 1000 documents. About 100 at a time keeps each call short.")]
+    #[serde(default)]
+    pub documents: Vec<BatchDocument>,
+    #[schemars(
+        description = "Set on the last call. The operation then takes no more documents and can become `complete`. May be sent without documents."
+    )]
+    #[serde(default, rename = "final")]
+    pub last: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KnowledgeOperationReq {
+    #[serde(default)]
+    pub scope: Option<ScopeArg>,
+    pub operation_id: String,
+    #[schemars(
+        description = "Only documents that are `stored`, `indexed`, `unchanged` or `failed`."
+    )]
+    #[serde(default)]
+    pub state: Option<String>,
+    #[schemars(description = "`nextAfter` from the page before.")]
+    #[serde(default)]
+    pub after: Option<i64>,
+    #[schemars(description = "Most documents to return, default 100, at most 1000.")]
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -683,6 +755,23 @@ pub const TOOLS: &[ToolSpec] = &[
         false,
         "Add a document or conversation to Knowledge, the searchable fact graph. \
          Facts are extracted before this returns."
+    ),
+    tool!(
+        "knowledge_ingest_batch",
+        KnowledgeIngestBatchReq,
+        false,
+        false,
+        "Import many documents as one operation. Each is stored on its own, so a bad \
+         one is reported and the rest continue. Answers once the text is stored; \
+         indexing runs in the background. Follow it with `knowledge_operation`."
+    ),
+    tool!(
+        "knowledge_operation",
+        KnowledgeOperationReq,
+        true,
+        false,
+        "Get a bulk import's progress: its state, counts, and each document's result \
+         with the reason if it failed."
     ),
     tool!(
         "knowledge_search",

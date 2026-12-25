@@ -14,6 +14,11 @@ use crate::model::{
     JobQueue, JobState, Lane, NewJob, Source, Time, digest_hex,
 };
 
+use crate::operation::{
+    DocumentError, DocumentResult, DocumentState, OperationCounts, OperationPage, OperationRef,
+    PageRequest, Recorded, writable,
+};
+
 pub const LEASE_SECONDS: i64 = 300;
 
 type Key = (String, String);
@@ -37,6 +42,15 @@ struct State {
     index_cache: BTreeMap<Key, (i64, String)>,
     journal: Vec<ErasureEntry>,
     vectors: BTreeMap<Key, Kept>,
+    operations: BTreeMap<Key, Operation>,
+    next_document: i64,
+}
+
+struct Operation {
+    partition: String,
+    closed: bool,
+    updated_at: Time,
+    documents: BTreeMap<String, (i64, Recorded)>,
 }
 
 struct Kept {
@@ -47,6 +61,50 @@ struct Kept {
 }
 
 impl State {
+    fn writable(&self, corpus: &str, operation: &OperationRef) -> Result<()> {
+        let held = self.operations.get(&key(corpus, &operation.id));
+        writable(held.map(|o| o.closed))
+    }
+
+    fn record(&mut self, corpus: &str, operation: &OperationRef, result: &DocumentResult) {
+        self.next_document += 1;
+        let next = self.next_document;
+        let Some(held) = self.operations.get_mut(&key(corpus, &operation.id)) else {
+            return;
+        };
+        let recorded = Recorded {
+            digest: operation.digest.clone(),
+            result: result.clone(),
+        };
+        held.documents
+            .entry(result.source_id.clone())
+            .and_modify(|d| d.1 = recorded.clone())
+            .or_insert((next, recorded));
+    }
+
+    fn unrecord(&mut self, corpus: &str, partition: Option<&str>, source_id: &str) {
+        for ((c, _), op) in &mut self.operations {
+            if c == corpus && partition.is_none_or(|p| op.partition == p) {
+                op.documents.remove(source_id);
+            }
+        }
+    }
+
+    fn sources_of(&self, corpus: &str, target: &str) -> Vec<String> {
+        let k = key(corpus, target);
+        let mut out: Vec<String> = self
+            .episodes
+            .get(&k)
+            .map(|e| e.source_id.clone())
+            .into_iter()
+            .chain(self.chunks.get(&k).map(|c| c.source_id.clone()))
+            .collect();
+        if let Some(f) = self.facts.get(&k) {
+            out.extend(f.evidence.iter().map(|e| e.source_id.clone()));
+        }
+        out
+    }
+
     fn bump(&mut self, corpus: &str, partition: &str) {
         *self.generations.entry(key(corpus, partition)).or_insert(0) += 1;
     }
@@ -72,6 +130,7 @@ impl State {
 
     fn purge(&mut self, corpus: &str, source_id: &str, now: Time) -> Option<PurgeReport> {
         let src = self.sources.remove(&key(corpus, source_id))?;
+        self.unrecord(corpus, Some(&src.partition), source_id);
         Some(self.purge_episodes(corpus, &src, None, true, now))
     }
 
@@ -265,6 +324,15 @@ impl Ledger for MemoryLedger {
         let src = &batch.source;
         let corpus = src.corpus.as_str();
         let mut report = IngestReport::default();
+        if let Some(operation) = &batch.operation {
+            s.writable(corpus, operation)?;
+            let held = s.operations.get(&key(corpus, &operation.id));
+            let known = held.and_then(|o| o.documents.get(&src.id));
+            if let Some((_, known)) = known.filter(|(_, r)| r.answers(&operation.digest)) {
+                report.document = Some(known.result.clone());
+                return Ok(report);
+            }
+        }
         let plan = match s.sources.get(&key(corpus, &src.id)) {
             Some(existing) => {
                 let held: BTreeSet<(String, String)> = s
@@ -352,6 +420,11 @@ impl Ledger for MemoryLedger {
         s.enqueue(corpus, &jobs, batch.now);
         if report.source_created || report.replaced || report.episodes_added > 0 {
             s.bump(corpus, &src.partition);
+        }
+        if let Some(operation) = &batch.operation {
+            let result = DocumentResult::of(&src.id, &report);
+            s.record(corpus, operation, &result);
+            report.document = Some(result);
         }
         Ok(report)
     }
@@ -784,7 +857,21 @@ impl Ledger for MemoryLedger {
         } else {
             j.state = JobState::Failed;
         }
-        Ok(j.state)
+        let state = j.state;
+        if state == JobState::Failed {
+            for source in s.sources_of(&job.corpus, &job.target) {
+                for ((c, _), op) in &mut s.operations {
+                    if *c == job.corpus
+                        && let Some((_, d)) = op.documents.get_mut(&source)
+                        && d.result.state == DocumentState::Stored
+                    {
+                        d.result.state = DocumentState::Failed;
+                        d.result.error = Some(DocumentError::indexing());
+                    }
+                }
+            }
+        }
+        Ok(state)
     }
 
     async fn job_counts(
@@ -1113,8 +1200,128 @@ impl Ledger for MemoryLedger {
             if owned && let Some(report) = s.purge(corpus, id, now) {
                 out.push((id.clone(), report));
             }
+            s.unrecord(corpus, partition, id);
         }
         Ok(out)
+    }
+
+    async fn open_operation(
+        &self,
+        corpus: &str,
+        partition: &str,
+        id: &str,
+        create: bool,
+        now: Time,
+    ) -> Result<Option<bool>> {
+        let mut s = self.lock();
+        let k = key(corpus, id);
+        if create {
+            s.operations.entry(k.clone()).or_insert_with(|| Operation {
+                partition: partition.into(),
+                closed: false,
+                updated_at: now,
+                documents: BTreeMap::new(),
+            });
+        }
+        let held = s.operations.get_mut(&k);
+        Ok(held.filter(|o| o.partition == partition).map(|o| {
+            o.updated_at = now;
+            o.closed
+        }))
+    }
+
+    async fn recorded_documents(
+        &self,
+        corpus: &str,
+        operation: &str,
+        source_ids: &[String],
+    ) -> Result<Vec<Recorded>> {
+        let s = self.lock();
+        let Some(held) = s.operations.get(&key(corpus, operation)) else {
+            return Ok(vec![]);
+        };
+        let found = source_ids.iter().filter_map(|id| held.documents.get(id));
+        Ok(found.map(|(_, r)| r.clone()).collect())
+    }
+
+    async fn record_document(
+        &self,
+        corpus: &str,
+        operation: &OperationRef,
+        result: &DocumentResult,
+    ) -> Result<()> {
+        let mut s = self.lock();
+        s.writable(corpus, operation)?;
+        s.record(corpus, operation, result);
+        Ok(())
+    }
+
+    async fn close_operation(&self, corpus: &str, id: &str, now: Time) -> Result<()> {
+        let mut s = self.lock();
+        let Some(held) = s.operations.get_mut(&key(corpus, id)) else {
+            return Err(KnowledgeError::NotFound);
+        };
+        held.closed = true;
+        held.updated_at = now;
+        Ok(())
+    }
+
+    async fn operation_page(
+        &self,
+        corpus: &str,
+        partition: &str,
+        id: &str,
+        page: PageRequest,
+    ) -> Result<Option<OperationPage>> {
+        let mut s = self.lock();
+        let busy: BTreeSet<String> = s
+            .jobs
+            .iter()
+            .filter(|j| {
+                j.corpus == corpus && !matches!(j.state, JobState::Succeeded | JobState::Failed)
+            })
+            .flat_map(|j| s.sources_of(corpus, &j.target))
+            .collect();
+        let held = s.operations.get_mut(&key(corpus, id));
+        let Some(held) = held.filter(|o| o.partition == partition) else {
+            return Ok(None);
+        };
+        let mut counts = OperationCounts::default();
+        let mut rows = Vec::new();
+        for (source, (seq, d)) in &mut held.documents {
+            if d.result.state == DocumentState::Stored && !busy.contains(source) {
+                d.result.state = DocumentState::Indexed;
+            }
+            counts.add(d.result.state, 1);
+            if *seq > page.after && page.state.is_none_or(|w| w == d.result.state) {
+                rows.push((*seq, d.result.clone()));
+            }
+        }
+        rows.sort_by_key(|(seq, _)| *seq);
+        let page = OperationPage::new(held.closed, counts, rows, page.limit);
+        Ok(Some(page))
+    }
+
+    async fn drop_operations(&self, corpus: &str, partition: Option<&str>) -> Result<()> {
+        self.lock()
+            .operations
+            .retain(|(c, _), o| c != corpus || partition.is_some_and(|p| o.partition != p));
+        Ok(())
+    }
+
+    async fn prune_operations(&self, before: Time, limit: usize) -> Result<usize> {
+        let mut s = self.lock();
+        let old: Vec<Key> = s
+            .operations
+            .iter()
+            .filter(|(_, o)| o.updated_at < before)
+            .map(|(k, _)| k.clone())
+            .take(limit)
+            .collect();
+        for k in &old {
+            s.operations.remove(k);
+        }
+        Ok(old.len())
     }
 
     async fn erasure_journal(&self) -> Result<Vec<ErasureEntry>> {
@@ -1132,6 +1339,7 @@ impl Ledger for MemoryLedger {
         s.facts.retain(|k, _| keep(k));
         s.index_cache.retain(|k, _| keep(k));
         s.vectors.retain(|k, _| keep(k));
+        s.operations.retain(|k, _| keep(k));
         s.jobs.retain(|j| j.corpus != corpus);
         let parts: Vec<String> = s
             .generations

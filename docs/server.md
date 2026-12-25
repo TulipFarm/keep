@@ -180,6 +180,7 @@ the subcommand.
 | `--job-pause-ms` | `KEEP_JOB_PAUSE_MS` | 200 | Pause between the background worker's job batches |
 | `--succeeded-job-retention-days` | `KEEP_SUCCEEDED_JOB_RETENTION_DAYS` | 7 | Days the worker keeps a succeeded job before deleting it; `0` keeps them forever |
 | `--failed-job-retention-days` | `KEEP_FAILED_JOB_RETENTION_DAYS` | 30 | Days the worker keeps a failed job and its last error; `0` keeps them forever |
+| `--operation-retention-days` | `KEEP_OPERATION_RETENTION_DAYS` | 30 | Days the worker keeps a [bulk import](#bulk-imports)'s results after its last change; `0` keeps them forever |
 | `--data-dir` | `KEEP_DATA_DIR` | platform data dir | Receipt key and model cache; see [Receipts](#receipts-and-the-data-directory) |
 | | `KEEP_MODEL_CACHE` | `<data-dir>/models` | Where the local model is downloaded; `/opt/keep/models` (baked in) in the image |
 | `--evidence-budget-tokens` | `KEEP_EVIDENCE_BUDGET_TOKENS` | off | Evidence each caller may draw per window; see [Evidence budget](#evidence-budget) |
@@ -191,7 +192,7 @@ the subcommand.
 | `serve --tokens-file` | `KEEP_TOKENS_FILE` | none | Scoped tokens (TOML) |
 | `serve --tls-cert`, `--tls-key` | `KEEP_TLS_CERT`, `KEEP_TLS_KEY` | none | Serve HTTPS with this PEM certificate chain and key |
 | `serve --insecure-http` | `KEEP_INSECURE_HTTP` | off | Allow plain HTTP on a non-loopback address |
-| `serve --max-body-bytes` | `KEEP_MAX_BODY_BYTES` | 1 MiB | Largest accepted request body. `knowledge_search` always accepts at least 4 MiB, to fit a long `source_ids` list |
+| `serve --max-body-bytes` | `KEEP_MAX_BODY_BYTES` | 1 MiB | Largest accepted request body. `knowledge_search` and `knowledge_ingest_batch` always accept at least 4 MiB, to fit long lists |
 | `serve --metrics-bind` | `KEEP_METRICS_BIND` | off | Serve Prometheus metrics on this separate address; see [Metrics and traces](#metrics-and-traces) |
 | | `KEEP_API_TOKEN` | none | Administrator bearer token: full access. `keep mcp --server` sends it. |
 | | `KEEP_RECEIPT_KEY` | persisted | Hex key that signs receipts; overrides the stored one |
@@ -453,6 +454,8 @@ input schema is in `tools/list`, or `GET /v1/tools` over HTTP.
 | `memory_export` | `POST /v1/memory/export` | The scope's files as plain Markdown, with a manifest. `instruction_files` is `refuse` (default), `skip` or `allow_marked` for files that look like agent instructions. Writes nothing to disk. |
 | `memory_forget` | `POST /v1/memory/forget` | Erase a file, an entry or some text everywhere, including history and trash. Returns a receipt. |
 | `knowledge_ingest` | `POST /v1/knowledge/ingest` | Add `text` (a document) or `episodes` (a conversation). Returns `captured: true` once the records are stored, and an `enrichment` state; see [Operation states](#operation-states). |
+| `knowledge_ingest_batch` | `POST /v1/knowledge/ingest_batch` | Add up to 1,000 `documents` to one operation, each stored on its own; see [Bulk imports](#bulk-imports) |
+| `knowledge_operation` | `POST /v1/knowledge/operation` | A bulk import's state, counts and per-document results. Needs `read`. |
 | `knowledge_search` | `POST /v1/knowledge/search` | Cited passages and facts within an evidence budget (default 2,000, maximum 8,000), optionally `as_of` or `valid_at` a time |
 | `knowledge_fetch` | `POST /v1/knowledge/fetch` | Full evidence for a hit's `item.id` |
 | `knowledge_cite` | `POST /v1/knowledge/cite` | Exact source citations (quote, offsets, speaker, time) for a hit's `item.id` or an evidence id |
@@ -552,6 +555,8 @@ finds the text at once; its vectors and facts follow when the worker reaches
 them. Searches and `interactive` ingests (the default) go first. Ingesting
 the same `source_id` again without `priority` runs that source's waiting jobs
 in the call. `knowledge_rebuild_projection` also queues its work as bulk.
+To follow the import and see which documents failed, use an operation; see
+[Bulk imports](#bulk-imports).
 
 **Enrichment.** The response's `jobs` counts this call's job run:
 `succeeded`, `retried`, `failed` and `deferred`, the jobs handed back
@@ -605,7 +610,7 @@ Keep never reports success for work it has not done.
   `unavailable`.
 - `enrichment.state` is `complete`, `pending` (jobs waiting or retrying),
   `failed` (jobs gave up after 3 attempts; `knowledge_rebuild_projection`
-  redoes them) or `unknown` (the job counts could not be read).
+  redoes the vector ones) or `unknown` (the job counts could not be read).
 - `keep serve` and `keep mcp` run a background worker every 5 seconds that
   runs due jobs for every user, interactive jobs before bulk ones. It logs only when its state changes.
   It also deletes finished jobs older than
@@ -619,6 +624,65 @@ Keep never reports success for work it has not done.
   about other projects. `knowledge_ingest` returns the same counts without
   `succeeded`: a busy corpus keeps many finished jobs, and counting them on
   every write would slow each write down.
+
+### Bulk imports
+
+`knowledge_ingest_batch` loads many documents as one operation:
+
+```json
+{
+  "scope": { "user": "alex", "project": "billing-api" },
+  "idempotency_key": "docs-first-sync",
+  "documents": [
+    { "source_id": "handbook", "text": "Refunds take five days." },
+    { "source_id": "standup", "episodes": [{ "speaker": "Priya", "text": "The fix is out." }] }
+  ],
+  "final": false
+}
+```
+
+A document takes the fields of `knowledge_ingest` except `scope` and
+`priority`, and needs a `source_id`. All its work is `bulk`. Send about 100
+documents per call, at most 1,000 and 4 MiB, and set `"final": true` on the
+last call, which may have no documents.
+
+The answer has the `operationId` and, for each document, a `state`:
+
+| State | Meaning |
+|---|---|
+| `stored` | The text is saved and found by word search; vectors and facts are on their way |
+| `indexed` | All its background work is finished |
+| `unchanged` | The same document was already in Knowledge, so nothing was done |
+| `failed` | `error` has a `code`, usually a `reason`, and a `message` |
+
+A failed document does not stop the others. With `reason`
+`INDEXING_FAILED` its text is saved, but part of its background work gave
+up. `knowledge_rebuild_projection` redoes missing vectors; to extract its
+facts again, forget the source and import it again. With any other reason
+nothing was stored: correct the document and send it again.
+A `source_id` that is empty, repeated in the call or over 1,024 bytes
+rejects the whole call.
+
+**After a crash or timeout,** repeat the call with the same
+`idempotency_key`, or with the `operation_id` instead. Documents already
+stored are not stored or indexed again. Background work that was running
+when the server was killed starts again within five minutes. If storage goes
+down during a call, the call fails with `unavailable` and
+`details.operationId`; the documents before that point are kept.
+
+**To follow it,** call `knowledge_operation` with the `operation_id`. Its
+`state` is `open` until a call sends `final`, then `indexing`, then
+`complete` when no document is `stored`. `complete` can include failed
+documents, so check `counts.failed`. Pass `"state": "failed"` to list only
+those. Extracted facts are indexed last, so in a large import `indexed`
+stays low until near the end. Results come in the order they were stored,
+100 at a time; pass `nextAfter` as `after` for the next page. Page once the
+operation is `complete`, as states can change between pages before that.
+
+A closed operation takes no new or changed documents and answers `conflict`
+with `reason` `OPERATION_CLOSED`. An operation belongs to one scope and is
+`not_found` in any other. Forgetting a source removes its result from the
+scope's operations, and `scope_delete` removes the operations themselves.
 
 ### Compare-and-swap writes
 
@@ -928,6 +992,7 @@ This is an alpha.
 - TLS certificates are read at start-up; restart to rotate them.
 - Memory forget erases synchronously and returns a receipt; there is no
   separate erasure journal replayed at start-up yet.
-- Ingest does not return an operation id; poll `knowledge_status` instead.
+- `knowledge_ingest` does not return an operation id; poll
+  `knowledge_status`, or use `knowledge_ingest_batch`.
 - Model-backed extraction reads each episode alone, and `knowledge_ingest`
   waits for it. Summaries are not stored.

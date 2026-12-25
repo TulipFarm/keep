@@ -17,6 +17,10 @@ use crate::model::{
     Chunk, Entity, Episode, ErasureEntry, Evidence, Fact, FactStatus, FactVersion, Job, JobCounts,
     JobKind, JobQueue, JobState, Lane, NewJob, Source, SourceKind, Time, TimeBasis, digest_hex,
 };
+use crate::operation::{
+    DocumentError, DocumentResult, DocumentState, OperationCounts, OperationPage, OperationRef,
+    PageRequest, Recorded, writable,
+};
 
 const MIGRATIONS: &[(&str, &str)] = &[
     (
@@ -44,6 +48,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "knowledge_0007_job_lanes",
         include_str!("../migrations/knowledge_0007_job_lanes.sql"),
     ),
+    (
+        "knowledge_0008_ingest_operations",
+        include_str!("../migrations/knowledge_0008_ingest_operations.sql"),
+    ),
 ];
 
 const ORPHAN_FACTS: &str = "knowledge_0006_orphan_facts";
@@ -66,6 +74,35 @@ const PRUNE_FAILED: &str = "DELETE FROM knowledge_jobs WHERE id = ANY(ARRAY(
        SELECT id FROM knowledge_jobs WHERE state = 'failed' AND next_attempt_at < $1
        ORDER BY next_attempt_at LIMIT $2))";
 
+const FAIL_DOCUMENTS: &str = "UPDATE knowledge_operation_documents d
+     SET state = 'failed', error = $3
+     FROM (SELECT id FROM knowledge_operation_documents
+           WHERE corpus = $1 AND state = 'stored' AND source_id IN (
+             SELECT source_id FROM knowledge_episodes WHERE corpus = $1 AND id = $2
+             UNION ALL
+             SELECT source_id FROM knowledge_chunks WHERE corpus = $1 AND id = $2
+             UNION ALL
+             SELECT source_id FROM knowledge_evidence WHERE corpus = $1 AND fact_id = $2)
+           ORDER BY id FOR UPDATE) AS hit
+     WHERE d.corpus = $1 AND d.id = hit.id";
+
+const SETTLE_DOCUMENTS: &str = "WITH open AS MATERIALIZED (
+       SELECT target FROM knowledge_jobs
+       WHERE corpus = $1 AND state IN ('pending', 'retry_scheduled', 'running')),
+     busy AS MATERIALIZED (
+       SELECT e.source_id FROM open JOIN knowledge_episodes e ON e.corpus = $1 AND e.id = open.target
+       UNION
+       SELECT c.source_id FROM open JOIN knowledge_chunks c ON c.corpus = $1 AND c.id = open.target
+       UNION
+       SELECT v.source_id FROM open JOIN knowledge_evidence v ON v.corpus = $1 AND v.fact_id = open.target),
+     idle AS (
+       SELECT id FROM knowledge_operation_documents
+       WHERE corpus = $1 AND operation_id = $2 AND state = 'stored'
+         AND source_id NOT IN (SELECT source_id FROM busy)
+       ORDER BY id FOR UPDATE SKIP LOCKED)
+     UPDATE knowledge_operation_documents d SET state = 'indexed'
+     FROM idle WHERE d.corpus = $1 AND d.operation_id = $2 AND d.id = idle.id";
+
 pub struct PgLedger {
     url: String,
     pool: keep_postgres::PgPool,
@@ -73,6 +110,12 @@ pub struct PgLedger {
 }
 
 const DEADLOCK: &str = "deadlock detected";
+const RACED: &str = "another call stored the same record first";
+const UNSTORABLE: [SqlState; 3] = [
+    SqlState::CHARACTER_NOT_IN_REPERTOIRE,
+    SqlState::UNTRANSLATABLE_CHARACTER,
+    SqlState::PROGRAM_LIMIT_EXCEEDED,
+];
 const DEADLOCK_ATTEMPTS: usize = 5;
 
 fn db(e: impl std::error::Error + 'static) -> KnowledgeError {
@@ -83,7 +126,19 @@ fn db(e: impl std::error::Error + 'static) -> KnowledgeError {
     if code == Some(&SqlState::T_R_DEADLOCK_DETECTED) {
         return KnowledgeError::Storage(DEADLOCK.into());
     }
+    if code == Some(&SqlState::UNIQUE_VIOLATION) {
+        return KnowledgeError::Storage(RACED.into());
+    }
+    if code.is_some_and(|c| UNSTORABLE.contains(c)) {
+        return KnowledgeError::Invalid(
+            "a value cannot be stored: it has a NUL character or is too long".into(),
+        );
+    }
     KnowledgeError::Storage(e.to_string())
+}
+
+fn raced<T>(r: &Result<T>) -> bool {
+    deadlocked(r) || matches!(r, Err(KnowledgeError::Storage(m)) if m == RACED)
 }
 
 fn deadlocked<T>(r: &Result<T>) -> bool {
@@ -350,6 +405,100 @@ async fn bump(tx: &Transaction<'_>, corpus: &str, partition: &str) -> Result<()>
     Ok(())
 }
 
+async fn hold_operation(
+    tx: &Transaction<'_>,
+    corpus: &str,
+    operation: &OperationRef,
+) -> Result<()> {
+    let held = tx
+        .query_opt(
+            "SELECT closed FROM knowledge_operations WHERE corpus = $1 AND id = $2 FOR SHARE",
+            &[&corpus, &operation.id],
+        )
+        .await
+        .map_err(db)?;
+    writable(held.map(|r| r.get(0)))
+}
+
+fn document_row(r: &Row) -> Result<DocumentResult> {
+    let error: Option<serde_json::Value> = r.get("error");
+    let state: &str = r.get("state");
+    Ok(DocumentResult {
+        source_id: r.get("source_id"),
+        state: DocumentState::parse(state)
+            .ok_or_else(|| KnowledgeError::Storage(format!("unknown document state {state:?}")))?,
+        error: error.map(serde_json::from_value).transpose().map_err(db)?,
+    })
+}
+
+async fn recorded<C: GenericClient>(
+    c: &C,
+    corpus: &str,
+    operation: &str,
+    source_ids: &[String],
+) -> Result<Vec<Recorded>> {
+    c.query(
+        "SELECT source_id, digest, state, error FROM knowledge_operation_documents
+         WHERE corpus = $1 AND operation_id = $2 AND source_id = ANY($3)",
+        &[&corpus, &operation, &source_ids],
+    )
+    .await
+    .map_err(db)?
+    .iter()
+    .map(|r| {
+        Ok(Recorded {
+            digest: r.get("digest"),
+            result: document_row(r)?,
+        })
+    })
+    .collect()
+}
+
+async fn record(
+    tx: &Transaction<'_>,
+    corpus: &str,
+    operation: &OperationRef,
+    result: &DocumentResult,
+) -> Result<()> {
+    let error = result.error.as_ref().map(serde_json::to_value);
+    tx.execute(
+        "INSERT INTO knowledge_operation_documents
+           (corpus, operation_id, source_id, digest, state, error)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (corpus, operation_id, source_id)
+         DO UPDATE SET digest = excluded.digest, state = excluded.state, error = excluded.error",
+        &[
+            &corpus,
+            &operation.id,
+            &result.source_id,
+            &operation.digest,
+            &result.state.as_str(),
+            &error.transpose().map_err(db)?,
+        ],
+    )
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
+async fn unrecord(
+    tx: &Transaction<'_>,
+    corpus: &str,
+    partition: Option<&str>,
+    source_ids: &[String],
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM knowledge_operation_documents d USING knowledge_operations o
+         WHERE d.corpus = $1 AND d.source_id = ANY($2)
+           AND o.corpus = d.corpus AND o.id = d.operation_id
+           AND ($3::text IS NULL OR o.partition_label = $3)",
+        &[&corpus, &source_ids, &partition],
+    )
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
 async fn enqueue_tx<C: GenericClient>(
     c: &C,
     corpus: &str,
@@ -456,6 +605,9 @@ impl PgLedger {
         let src = &batch.source;
         let corpus = src.corpus.as_str();
         let mut report = IngestReport::default();
+        if let Some(operation) = &batch.operation {
+            hold_operation(&tx, corpus, operation).await?;
+        }
         let old = tx
             .query_opt(
                 "SELECT * FROM knowledge_sources WHERE corpus = $1 AND id = $2 FOR UPDATE",
@@ -464,6 +616,14 @@ impl PgLedger {
             .await
             .map_err(db)?
             .map(|r| source_row(&r));
+        if let Some(operation) = &batch.operation {
+            let ids = std::slice::from_ref(&src.id);
+            let known = recorded(&tx, corpus, &operation.id, ids).await?.pop();
+            if let Some(known) = known.filter(|r| r.answers(&operation.digest)) {
+                report.document = Some(known.result);
+                return Ok(report);
+            }
+        }
         let mut plan = Revision::default();
         if let Some(prev) = &old {
             let held: BTreeSet<(String, String)> = if batch.replace {
@@ -639,8 +799,59 @@ impl PgLedger {
         if report.source_created || report.replaced || report.episodes_added > 0 {
             bump(&tx, corpus, &src.partition).await?;
         }
+        if let Some(operation) = &batch.operation {
+            let result = DocumentResult::of(&src.id, &report);
+            record(&tx, corpus, operation, &result).await?;
+            report.document = Some(result);
+        }
         tx.commit().await.map_err(db)?;
         Ok(report)
+    }
+
+    async fn fail_job_once(
+        &self,
+        job: &Job,
+        error: &str,
+        retryable: bool,
+        now: Time,
+    ) -> Result<JobState> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        let Some(r) = tx
+            .query_opt(
+                "SELECT * FROM knowledge_jobs WHERE id = $1 FOR UPDATE",
+                &[&job.id],
+            )
+            .await
+            .map_err(db)?
+        else {
+            return Ok(JobState::Failed);
+        };
+        let cur = job_row(&r);
+        if cur.state != JobState::Running || cur.lease != job.lease {
+            return Ok(cur.state);
+        }
+        let (state, next) = if retryable && cur.attempts < cur.max_attempts {
+            (JobState::RetryScheduled, now + retry_delay(cur.attempts))
+        } else {
+            (JobState::Failed, cur.next_attempt_at)
+        };
+        let msg: String = error.chars().take(500).collect();
+        tx.execute(
+            "UPDATE knowledge_jobs SET state = $2, next_attempt_at = $3, lease = NULL, last_error = $4
+             WHERE id = $1",
+            &[&job.id, &state.as_str(), &next, &msg],
+        )
+        .await
+        .map_err(db)?;
+        if state == JobState::Failed {
+            let error = serde_json::to_value(DocumentError::indexing()).map_err(db)?;
+            tx.execute(FAIL_DOCUMENTS, &[&cur.corpus, &cur.target, &error])
+                .await
+                .map_err(db)?;
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(state)
     }
 
     async fn purge_source_once(
@@ -663,6 +874,8 @@ impl PgLedger {
             return Ok(None);
         };
         let report = purge_tx(&tx, corpus, &src, None, true, now).await?;
+        let ids = [source_id.to_owned()];
+        unrecord(&tx, corpus, Some(&src.partition), &ids).await?;
         tx.commit().await.map_err(db)?;
         Ok(Some(report))
     }
@@ -693,11 +906,12 @@ impl PgLedger {
             .filter(|id| found.contains_key(*id))
             .cloned()
             .collect();
-        if order.is_empty() {
-            tx.commit().await.map_err(db)?;
-            return Ok(vec![]);
-        }
-        let report = purge_sources_tx(&tx, corpus, &order, &found, now).await?;
+        let report = if order.is_empty() {
+            vec![]
+        } else {
+            purge_sources_tx(&tx, corpus, &order, &found, now).await?
+        };
+        unrecord(&tx, corpus, partition, requested).await?;
         tx.commit().await.map_err(db)?;
         Ok(report)
     }
@@ -712,7 +926,7 @@ impl Ledger for PgLedger {
     async fn ingest(&self, batch: IngestBatch) -> Result<IngestReport> {
         let mut out = self.ingest_once(&batch).await;
         for _ in 1..DEADLOCK_ATTEMPTS {
-            if !deadlocked(&out) {
+            if !raced(&out) {
                 break;
             }
             out = self.ingest_once(&batch).await;
@@ -1299,37 +1513,14 @@ impl Ledger for PgLedger {
         retryable: bool,
         now: Time,
     ) -> Result<JobState> {
-        let mut c = self.client().await?;
-        let tx = c.transaction().await.map_err(db)?;
-        let Some(r) = tx
-            .query_opt(
-                "SELECT * FROM knowledge_jobs WHERE id = $1 FOR UPDATE",
-                &[&job.id],
-            )
-            .await
-            .map_err(db)?
-        else {
-            return Ok(JobState::Failed);
-        };
-        let cur = job_row(&r);
-        if cur.state != JobState::Running || cur.lease != job.lease {
-            return Ok(cur.state);
+        let mut out = self.fail_job_once(job, error, retryable, now).await;
+        for _ in 1..DEADLOCK_ATTEMPTS {
+            if !deadlocked(&out) {
+                break;
+            }
+            out = self.fail_job_once(job, error, retryable, now).await;
         }
-        let (state, next) = if retryable && cur.attempts < cur.max_attempts {
-            (JobState::RetryScheduled, now + retry_delay(cur.attempts))
-        } else {
-            (JobState::Failed, cur.next_attempt_at)
-        };
-        let msg: String = error.chars().take(500).collect();
-        tx.execute(
-            "UPDATE knowledge_jobs SET state = $2, next_attempt_at = $3, lease = NULL, last_error = $4
-             WHERE id = $1",
-            &[&job.id, &state.as_str(), &next, &msg],
-        )
-        .await
-        .map_err(db)?;
-        tx.commit().await.map_err(db)?;
-        Ok(state)
+        out
     }
 
     async fn job_counts(
@@ -1774,6 +1965,158 @@ impl Ledger for PgLedger {
         out
     }
 
+    async fn open_operation(
+        &self,
+        corpus: &str,
+        partition: &str,
+        id: &str,
+        create: bool,
+        now: Time,
+    ) -> Result<Option<bool>> {
+        let c = self.client().await?;
+        if create {
+            c.execute(
+                "INSERT INTO knowledge_operations (corpus, id, partition_label, updated_at)
+                 VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+                &[&corpus, &id, &partition, &now],
+            )
+            .await
+            .map_err(db)?;
+        }
+        let held = c
+            .query_opt(
+                "UPDATE knowledge_operations SET updated_at = $4
+                 WHERE corpus = $1 AND id = $2 AND partition_label = $3 RETURNING closed",
+                &[&corpus, &id, &partition, &now],
+            )
+            .await
+            .map_err(db)?;
+        Ok(held.map(|r| r.get(0)))
+    }
+
+    async fn recorded_documents(
+        &self,
+        corpus: &str,
+        operation: &str,
+        source_ids: &[String],
+    ) -> Result<Vec<Recorded>> {
+        let c = self.client().await?;
+        recorded(&*c, corpus, operation, source_ids).await
+    }
+
+    async fn record_document(
+        &self,
+        corpus: &str,
+        operation: &OperationRef,
+        result: &DocumentResult,
+    ) -> Result<()> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        hold_operation(&tx, corpus, operation).await?;
+        record(&tx, corpus, operation, result).await?;
+        tx.commit().await.map_err(db)
+    }
+
+    async fn close_operation(&self, corpus: &str, id: &str, now: Time) -> Result<()> {
+        let c = self.client().await?;
+        let closed = c
+            .execute(
+                "UPDATE knowledge_operations SET closed = true, updated_at = $3
+                 WHERE corpus = $1 AND id = $2",
+                &[&corpus, &id, &now],
+            )
+            .await
+            .map_err(db)?;
+        if closed == 0 {
+            return Err(KnowledgeError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn operation_page(
+        &self,
+        corpus: &str,
+        partition: &str,
+        id: &str,
+        page: PageRequest,
+    ) -> Result<Option<OperationPage>> {
+        let c = self.client().await?;
+        let held = c
+            .query_opt(
+                "SELECT closed FROM knowledge_operations
+                 WHERE corpus = $1 AND id = $2 AND partition_label = $3",
+                &[&corpus, &id, &partition],
+            )
+            .await
+            .map_err(db)?;
+        let Some(closed) = held.map(|r| r.get(0)) else {
+            return Ok(None);
+        };
+        c.execute(SETTLE_DOCUMENTS, &[&corpus, &id])
+            .await
+            .map_err(db)?;
+        let mut counts = OperationCounts::default();
+        for r in c
+            .query(
+                "SELECT state, count(*) FROM knowledge_operation_documents
+                 WHERE corpus = $1 AND operation_id = $2 GROUP BY state",
+                &[&corpus, &id],
+            )
+            .await
+            .map_err(db)?
+        {
+            if let Some(state) = DocumentState::parse(r.get(0)) {
+                counts.add(state, r.get(1));
+            }
+        }
+        let rows = c
+            .query(
+                "SELECT id, source_id, state, error FROM knowledge_operation_documents
+                 WHERE corpus = $1 AND operation_id = $2 AND id > $3
+                   AND ($4::text IS NULL OR state = $4)
+                 ORDER BY id LIMIT $5",
+                &[
+                    &corpus,
+                    &id,
+                    &page.after,
+                    &page.state.map(DocumentState::as_str),
+                    &(page.limit as i64 + 1),
+                ],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| Ok((r.get("id"), document_row(r)?)))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(OperationPage::new(closed, counts, rows, page.limit)))
+    }
+
+    async fn drop_operations(&self, corpus: &str, partition: Option<&str>) -> Result<()> {
+        let c = self.client().await?;
+        c.execute(
+            "DELETE FROM knowledge_operations
+             WHERE corpus = $1 AND ($2::text IS NULL OR partition_label = $2)",
+            &[&corpus, &partition],
+        )
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn prune_operations(&self, before: Time, limit: usize) -> Result<usize> {
+        let c = self.client().await?;
+        let n = c
+            .execute(
+                "DELETE FROM knowledge_operations WHERE (corpus, id) IN (
+                   SELECT corpus, id FROM knowledge_operations WHERE updated_at < $1
+                   ORDER BY updated_at LIMIT $2 FOR UPDATE SKIP LOCKED)",
+                &[&before, &(limit as i64)],
+            )
+            .await
+            .map_err(db)?;
+        Ok(n as usize)
+    }
+
     async fn erasure_journal(&self) -> Result<Vec<ErasureEntry>> {
         let c = self.client().await?;
         Ok(
@@ -1812,6 +2155,7 @@ impl Ledger for PgLedger {
             .await
             .map_err(db)?;
         for table in [
+            "knowledge_operations",
             "knowledge_facts",
             "knowledge_entities",
             "knowledge_sources",

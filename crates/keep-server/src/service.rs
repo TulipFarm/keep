@@ -6,13 +6,16 @@ use anyhow::{Context as _, anyhow, bail};
 use axum::http::HeaderMap;
 use chrono::{DateTime, NaiveDate, Utc};
 use keep_knowledge::engine::JobRetention;
-use keep_knowledge::model::{FactStatus, JobCounts, Lane};
+use keep_knowledge::model::{FactStatus, JobCounts, Lane, digest_hex};
+use keep_knowledge::operation::{
+    DocumentError, DocumentResult, DocumentState, OperationRef, PageRequest,
+};
 use keep_knowledge::session_extract::{SessionExtractor, SessionInput, SessionTurn, text_turns};
 use keep_knowledge::session_summary::SessionSummarizer;
 use keep_knowledge::{
     Access, AsOf, DEFAULT_EVIDENCE_TOKENS, EpisodeInput, EvidenceAllowance, IndexRequest,
-    Knowledge, KnowledgeConfig, MAX_EVIDENCE_TOKENS, SearchRequest, SourceInput, SourceKind,
-    profile,
+    Knowledge, KnowledgeConfig, KnowledgeError, MAX_EVIDENCE_TOKENS, SearchRequest, SourceInput,
+    SourceKind, profile,
 };
 use keep_memory::context::{DEFAULT_CONTEXT_TOKENS, LABEL_KNOWLEDGE, MAX_CONTEXT_TOKENS};
 use keep_memory::portable::{InstructionPolicy, export_bundle};
@@ -468,6 +471,8 @@ impl KeepService {
             "memory_forget" => self.memory_forget(parse(args)?).await,
             "memory_export" => self.memory_export(parse(args)?).await,
             "knowledge_ingest" => self.knowledge_ingest(parse(args)?).await,
+            "knowledge_ingest_batch" => self.knowledge_ingest_batch(parse(args)?).await,
+            "knowledge_operation" => self.knowledge_operation(parse(args)?).await,
             "knowledge_search" => self.knowledge_search(parse(args)?, caller).await,
             "knowledge_fetch" => self.knowledge_fetch(parse(args)?, caller).await,
             "knowledge_index" => self.knowledge_index(parse(args)?).await,
@@ -838,8 +843,7 @@ impl KeepService {
         Ok(json!({ "scope": scope.label(), "receipt": receipt }))
     }
 
-    pub async fn knowledge_ingest(&self, req: KnowledgeIngestReq) -> Result<Value, ApiError> {
-        let scope = self.scope(req.scope.as_ref())?;
+    async fn prepare(&self, scope: &Scope, req: KnowledgeIngestReq) -> Result<Prepared, ApiError> {
         let (default_kind, mut episodes) = match (req.text, req.episodes) {
             (Some(text), None) => {
                 let ep = EpisodeInput {
@@ -922,15 +926,200 @@ impl KeepService {
             .unwrap_or_else(|| DEFAULT_COLLECTION.into());
         let source = SourceInput {
             id: source_id.clone(),
-            partition: partition.clone(),
-            collection: collection.clone(),
-            title: req.title.unwrap_or_else(|| source_id.clone()),
+            partition,
+            collection,
+            title: req.title.unwrap_or(source_id),
             kind,
             metadata: req.metadata.unwrap_or_default(),
         };
+        Ok(Prepared {
+            lane,
+            source,
+            episodes,
+            replace: req.replace,
+        })
+    }
+
+    async fn ingest_document(
+        &self,
+        scope: &Scope,
+        operation: OperationRef,
+        document: BatchDocument,
+    ) -> Result<DocumentResult, ApiError> {
+        let source_id = document.source_id.clone();
+        let stored = async {
+            let p = self.prepare(scope, document.into()).await?;
+            let report = self
+                .knowledge
+                .ingest_for(
+                    Some(operation.clone()),
+                    p.lane,
+                    &scope.corpus(),
+                    p.source,
+                    p.episodes,
+                    p.replace,
+                )
+                .await?;
+            report
+                .document
+                .ok_or_else(|| ApiError::new(ErrorCode::Internal, "no result was recorded"))
+        };
+        let e: ApiError = match stored.await {
+            Ok(result) => return Ok(result),
+            Err(e) => e,
+        };
+        let about_the_document = matches!(
+            e.code,
+            ErrorCode::Invalid | ErrorCode::Conflict | ErrorCode::LimitExceeded
+        ) && e.reason.as_deref() != Some("OPERATION_CLOSED");
+        if !about_the_document {
+            return Err(e);
+        }
+        let result = DocumentResult {
+            source_id,
+            state: DocumentState::Failed,
+            error: Some(DocumentError {
+                code: e.code.as_str().into(),
+                reason: e.reason,
+                message: e.message,
+            }),
+        };
+        self.knowledge
+            .ledger()
+            .record_document(&scope.corpus(), &operation, &result)
+            .await?;
+        Ok(result)
+    }
+
+    pub async fn knowledge_ingest_batch(
+        &self,
+        req: KnowledgeIngestBatchReq,
+    ) -> Result<Value, ApiError> {
+        let scope = self.scope(req.scope.as_ref())?;
+        check_batch(&req)?;
+        let (corpus, partition) = (scope.corpus(), scope.partition());
+        let create = req.operation_id.is_none();
+        let id = match (req.operation_id, req.idempotency_key) {
+            (Some(id), _) => id,
+            (None, Some(key)) => {
+                let digest = digest_hex(&[&corpus, &partition, &key]);
+                format!("op_{}", &digest[..32])
+            }
+            (None, None) => format!("op_{}", uuid::Uuid::new_v4().simple()),
+        };
+        let ledger = self.knowledge.ledger();
+        let closed = ledger
+            .open_operation(&corpus, &partition, &id, create, Utc::now())
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("operation {id:?}")))?;
+        let sent: Vec<(String, BatchDocument)> = req
+            .documents
+            .into_iter()
+            .map(|d| (digest_hex(&[&to_value(&d).to_string()]), d))
+            .collect();
+        let in_operation = |e: ApiError| e.with_details(json!({ "operationId": id }));
+
+        let mut documents = Vec::with_capacity(sent.len());
+        if closed {
+            let ids: Vec<String> = sent.iter().map(|(_, d)| d.source_id.clone()).collect();
+            let mut known: BTreeMap<String, _> = ledger
+                .recorded_documents(&corpus, &id, &ids)
+                .await?
+                .into_iter()
+                .map(|r| (r.result.source_id.clone(), r))
+                .collect();
+            for (digest, d) in &sent {
+                let same = known.remove(&d.source_id).filter(|r| r.digest == *digest);
+                let Some(same) = same else {
+                    return Err(in_operation(KnowledgeError::OperationClosed.into()));
+                };
+                documents.push(same.result);
+            }
+        } else {
+            for (digest, d) in sent {
+                let operation = OperationRef {
+                    id: id.clone(),
+                    digest,
+                };
+                let result = self.ingest_document(&scope, operation, d).await;
+                documents.push(result.map_err(in_operation)?);
+            }
+            if req.last {
+                ledger
+                    .close_operation(&corpus, &id, Utc::now())
+                    .await
+                    .map_err(|e| in_operation(e.into()))?;
+            }
+        }
+        let stored = documents.iter().any(|d| d.state == DocumentState::Stored);
+        if stored && self.auto_curate && self.profile_writes {
+            self.curate_later(&scope, Lane::Bulk).await;
+        }
+        Ok(json!({
+            "scope": scope.label(),
+            "operationId": id,
+            "closed": closed || req.last,
+            "documents": documents,
+        }))
+    }
+
+    pub async fn knowledge_operation(&self, req: KnowledgeOperationReq) -> Result<Value, ApiError> {
+        let scope = self.scope(req.scope.as_ref())?;
+        let limit = req.limit.unwrap_or(DEFAULT_OPERATION_PAGE);
+        if !(1..=MAX_BATCH_DOCUMENTS).contains(&limit) {
+            return Err(ApiError::invalid(format!(
+                "limit must be between 1 and {MAX_BATCH_DOCUMENTS}"
+            )));
+        }
+        let state = req
+            .state
+            .map(|s| {
+                DocumentState::parse(&s).ok_or_else(|| {
+                    ApiError::invalid("state must be stored, indexed, unchanged or failed")
+                })
+            })
+            .transpose()?;
+        let page = PageRequest {
+            state,
+            after: req.after.unwrap_or(0),
+            limit,
+        };
+        let page = self
+            .knowledge
+            .ledger()
+            .operation_page(&scope.corpus(), &scope.partition(), &req.operation_id, page)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("operation {:?}", req.operation_id)))?;
+        let state = match (page.closed, page.counts.stored) {
+            (false, _) => "open",
+            (true, 0) => "complete",
+            (true, _) => "indexing",
+        };
+        Ok(json!({
+            "scope": scope.label(),
+            "operationId": req.operation_id,
+            "state": state,
+            "counts": page.counts,
+            "documents": page.documents,
+            "nextAfter": page.next_after,
+        }))
+    }
+
+    pub async fn knowledge_ingest(&self, req: KnowledgeIngestReq) -> Result<Value, ApiError> {
+        let scope = self.scope(req.scope.as_ref())?;
+        let Prepared {
+            lane,
+            source,
+            episodes,
+            replace,
+        } = self.prepare(&scope, req).await?;
+        let corpus = scope.corpus();
+        let source_id = source.id.clone();
+        let partition = source.partition.clone();
+        let collection = source.collection.clone();
         let report = self
             .knowledge
-            .ingest_in(lane, &corpus, source, episodes, req.replace)
+            .ingest_in(lane, &corpus, source, episodes, replace)
             .await?;
 
         let run_later = lane == Lane::Bulk || self.ingest_job_budget.is_zero();
@@ -1405,7 +1594,13 @@ impl KeepService {
             .await?
         {
             Some(s) if s.partition == scope.partition() => {}
-            _ => return Err(not_found()),
+            _ => {
+                let ids = std::slice::from_ref(&req.source_id);
+                self.knowledge
+                    .forget_sources(&corpus, Some(&scope.partition()), ids)
+                    .await?;
+                return Err(not_found());
+            }
         }
         let receipt = self
             .knowledge
@@ -1695,6 +1890,75 @@ impl KeepService {
 const MAX_READ_FILTER: usize = 1000;
 const MAX_SEARCH_SOURCES: usize = 20_000;
 const MAX_FORGET_SOURCES: usize = 1000;
+const MAX_BATCH_DOCUMENTS: usize = 1000;
+const MAX_BATCH_SOURCE_ID_BYTES: usize = 1024;
+const DEFAULT_OPERATION_PAGE: usize = 100;
+
+struct Prepared {
+    lane: Lane,
+    source: SourceInput,
+    episodes: Vec<EpisodeInput>,
+    replace: bool,
+}
+
+impl From<BatchDocument> for KnowledgeIngestReq {
+    fn from(d: BatchDocument) -> Self {
+        Self {
+            scope: None,
+            source_id: Some(d.source_id),
+            title: d.title,
+            collection: d.collection,
+            kind: d.kind,
+            text: d.text,
+            occurred_at: d.occurred_at,
+            episodes: d.episodes,
+            metadata: d.metadata,
+            replace: d.replace,
+            priority: Some("bulk".into()),
+        }
+    }
+}
+
+fn check_batch(req: &KnowledgeIngestBatchReq) -> Result<(), ApiError> {
+    if req.operation_id.is_some() && req.idempotency_key.is_some() {
+        return Err(ApiError::invalid(
+            "give either operation_id or idempotency_key, not both",
+        ));
+    }
+    let blank = |k: &String| k.trim().is_empty();
+    if req.idempotency_key.as_ref().is_some_and(blank) {
+        return Err(ApiError::invalid("idempotency_key is empty"));
+    }
+    if req.documents.len() > MAX_BATCH_DOCUMENTS {
+        return Err(ApiError::invalid(format!(
+            "documents must list at most {MAX_BATCH_DOCUMENTS}"
+        )));
+    }
+    if req.documents.is_empty() && !req.last {
+        return Err(ApiError::invalid(
+            "documents is empty; that is only allowed with final",
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for (i, d) in req.documents.iter().enumerate() {
+        let id = d.source_id.as_str();
+        let problem = if id.trim().is_empty() {
+            "is empty"
+        } else if id.contains(char::from(0)) {
+            "has a NUL character"
+        } else if id.len() > MAX_BATCH_SOURCE_ID_BYTES {
+            "is longer than 1024 bytes"
+        } else if !seen.insert(id) {
+            "appears twice in this call"
+        } else {
+            continue;
+        };
+        return Err(ApiError::invalid(format!(
+            "documents[{i}].source_id {problem}"
+        )));
+    }
+    Ok(())
+}
 
 fn read_access(
     scope: &Scope,

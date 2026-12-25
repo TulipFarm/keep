@@ -26,6 +26,7 @@ use crate::model::{
     JobCounts, JobKind, JobQueue, JobState, Lane, NewJob, Source, SourceKind, Time, TimeBasis,
     digest_hex, digest_id,
 };
+use crate::operation::OperationRef;
 use crate::resolve::{Incoming, Rival, plan};
 use crate::session_extract::{SessionExtractor, claims_for, episode_sessions_with_context};
 use crate::snapshot::{Snapshot, Snapshots};
@@ -290,6 +291,7 @@ pub struct JobRun {
 pub struct JobRetention {
     pub succeeded: Option<chrono::Duration>,
     pub failed: Option<chrono::Duration>,
+    pub operations: Option<chrono::Duration>,
 }
 
 impl Default for JobRetention {
@@ -297,11 +299,14 @@ impl Default for JobRetention {
         Self {
             succeeded: Some(chrono::Duration::days(7)),
             failed: Some(chrono::Duration::days(30)),
+            operations: Some(chrono::Duration::days(30)),
         }
     }
 }
 
 pub const PRUNE_JOB_BATCH: usize = 1000;
+
+pub const PRUNE_OPERATION_BATCH: usize = 10;
 
 pub const PRUNE_JOB_ROUNDS: usize = 20;
 
@@ -652,6 +657,19 @@ impl Knowledge {
         episodes: Vec<EpisodeInput>,
         replace: bool,
     ) -> Result<IngestReport> {
+        self.ingest_for(None, lane, corpus, source, episodes, replace)
+            .await
+    }
+
+    pub async fn ingest_for(
+        &self,
+        operation: Option<OperationRef>,
+        lane: Lane,
+        corpus: &str,
+        source: SourceInput,
+        episodes: Vec<EpisodeInput>,
+        replace: bool,
+    ) -> Result<IngestReport> {
         validate_metadata(&source.metadata)?;
         for (what, v) in [
             ("corpus", corpus),
@@ -728,6 +746,7 @@ impl Knowledge {
                 now,
                 replace,
                 lane,
+                operation,
             })
             .await?;
         if let Some(purged) = &report.purged {
@@ -1025,6 +1044,11 @@ impl Knowledge {
                     break;
                 }
             }
+        }
+        if let Some(keep) = self.job_retention.operations {
+            self.ledger
+                .prune_operations(now - keep, PRUNE_OPERATION_BATCH)
+                .await?;
         }
         Ok(pruned)
     }
@@ -2819,6 +2843,7 @@ impl Knowledge {
         partition: Option<&str>,
     ) -> Result<PartitionReport> {
         let mut out = PartitionReport::default();
+        self.ledger.drop_operations(corpus, partition).await?;
         loop {
             let ids = self
                 .ledger
