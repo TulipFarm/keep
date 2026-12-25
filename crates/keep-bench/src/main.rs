@@ -75,6 +75,21 @@ enum Command {
     },
     #[command(about = "Print the holdout commitment to paste into `holdout.commitment`.")]
     Seal { manifest: PathBuf },
+    #[command(
+        about = "Measure how well the local embedder and reranker scores separate answerable from unrelated questions. Development questions only; calls no remote model."
+    )]
+    Cutoff {
+        manifest: PathBuf,
+        #[arg(help = "How many development questions to measure.")]
+        #[arg(long, default_value_t = 80)]
+        questions: usize,
+        #[arg(help = "Measure the built-in hash embedder instead, without a reranker.")]
+        #[arg(long)]
+        hash: bool,
+        #[arg(help = "File for one JSON line per measured question.")]
+        #[arg(long)]
+        out: PathBuf,
+    },
     #[command(about = "Compute the length-only full-context fit mask over the whole dataset.")]
     FitMask {
         manifest: PathBuf,
@@ -396,6 +411,12 @@ async fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             eprintln!("{held} of {total} histories are in the holdout; their ids are not printed");
             Ok(ExitCode::SUCCESS)
         }
+        Command::Cutoff {
+            manifest,
+            questions,
+            hash,
+            out,
+        } => cutoff(&manifest, questions, hash, &out).await,
         Command::FitMask { manifest, out } => {
             let lm = LoadedManifest::load(&manifest)?;
             let mask = prepare::compute_fit_mask(&lm)?;
@@ -760,4 +781,47 @@ fn write_new(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     }
     std::fs::write(path, bytes)?;
     Ok(())
+}
+
+#[cfg(feature = "local-embeddings")]
+async fn cutoff(
+    manifest: &Path,
+    questions: usize,
+    hash: bool,
+    out: &Path,
+) -> anyhow::Result<ExitCode> {
+    use keep_providers::local_embed::{LocalEmbedConfig, LocalEmbedder};
+    use keep_providers::local_rerank::{LocalRerankConfig, LocalReranker};
+    let lm = LoadedManifest::load(manifest)?;
+    anyhow::ensure!(
+        lm.manifest.phase == keep_bench::manifest::Phase::Development,
+        "the cut-off is only measured on development questions"
+    );
+    let mut dataset = prepare::load_dataset(&lm)?;
+    let split = keep_bench::holdout::apply(&lm.manifest, &mut dataset, false)?;
+    eprintln!(
+        "{} development histories; the {} held out are not read",
+        split.development_count, split.holdout_count
+    );
+    let samples = if hash {
+        let embedder = keep_providers::HashEmbedder::new(256);
+        keep_bench::cutoff::measure(&dataset, questions, &embedder, None).await?
+    } else {
+        let cache = std::env::var_os("KEEP_MODEL_CACHE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(".keep-models"));
+        let embed = LocalEmbedConfig::bge_small_en_v1_5(cache.clone()).with_env_overrides()?;
+        let rerank = LocalRerankConfig::ms_marco_minilm_l6_v2(cache).with_env_overrides()?;
+        let embedder = LocalEmbedder::load(embed).await?;
+        let reranker = LocalReranker::load(rerank).await?;
+        keep_bench::cutoff::measure(&dataset, questions, &embedder, Some(&reranker)).await?
+    };
+    keep_bench::cutoff::write(&samples, out)?;
+    print!("{}", keep_bench::cutoff::table(&samples));
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(not(feature = "local-embeddings"))]
+async fn cutoff(_: &Path, _: usize, _: bool, _: &Path) -> anyhow::Result<ExitCode> {
+    anyhow::bail!("`cutoff` needs a build with `--features local-embeddings`")
 }

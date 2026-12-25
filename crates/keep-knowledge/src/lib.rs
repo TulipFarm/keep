@@ -23,6 +23,9 @@ pub mod temporal;
 pub mod time_ref;
 
 pub use budget::{DEFAULT_EVIDENCE_TOKENS, EvidenceAllowance, MAX_EVIDENCE_TOKENS};
+pub use engine::context::{
+    ContextRequest, ContextResult, ContextSource, ContextStatus, Section, SummaryVersion,
+};
 pub use engine::{
     Citation, Clock, EpisodeInput, ExternalClaim, FetchResult, Fetched, ForgetReport, Hit, JobRun,
     Knowledge, KnowledgeConfig, LexicalMode, MAX_METADATA_KEY_BYTES, MAX_METADATA_KEYS,

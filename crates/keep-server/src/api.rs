@@ -423,6 +423,46 @@ pub struct KnowledgeSearchReq {
     pub collections: Option<Vec<String>>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextPart {
+    Profile,
+    Facts,
+    Summaries,
+    Excerpts,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KnowledgeContextReq {
+    #[serde(default)]
+    pub scope: Option<ScopeArg>,
+    #[schemars(description = "The question or task the context is for.")]
+    pub query: String,
+    #[schemars(description = "Most tokens `text` may have, at most 8000. Defaults to 2000.")]
+    #[serde(default)]
+    pub budget_tokens: Option<usize>,
+    #[schemars(description = "Only what Keep had learned by then: RFC 3339 or `YYYY-MM-DD`.")]
+    #[serde(default)]
+    pub as_of: Option<String>,
+    #[schemars(description = "Only facts true at that time: RFC 3339 or `YYYY-MM-DD`.")]
+    #[serde(default)]
+    pub valid_at: Option<String>,
+    #[schemars(
+        description = "Only content derived from these source ids. An empty list matches nothing. At most 20000 ids."
+    )]
+    #[serde(default)]
+    pub source_ids: Option<Vec<String>>,
+    #[schemars(
+        description = "Only content derived from sources in these collections. Combined with `source_ids`, a source must match both. An empty list matches nothing."
+    )]
+    #[serde(default)]
+    pub collections: Option<Vec<String>>,
+    #[schemars(description = "Which sections to build. Defaults to all four.")]
+    #[serde(default)]
+    pub include: Option<Vec<ContextPart>>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct KnowledgeFetchReq {
@@ -780,6 +820,15 @@ pub const TOOLS: &[ToolSpec] = &[
         false,
         "Search Knowledge for passages and facts, with citations, within an evidence \
          token budget. Optionally as of a past time."
+    ),
+    tool!(
+        "knowledge_context",
+        KnowledgeContextReq,
+        true,
+        false,
+        "Build one block of cited text to answer a question with: who is involved, facts \
+         with the dates they held, stored summaries and excerpts, within a token budget. \
+         Says `nothing_relevant` instead of returning unrelated text."
     ),
     tool!(
         "knowledge_fetch",

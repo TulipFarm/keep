@@ -218,6 +218,9 @@ a model.
 
 Other read tools:
 
+- `context`: one block of cited text for a question, built from the same
+  ranking as search; see
+  [Context for a question](server.md#context-for-a-question).
 - `fetch`: one fact, chunk or episode by id, with its evidence.
 - `cite`: stable citations (source, episode, character span, quote) for a
   result.

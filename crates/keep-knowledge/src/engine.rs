@@ -30,7 +30,9 @@ use crate::operation::OperationRef;
 use crate::resolve::{Incoming, Rival, plan};
 use crate::session_extract::{SessionExtractor, claims_for, episode_sessions_with_context};
 use crate::snapshot::{Snapshot, Snapshots};
-use crate::temporal::{AsOf, ValidMatch, chunk_visible, fact_as_of};
+use crate::temporal::{AsOf, FactAsOf, ValidMatch, chunk_visible, fact_as_of};
+
+pub mod context;
 
 type JobOutcome = std::result::Result<(), (String, bool)>;
 
@@ -363,6 +365,7 @@ pub struct Knowledge {
     job_pause: Duration,
     job_retention: JobRetention,
     summary_quiet: Option<chrono::Duration>,
+    relevance_cutoff: Option<f32>,
     worker: Arc<tokio::sync::Mutex<Worker>>,
 }
 
@@ -408,6 +411,26 @@ pub fn namespace(corpus: &str, partition: &str) -> String {
 }
 
 type Label = (String, BTreeMap<String, String>);
+
+struct Ranked {
+    snap: Arc<Snapshot>,
+    order: Vec<(u32, f32)>,
+    similarity: Option<f32>,
+    rerank: Option<f32>,
+    degraded: Vec<String>,
+}
+
+fn best_score(scores: impl Iterator<Item = f32>) -> Option<f32> {
+    scores.reduce(f32::max)
+}
+
+struct LedgerRanked {
+    order: Vec<(ItemRef, f32)>,
+    chunks: HashMap<String, Chunk>,
+    facts: HashMap<String, Fact>,
+    near: HashMap<String, f32>,
+    degraded: Vec<String>,
+}
 
 struct ReadScope {
     parts: Vec<String>,
@@ -476,13 +499,14 @@ pub(crate) fn render_chunk(c: &Chunk) -> String {
 fn rerank_text(snap: &Snapshot, i: u32, as_of: AsOf) -> String {
     match snap.chunks.get(i as usize) {
         Some(c) => render_chunk(c),
-        None => {
-            let f = &snap.facts[i as usize - snap.chunks.len()];
-            match fact_as_of(f, as_of) {
-                Some(view) => render_fact(&f.text, &summary_of(&view.version, view.valid)),
-                None => f.text.clone(),
-            }
-        }
+        None => rerank_fact_text(&snap.facts[i as usize - snap.chunks.len()], as_of),
+    }
+}
+
+fn rerank_fact_text(f: &Fact, as_of: AsOf) -> String {
+    match fact_as_of(f, as_of) {
+        Some(view) => render_fact(&f.text, &summary_of(&view.version, view.valid)),
+        None => f.text.clone(),
     }
 }
 
@@ -517,6 +541,7 @@ impl Knowledge {
             job_pause: Duration::ZERO,
             job_retention: JobRetention::default(),
             summary_quiet: None,
+            relevance_cutoff: None,
             worker: Arc::default(),
         }
     }
@@ -589,6 +614,7 @@ impl Knowledge {
             job_pause: self.job_pause,
             job_retention: self.job_retention,
             summary_quiet: self.summary_quiet,
+            relevance_cutoff: self.relevance_cutoff,
             worker: self.worker.clone(),
         }
     }
@@ -1941,7 +1967,6 @@ impl Knowledge {
         if scope.is_empty() || req.query.trim().is_empty() {
             return Ok(out);
         }
-        let parts = &scope.parts;
         let limit = if req.limit == 0 { 10 } else { req.limit };
         let pool = self.config.candidate_pool.max(limit * 4);
         if let LexicalMode::Bm25(params) = self.config.lexical {
@@ -1950,61 +1975,14 @@ impl Knowledge {
                 .await;
         }
 
-        let lexical: Vec<String> = self
-            .ledger
-            .lexical(&req.corpus, parts, &req.query, pool, scope.list.as_deref())
-            .await?
-            .into_iter()
-            .map(|h| h.id)
-            .collect();
-        let vector = match self
-            .vector_candidates(&req.corpus, &scope, &req.query, pool)
-            .await
-        {
-            Ok(v) => v,
-            Err(_) => {
-                out.degraded.push("vector_unavailable".into());
-                Vec::new()
-            }
-        };
-        if self.vectors.is_none() {
-            out.degraded.push("vector_disabled".into());
-        }
-        let fused = rrf(&[lexical, vector], self.config.rrf_k);
-        let fused: Vec<(ItemRef, f32)> = fused
-            .into_iter()
-            .take(pool * 2)
-            .filter_map(|(id, s)| ItemRef::from_point_id(&id).map(|r| (r, s)))
-            .collect();
-
-        let chunk_ids: Vec<String> = fused
-            .iter()
-            .filter_map(|(r, _)| match r {
-                ItemRef::Chunk(id) => Some(id.clone()),
-                _ => None,
-            })
-            .collect();
-        let fact_ids: Vec<String> = fused
-            .iter()
-            .filter_map(|(r, _)| match r {
-                ItemRef::Fact(id) => Some(id.clone()),
-                _ => None,
-            })
-            .collect();
-        let chunks: HashMap<String, Chunk> = self
-            .ledger
-            .chunks(&req.corpus, &chunk_ids)
-            .await?
-            .into_iter()
-            .map(|c| (c.id.clone(), c))
-            .collect();
-        let facts: HashMap<String, Fact> = self
-            .ledger
-            .facts(&req.corpus, &fact_ids)
-            .await?
-            .into_iter()
-            .map(|f| (f.id.clone(), f))
-            .collect();
+        let LedgerRanked {
+            order: fused,
+            chunks,
+            facts,
+            degraded,
+            ..
+        } = self.rank_ledger(req, &scope, pool).await?;
+        out.degraded = degraded;
 
         let mut caches = HitCaches::default();
         for (item, score) in fused {
@@ -2045,6 +2023,87 @@ impl Knowledge {
             charge(&mut out, allowance, hit);
         }
         Ok(out)
+    }
+
+    async fn rank_ledger(
+        &self,
+        req: &SearchRequest,
+        scope: &ReadScope,
+        pool: usize,
+    ) -> Result<LedgerRanked> {
+        let mut degraded = Vec::new();
+        let mut near = HashMap::new();
+        let lexical: Vec<String> = self
+            .ledger
+            .lexical(
+                &req.corpus,
+                &scope.parts,
+                &req.query,
+                pool,
+                scope.list.as_deref(),
+            )
+            .await?
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        let vector = match self
+            .vector_candidates(&req.corpus, scope, &req.query, pool)
+            .await
+        {
+            Ok(v) => {
+                near = v.iter().map(|h| (h.id.clone(), h.score)).collect();
+                v.into_iter().map(|h| h.id).collect()
+            }
+            Err(_) => {
+                degraded.push("vector_unavailable".into());
+                Vec::new()
+            }
+        };
+        if self.vectors.is_none() {
+            degraded.push("vector_disabled".into());
+        }
+        let fused = rrf(&[lexical, vector], self.config.rrf_k);
+        let fused: Vec<(ItemRef, f32)> = fused
+            .into_iter()
+            .take(pool * 2)
+            .filter_map(|(id, s)| ItemRef::from_point_id(&id).map(|r| (r, s)))
+            .collect();
+
+        let chunk_ids: Vec<String> = fused
+            .iter()
+            .filter_map(|(r, _)| match r {
+                ItemRef::Chunk(id) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        let fact_ids: Vec<String> = fused
+            .iter()
+            .filter_map(|(r, _)| match r {
+                ItemRef::Fact(id) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        let chunks: HashMap<String, Chunk> = self
+            .ledger
+            .chunks(&req.corpus, &chunk_ids)
+            .await?
+            .into_iter()
+            .map(|c| (c.id.clone(), c))
+            .collect();
+        let facts: HashMap<String, Fact> = self
+            .ledger
+            .facts(&req.corpus, &fact_ids)
+            .await?
+            .into_iter()
+            .map(|f| (f.id.clone(), f))
+            .collect();
+        Ok(LedgerRanked {
+            order: fused,
+            chunks,
+            facts,
+            near,
+            degraded,
+        })
     }
 
     async fn cached_source_label(
@@ -2147,17 +2206,14 @@ impl Knowledge {
         Ok(snap)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn search_visible(
+    async fn rank_visible(
         &self,
         req: &SearchRequest,
-        allowance: &mut EvidenceAllowance,
         params: Bm25Params,
         scope: &ReadScope,
-        limit: usize,
         pool: usize,
-        mut out: SearchResult,
-    ) -> Result<SearchResult> {
+    ) -> Result<Ranked> {
+        let mut degraded = Vec::new();
         let snap = self.snapshot(&req.corpus).await?;
         let vis = snap.visible(&scope.parts, &req.access, scope.sources.as_ref(), req.as_of);
         let lexical: Vec<String> = snap
@@ -2167,22 +2223,27 @@ impl Knowledge {
             .map(|h| h.id)
             .collect();
 
-        let vector = match self
+        let mut similarity = None;
+        let vector: Vec<String> = match self
             .vector_candidates(&req.corpus, scope, &req.query, pool + vis.hidden)
             .await
         {
-            Ok(v) => v
-                .into_iter()
-                .filter(|id| vis.by_id.contains_key(id))
-                .take(pool)
-                .collect(),
+            Ok(v) => {
+                let seen: Vec<ScoredId> = v
+                    .into_iter()
+                    .filter(|h| vis.by_id.contains_key(&h.id))
+                    .take(pool)
+                    .collect();
+                similarity = best_score(seen.iter().map(|h| h.score));
+                seen.into_iter().map(|h| h.id).collect()
+            }
             Err(_) => {
-                out.degraded.push("vector_unavailable".into());
+                degraded.push("vector_unavailable".into());
                 Vec::new()
             }
         };
         if self.vectors.is_none() {
-            out.degraded.push("vector_disabled".into());
+            degraded.push("vector_disabled".into());
         }
         let mut lists: Vec<Vec<String>> = vec![lexical.clone(), vector];
         if self.config.query_decompose {
@@ -2201,6 +2262,7 @@ impl Knowledge {
                     {
                         let f_vec: Vec<String> = v
                             .into_iter()
+                            .map(|h| h.id)
                             .filter(|id| vis.by_id.contains_key(id))
                             .take(pool)
                             .collect();
@@ -2309,14 +2371,16 @@ impl Knowledge {
             .into_iter()
             .filter_map(|(id, s)| vis.by_id.get(&id).map(|&i| (i, s)))
             .collect();
+        let mut rerank = None;
         if let Some((reranker, top_n)) = &self.reranker {
             let head = fused.len().min(*top_n);
-            if head > 1 {
+            if head > 0 {
                 let texts: Vec<String> = fused[..head]
                     .iter()
                     .map(|&(i, _)| rerank_text(&snap, i, req.as_of))
                     .collect();
                 let scores = reranker.score(&req.query, &texts).await?;
+                rerank = best_score(scores.iter().copied());
                 let mut order: Vec<usize> = (0..head).collect();
 
                 order.sort_by(|&a, &b| {
@@ -2328,6 +2392,33 @@ impl Knowledge {
                 fused.splice(..head, reordered);
             }
         }
+        Ok(Ranked {
+            snap,
+            order: fused,
+            similarity,
+            rerank,
+            degraded,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn search_visible(
+        &self,
+        req: &SearchRequest,
+        allowance: &mut EvidenceAllowance,
+        params: Bm25Params,
+        scope: &ReadScope,
+        limit: usize,
+        pool: usize,
+        mut out: SearchResult,
+    ) -> Result<SearchResult> {
+        let Ranked {
+            snap,
+            order: fused,
+            degraded,
+            ..
+        } = self.rank_visible(req, params, scope, pool).await?;
+        out.degraded = degraded;
 
         let mut caches = HitCaches::default();
         let mut shown_episodes: BTreeSet<String> = BTreeSet::new();
@@ -2395,7 +2486,7 @@ impl Knowledge {
         scope: &ReadScope,
         query: &str,
         pool: usize,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<ScoredId>> {
         let Some((index, _)) = &self.vectors else {
             return Ok(Vec::new());
         };
@@ -2419,10 +2510,7 @@ impl Knowledge {
                 None => index.search(&self.config.collection, &ns, &q, pool).await?,
             });
         }
-        Ok(keep_store::rank(hits, pool)
-            .into_iter()
-            .map(|h| h.id)
-            .collect())
+        Ok(keep_store::rank(hits, pool))
     }
 
     pub async fn fetch(

@@ -8,7 +8,7 @@ use crate::model::{
     JobState, Lane, NewJob, Source, Time,
 };
 use crate::operation::{DocumentResult, OperationPage, OperationRef, PageRequest, Recorded};
-use crate::summary::{StoredSummary, SummaryClaim, SummarySaved};
+use crate::summary::{StoredSummary, SummaryClaim, SummarySaved, content_digest};
 
 #[derive(Debug, thiserror::Error)]
 pub enum KnowledgeError {
@@ -224,6 +224,22 @@ pub trait Ledger: Send + Sync {
         normalized: &str,
         sources: Option<&[String]>,
     ) -> Result<Vec<Entity>>;
+    async fn entities_among(
+        &self,
+        corpus: &str,
+        partitions: &[String],
+        normalized: &[String],
+        sources: Option<&[String]>,
+    ) -> Result<Vec<String>> {
+        let mut ids = BTreeSet::new();
+        for name in normalized {
+            let named = self
+                .entities_named(corpus, partitions, name, sources)
+                .await?;
+            ids.extend(named.into_iter().map(|e| e.id));
+        }
+        Ok(ids.into_iter().collect())
+    }
     async fn aliases_from(
         &self,
         corpus: &str,
@@ -399,6 +415,11 @@ pub trait Ledger: Send + Sync {
     async fn prune_operations(&self, before: Time, limit: usize) -> Result<usize>;
 
     async fn summary(&self, corpus: &str, source_id: &str) -> Result<Option<StoredSummary>>;
+    async fn source_digest(&self, corpus: &str, source_id: &str) -> Result<String> {
+        Ok(content_digest(
+            &self.source_episodes(corpus, source_id).await?,
+        ))
+    }
     async fn save_summary(
         &self,
         corpus: &str,
