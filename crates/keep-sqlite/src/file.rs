@@ -15,6 +15,7 @@ pub type Migration = (&'static str, &'static str);
 const HEADER: &[u8] = b"SQLite format 3\0";
 const APPLICATION_ID: i32 = 0x4B45_4550;
 const APPLICATION_ID_AT: usize = 68;
+const WAL_VERSIONS_AT: usize = 18;
 const USED: &str = "This file shows that Keep has used the database beside it.\n";
 const BUSY: Duration = Duration::from_secs(5);
 
@@ -94,7 +95,7 @@ fn resolve(path: &Path) -> Result<PathBuf> {
     }
 }
 
-fn is_keep(path: &Path) -> Result<Option<bool>> {
+fn header(path: &Path) -> Result<Option<Vec<u8>>> {
     let mut header = Vec::new();
     match File::open(path) {
         Ok(file) => file.take(100).read_to_end(&mut header),
@@ -102,13 +103,60 @@ fn is_keep(path: &Path) -> Result<Option<bool>> {
         Err(e) => Err(e),
     }
     .map_err(|e| failed(path, e))?;
-    if header.is_empty() {
-        return Ok(None);
+    Ok((!header.is_empty()).then_some(header))
+}
+
+fn is_keep(path: &Path) -> Result<Option<bool>> {
+    Ok(header(path)?.map(|h| {
+        let id = h.get(APPLICATION_ID_AT..APPLICATION_ID_AT + 4);
+        h.starts_with(HEADER) && id == Some(&APPLICATION_ID.to_be_bytes())
+    }))
+}
+
+fn is_backup(path: &Path) -> Result<bool> {
+    let header = header(path)?.unwrap_or_default();
+    Ok(header.get(WAL_VERSIONS_AT..WAL_VERSIONS_AT + 2) == Some(&[1, 1]))
+}
+
+fn remove_logs(path: &Path) -> Result<()> {
+    for old in ["-wal", "-shm"] {
+        let file = beside(path, old);
+        match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(failed(&file, e)),
+            _ => {}
+        }
     }
-    let id = header.get(APPLICATION_ID_AT..APPLICATION_ID_AT + 4);
-    Ok(Some(
-        header.starts_with(HEADER) && id == Some(&APPLICATION_ID.to_be_bytes()),
-    ))
+    Ok(())
+}
+
+fn use_wal(conn: &Connection, path: &Path) -> Result<()> {
+    let mode: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
+    if mode != "wal" {
+        return Err(failed(path, "SQLite cannot keep a write-ahead log here"));
+    }
+    Ok(())
+}
+
+fn adopt_backup(path: &Path) -> Result<()> {
+    remove_logs(path)?;
+    let conn = connect(path)?;
+    durable(&conn)?;
+    use_wal(&conn, path)
+}
+
+fn sync_dir(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| failed(dir, e))?;
+    }
+    Ok(())
 }
 
 fn has_been_used(path: &Path) -> bool {
@@ -132,22 +180,11 @@ fn create(path: &Path) -> Result<()> {
     let conn = Connection::open(&new)?;
     durable(&conn)?;
     conn.pragma_update(None, "application_id", APPLICATION_ID)?;
-    conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
+    use_wal(&conn, &new)?;
     conn.close().map_err(|(_, e)| e)?;
-    for old in ["-wal", "-shm"] {
-        match std::fs::remove_file(beside(path, old)) {
-            Err(e) if e.kind() != ErrorKind::NotFound => return Err(failed(&beside(path, old), e)),
-            _ => {}
-        }
-    }
+    remove_logs(path)?;
     std::fs::rename(&new, path).map_err(|e| failed(path, e))?;
-    #[cfg(unix)]
-    if let Some(dir) = path.parent() {
-        File::open(dir)
-            .and_then(|d| d.sync_all())
-            .map_err(|e| failed(dir, e))?;
-    }
-    Ok(())
+    sync_dir(path)
 }
 
 pub(crate) fn own(path: &Path) -> Result<Owned> {
@@ -168,6 +205,9 @@ pub(crate) fn own(path: &Path) -> Result<Owned> {
             return Err(Error::Missing(path.display().to_string()));
         }
         create(&path)?;
+    } else if is_backup(&path)? {
+        private(&path).map_err(|e| failed(&path, e))?;
+        adopt_backup(&path)?;
     }
     if !used {
         lock.write_all(USED.as_bytes())
@@ -181,6 +221,57 @@ pub(crate) fn own(path: &Path) -> Result<Owned> {
         }
     }
     Ok(Owned { path, lock })
+}
+
+pub fn backup(from: &Path, to: &Path) -> Result<u64> {
+    match is_keep(from)? {
+        Some(true) => {}
+        Some(false) => return Err(Error::NotKeep(from.display().to_string())),
+        None if has_been_used(from) => return Err(Error::Missing(from.display().to_string())),
+        None => return Err(failed(from, "there is no Keep database here to back up")),
+    }
+    let unused = || match to.symlink_metadata() {
+        Ok(_) => Err(failed(to, "this file already exists. Choose another name")),
+        Err(_) => Ok(()),
+    };
+    unused()?;
+    match own(from) {
+        Ok(_) | Err(Error::InUse(_)) => {}
+        Err(e) => return Err(e),
+    }
+    let part = beside(to, &format!(".{}.part", std::process::id()));
+    let made = copy(from, &part).and_then(|size| {
+        unused()?;
+        std::fs::rename(&part, to).map_err(|e| failed(to, e))?;
+        sync_dir(to)?;
+        Ok(size)
+    });
+    if made.is_err() {
+        for leftover in ["", "-journal"] {
+            let _ = std::fs::remove_file(beside(&part, leftover));
+        }
+    }
+    made
+}
+
+fn copy(from: &Path, part: &Path) -> Result<u64> {
+    let file = private(part).map_err(|e| failed(part, e))?;
+    let name = part
+        .to_str()
+        .ok_or_else(|| failed(part, "the name is not valid UTF-8"))?;
+    let source = connect(from)?;
+    wait_when_busy(&source)?;
+    source.execute("VACUUM INTO ?1", [name])?;
+    let made = Connection::open_with_flags(part, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let found: String = made.query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))?;
+    if found != "ok" {
+        return Err(failed(
+            from,
+            format!("the copy is damaged, so it was removed: {found}"),
+        ));
+    }
+    file.sync_all().map_err(|e| failed(part, e))?;
+    Ok(file.metadata().map_err(|e| failed(part, e))?.len())
 }
 
 pub(crate) fn wait_when_busy(conn: &Connection) -> Result<()> {

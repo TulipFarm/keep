@@ -99,6 +99,11 @@ impl HttpBackend {
         })
     }
 
+    pub fn without_recovery(mut self) -> Self {
+        self.local = None;
+        self
+    }
+
     pub fn base(&self) -> &str {
         &self.base
     }

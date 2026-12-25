@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+#[cfg(unix)]
+pub mod install;
 pub mod live;
 pub mod model;
 

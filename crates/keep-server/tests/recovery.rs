@@ -2,143 +2,11 @@
 
 mod common;
 
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
-use common::Session;
+use common::install::Install;
 use serde_json::{Value, json};
-
-const BUNDLED: &str = "postgres://keep:keep-local-only@127.0.0.1:1/keep";
-const TOKEN: &str = "recovery-test-token";
-
-const DOCKER: &str = r#"#!/bin/sh
-D="$(dirname "$0")"
-echo "$*" >> "$D/calls"
-case "$*" in
-  info*) [ ! -f "$D/no-docker" ] ;;
-  "volume inspect"*) [ -f "$D/volume" ] ;;
-  *" up "*) touch "$D/volume" "$D/running" ;;
-  *" ps "*) [ -f "$D/running" ] && echo postgres; exit 0 ;;
-esac
-"#;
-
-struct Install {
-    dir: tempfile::TempDir,
-    port: u16,
-}
-
-impl Install {
-    fn new() -> Self {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("bin")).unwrap();
-        let it = Self { dir, port };
-        it.write(
-            "env",
-            &format!(
-                "KEEP_API_TOKEN={TOKEN}\nKEEP_STORAGE=in-memory\nKEEP_USER=alex\n\
-                 KEEP_BIND=127.0.0.1:{port}\nKEEP_SERVER_URL=http://127.0.0.1:{port}\n\
-                 KEEP_EMBEDDER=hash\nKEEP_DATA_DIR={}\n",
-                it.path("data").display()
-            ),
-        );
-        it
-    }
-
-    fn with_docker(files: &[&str]) -> Self {
-        let it = Self::new();
-        it.write(
-            "env",
-            &format!("{}KEEP_POSTGRES_URL={BUNDLED}\n", it.read("env")),
-        );
-        it.write("compose.yaml", "name: keep-db\n");
-        it.write("bin/docker", DOCKER);
-        let docker = it.path("bin/docker");
-        std::fs::set_permissions(docker, std::fs::Permissions::from_mode(0o755)).unwrap();
-        for f in files {
-            it.write(&format!("bin/{f}"), "");
-        }
-        it
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.dir.path().join(name)
-    }
-
-    fn write(&self, name: &str, text: &str) {
-        std::fs::write(self.path(name), text).unwrap();
-    }
-
-    fn read(&self, name: &str) -> String {
-        std::fs::read_to_string(self.path(name)).unwrap_or_default()
-    }
-
-    fn envs(&self) -> Vec<(String, String)> {
-        let home = self.dir.path().display().to_string();
-        let path = std::env::var("PATH").unwrap();
-        vec![
-            ("HOME".into(), home.clone()),
-            ("KEEP_HOME".into(), home.clone()),
-            ("KEEP_API_TOKEN".into(), TOKEN.into()),
-            ("PATH".into(), format!("{home}/bin:{path}")),
-        ]
-    }
-
-    fn agent_at(&self, url: &str) -> Session {
-        let envs = self.envs();
-        let envs: Vec<_> = envs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        let mut s = Session::spawn(&["--user", "alex", "mcp", "--server", url], &envs);
-        s.initialize();
-        s
-    }
-
-    fn agent(&self) -> Session {
-        self.agent_at(&format!("http://127.0.0.1:{}", self.port))
-    }
-
-    fn init(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_keep"))
-            .arg("init")
-            .args(args)
-            .envs(self.envs())
-            .output()
-            .unwrap()
-    }
-
-    fn pid(&self) -> Option<String> {
-        let pid = self.read("keep.pid").trim().to_owned();
-        (!pid.is_empty()).then_some(pid)
-    }
-
-    fn starts(&self) -> usize {
-        self.read("keep.log").matches("listening on").count()
-    }
-
-    fn answers(&self) -> bool {
-        std::net::TcpStream::connect(("127.0.0.1", self.port)).is_ok()
-    }
-
-    fn kill(&self) {
-        let Some(pid) = self.pid() else { return };
-        let _ = Command::new("kill").args(["-9", &pid]).status();
-        let end = Instant::now() + Duration::from_secs(10);
-        while self.answers() && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-}
-
-impl Drop for Install {
-    fn drop(&mut self) {
-        self.kill();
-    }
-}
 
 fn note(n: usize) -> Value {
     json!({ "path": format!("/topics/{n}.md"), "text": format!("- Fact {n}.\n") })
@@ -327,6 +195,6 @@ fn a_server_this_install_does_not_own_is_never_started() {
         let e = agent.call_err("memory_write", note(1));
         assert_eq!(e["reason"], "SERVER_UNREACHABLE");
     }
-    assert!(!Path::new(&it.path("keep.pid")).exists());
+    assert!(!it.path("keep.pid").exists());
     assert!(!it.answers());
 }

@@ -31,6 +31,14 @@ pub enum Command {
         about = "Start the Keep installed on this machine, and its database, if they are not running."
     )]
     Init(InitArgs),
+    #[command(
+        about = "Check the Keep used on this machine, and the agents connected to it. Says how to fix each problem and changes nothing. Exit 1 if something is broken."
+    )]
+    Doctor,
+    #[command(
+        about = "Copy a SQLite Keep to one file while it runs. To restore, stop Keep, put the copy in place of keep.db, and start Keep."
+    )]
+    Backup(BackupArgs),
     #[command(about = "Make and hash bearer tokens for a tokens file.")]
     #[command(subcommand)]
     Token(TokenCommand),
@@ -45,9 +53,15 @@ pub enum Command {
 }
 
 #[derive(Debug, Args)]
+pub struct BackupArgs {
+    #[arg(help = "The file to create. An existing file is never replaced.")]
+    pub file: PathBuf,
+}
+
+#[derive(Debug, Args)]
 pub struct InitArgs {
     #[arg(
-        help = "If the database's Docker volume no longer exists, create an empty one. Existing data is never removed."
+        help = "If the database's Docker volume or SQLite file no longer exists, create an empty one. Existing data is never removed."
     )]
     #[arg(long)]
     pub fresh: bool,

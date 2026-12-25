@@ -3,27 +3,28 @@ use std::sync::Arc;
 use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches};
 use keep_server::auth::{self, Auth};
+use keep_server::backup::Source;
 use keep_server::config::{Cli, Command, StorageProfile, TokenCommand, api_token, check_bind};
 use keep_server::http::ServeConfig;
 use keep_server::mcp::KeepMcp;
 use keep_server::recovery::{LocalKeep, Trigger};
 use keep_server::service::WORKER_INTERVAL;
 use keep_server::telemetry::Telemetry;
-use keep_server::{HttpBackend, KeepService, ScopeDefaults, http, tls};
+use keep_server::{HttpBackend, KeepService, ScopeDefaults, doctor, http, tls};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let matches = Cli::command().get_matches();
     let cli = Cli::from_arg_matches(&matches)?;
+    let explicit = |id: &str| {
+        matches!(
+            matches.value_source(id),
+            Some(ValueSource::CommandLine | ValueSource::EnvVariable)
+        )
+    };
     match cli.command {
         Command::Mcp(args) if args.server.is_some() => {
             let url = args.server.as_deref().unwrap_or_default();
-            let explicit = |id: &str| {
-                matches!(
-                    matches.value_source(id),
-                    Some(ValueSource::CommandLine | ValueSource::EnvVariable)
-                )
-            };
             let defaults = ScopeDefaults {
                 user: explicit("user").then(|| cli.service.user.clone()),
                 project: explicit("project")
@@ -54,6 +55,25 @@ async fn main() -> anyhow::Result<()> {
                 println!("{action}");
             }
             println!("Keep is ready at {}", local.url());
+            Ok(())
+        }
+        Command::Doctor => {
+            let report = doctor::examine().await;
+            print!("{report}");
+            if !report.healthy() {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        Command::Backup(args) => {
+            let source = if explicit("storage") {
+                Source::given(&cli.service)?
+            } else if explicit("sqlite_path") {
+                Source::Sqlite(cli.service.sqlite_file()?)
+            } else {
+                Source::installed()?
+            };
+            println!("{}", source.save(&args.file)?);
             Ok(())
         }
         Command::Mcp(_) => {

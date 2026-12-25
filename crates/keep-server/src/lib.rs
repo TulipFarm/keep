@@ -1,8 +1,10 @@
 pub mod api;
 pub mod auth;
 pub mod backend;
+pub mod backup;
 pub mod budget;
 pub mod config;
+pub mod doctor;
 pub mod embedder;
 pub mod error;
 pub mod http;
