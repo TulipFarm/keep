@@ -6,6 +6,7 @@ use keep_server::auth::{self, Auth};
 use keep_server::config::{Cli, Command, StorageProfile, TokenCommand, api_token, check_bind};
 use keep_server::http::ServeConfig;
 use keep_server::mcp::KeepMcp;
+use keep_server::recovery::{LocalKeep, Trigger};
 use keep_server::service::WORKER_INTERVAL;
 use keep_server::telemetry::Telemetry;
 use keep_server::{HttpBackend, KeepService, ScopeDefaults, http, tls};
@@ -44,6 +45,16 @@ async fn main() -> anyhow::Result<()> {
                 ),
             }
             KeepMcp::new(Arc::new(backend)).serve_stdio().await
+        }
+        Command::Init(args) => {
+            let local = LocalKeep::installed()
+                .ok_or_else(|| anyhow::anyhow!("no local Keep install found in ~/.keep"))?;
+            let done = local.recover(Trigger::Init { fresh: args.fresh }).await?;
+            for action in done {
+                println!("{action}");
+            }
+            println!("Keep is ready at {}", local.url());
+            Ok(())
         }
         Command::Mcp(_) => {
             let telemetry = Telemetry::from_env(false, cli.service.storage.as_str())?;

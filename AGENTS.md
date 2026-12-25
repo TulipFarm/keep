@@ -28,7 +28,7 @@ crates/
   keep-knowledge/   Knowledge primitive: ingestion, retrieval, book index, forgetting (migrations prefixed `knowledge_`)
   keep-bench/       Benchmark harness library (`src/`) & CLI (`src/main.rs`)
   keep-rs/          Standalone Rust HTTP client SDK (`keep-rs` on crates.io)
-  keep-server/      `keep` binary: `Backend` (`backend.rs`) -> `KeepService` / `HttpBackend`, `mcp.rs`, `http.rs`, `auth.rs`, `tls.rs`, `embedder.rs`, `settings.rs`, `budget.rs`, `telemetry.rs`
+  keep-server/      `keep` binary: `Backend` (`backend.rs`) -> `KeepService` / `HttpBackend`, `mcp.rs`, `http.rs`, `auth.rs`, `recovery.rs`, `tls.rs`, `embedder.rs`, `settings.rs`, `budget.rs`, `telemetry.rs`
 sdks/               TypeScript & Python client SDKs
 fixtures/           Synthetic datasets & manifests for offline tests
 manifests/          Templates for real-data benchmark runs

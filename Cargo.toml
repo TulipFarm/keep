@@ -57,7 +57,7 @@ tiktoken-rs = "0.12"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 fastembed = { version = "7.8", default-features = false, features = ["ort-download-binaries-rustls-tls", "onig"] }
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "fs"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "fs", "process"] }
 tokio-postgres = "0.7"
 toml = "1.2"
 tower = { version = "0.5", features = ["util"] }

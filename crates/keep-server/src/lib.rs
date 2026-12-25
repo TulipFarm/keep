@@ -8,6 +8,7 @@ pub mod error;
 pub mod http;
 pub mod mcp;
 pub mod model;
+pub mod recovery;
 pub mod scope;
 pub mod service;
 pub mod settings;
