@@ -11,7 +11,7 @@ use crate::ledger::{
 };
 use crate::model::{
     Chunk, Entity, Episode, ErasureEntry, Evidence, Fact, FactStatus, Job, JobCounts, JobKind,
-    JobQueue, JobState, NewJob, Source, Time, digest_hex,
+    JobQueue, JobState, Lane, NewJob, Source, Time, digest_hex,
 };
 
 pub const LEASE_SECONDS: i64 = 300;
@@ -65,6 +65,7 @@ impl State {
                 next_attempt_at: now,
                 lease: None,
                 last_error: None,
+                lane: j.lane,
             });
         }
     }
@@ -327,6 +328,7 @@ impl Ledger for MemoryLedger {
             jobs.push(NewJob {
                 kind: JobKind::Extract,
                 target: e.id.clone(),
+                lane: batch.lane,
             });
             report.episodes_added += 1;
         }
@@ -342,6 +344,7 @@ impl Ledger for MemoryLedger {
             jobs.push(NewJob {
                 kind: JobKind::Project,
                 target: c.id.clone(),
+                lane: batch.lane,
             });
             report.chunks_added += 1;
         }
@@ -648,7 +651,13 @@ impl Ledger for MemoryLedger {
         Ok(())
     }
 
-    async fn claim_jobs(&self, corpus: &str, now: Time, limit: usize) -> Result<Vec<Job>> {
+    async fn claim_jobs(
+        &self,
+        corpus: &str,
+        lane: Lane,
+        now: Time,
+        limit: usize,
+    ) -> Result<Vec<Job>> {
         let mut s = self.lock();
         let mut out = Vec::new();
         let mut lease = s.next_lease;
@@ -660,7 +669,7 @@ impl Ledger for MemoryLedger {
                 j.state,
                 JobState::Pending | JobState::RetryScheduled | JobState::Running
             ) && j.next_attempt_at <= now;
-            if j.corpus == corpus && due {
+            if j.corpus == corpus && j.lane == lane && due {
                 lease += 1;
                 j.state = JobState::Running;
                 j.attempts += 1;
@@ -812,13 +821,9 @@ impl Ledger for MemoryLedger {
         let s = self.lock();
         let mut queue = JobQueue::default();
         for j in s.jobs.iter().filter(|j| j.state != JobState::Succeeded) {
-            queue.counts.add(j.state, 1);
-            if matches!(j.state, JobState::Pending | JobState::RetryScheduled)
-                && j.next_attempt_at <= now
-            {
-                let at = j.next_attempt_at;
-                queue.oldest_due = Some(queue.oldest_due.map_or(at, |o| o.min(at)));
-            }
+            let due = matches!(j.state, JobState::Pending | JobState::RetryScheduled)
+                && j.next_attempt_at <= now;
+            queue.add(j.lane, j.state, 1, due.then_some(j.next_attempt_at));
         }
         Ok(queue)
     }
@@ -855,18 +860,23 @@ impl Ledger for MemoryLedger {
         Ok(before - s.jobs.len())
     }
 
-    async fn due_corpora(&self, now: Time, limit: usize) -> Result<Vec<String>> {
-        let mut out = std::collections::BTreeSet::new();
-        for j in &self.lock().jobs {
-            if matches!(
-                j.state,
-                JobState::Pending | JobState::RetryScheduled | JobState::Running
-            ) && j.next_attempt_at <= now
-            {
-                out.insert(j.corpus.clone());
-            }
-        }
-        Ok(out.into_iter().take(limit).collect())
+    async fn next_due_corpus(&self, lane: Lane, after: &str, now: Time) -> Result<Option<String>> {
+        Ok(self
+            .lock()
+            .jobs
+            .iter()
+            .filter(|j| {
+                j.lane == lane
+                    && j.corpus.as_str() > after
+                    && j.next_attempt_at <= now
+                    && matches!(
+                        j.state,
+                        JobState::Pending | JobState::RetryScheduled | JobState::Running
+                    )
+            })
+            .map(|j| &j.corpus)
+            .min()
+            .cloned())
     }
 
     async fn jobs(&self, corpus: &str) -> Result<Vec<Job>> {

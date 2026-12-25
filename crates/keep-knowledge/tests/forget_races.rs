@@ -407,6 +407,7 @@ async fn upgrading_erases_facts_that_lost_their_source() {
                SELECT f.corpus, f.id, 2, 'recorded', 'superseded', now(),
                       (SELECT id FROM knowledge_facts WHERE text LIKE 'Ravi%')
                FROM knowledge_facts f WHERE f.text LIKE 'Lena%';
+             ALTER TABLE knowledge_jobs DROP COLUMN lane;
              DELETE FROM knowledge_schema_migrations WHERE version > 'knowledge_0005_job_indexes'",
         )
         .await

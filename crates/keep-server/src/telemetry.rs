@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context as _, anyhow, bail};
 use async_trait::async_trait;
 use axum::http::HeaderMap;
-use keep_knowledge::model::{JobQueue, Time};
+use keep_knowledge::model::{JobQueue, Lane, Time};
 use keep_providers::{ChatModel, ChatRequest, ChatResponse, ProviderDescriptor, ProviderError};
 use opentelemetry::metrics::{Counter, Gauge, Histogram, MeterProvider as _, UpDownCounter};
 use opentelemetry::propagation::TextMapPropagator as _;
@@ -107,14 +107,14 @@ const DEFS: [Def; 10] = [
         kind: Kind::Gauge,
         otel: "keep.jobs",
         prometheus: "keep_jobs",
-        help: "Knowledge jobs in the whole database by state.",
+        help: "Knowledge jobs in the whole database by lane and state.",
     },
     Def {
         metric: Metric::OldestDueJob,
         kind: Kind::Gauge,
         otel: "keep.job.oldest_due.age",
         prometheus: "keep_job_oldest_due_age_seconds",
-        help: "How long the oldest due Knowledge job has waited, or 0.",
+        help: "How long the oldest due Knowledge job of each lane has waited, or 0.",
     },
     Def {
         metric: Metric::ModelDuration,
@@ -268,19 +268,24 @@ impl Telemetry {
                 .retain(|(m, _), _| !matches!(m, Metric::Jobs | Metric::OldestDueJob));
             return;
         };
-        for (state, n) in [
-            ("pending", queue.counts.pending),
-            ("running", queue.counts.running),
-            ("retry_scheduled", queue.counts.retry_scheduled),
-            ("failed", queue.counts.failed),
-        ] {
-            self.record(Metric::Jobs, vec![("state", state.into())], n as f64);
+        for lane in Lane::ALL {
+            let q = queue.lane(lane);
+            for (state, n) in [
+                ("pending", q.counts.pending),
+                ("running", q.counts.running),
+                ("retry_scheduled", q.counts.retry_scheduled),
+                ("failed", q.counts.failed),
+            ] {
+                let labels = vec![("lane", lane.as_str().into()), ("state", state.into())];
+                self.record(Metric::Jobs, labels, n as f64);
+            }
+            let age = q
+                .oldest_due
+                .and_then(|t| (now - t).to_std().ok())
+                .unwrap_or_default();
+            let labels = vec![("lane", lane.as_str().into())];
+            self.record(Metric::OldestDueJob, labels, age.as_secs_f64());
         }
-        let age = queue
-            .oldest_due
-            .and_then(|t| (now - t).to_std().ok())
-            .unwrap_or_default();
-        self.record(Metric::OldestDueJob, Vec::new(), age.as_secs_f64());
     }
 
     fn start_span(&self, tool: &'static str, headers: Option<&HeaderMap>) -> Option<Context> {

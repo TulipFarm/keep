@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{
     Chunk, Entity, Episode, ErasureEntry, Evidence, Fact, FactVersion, Job, JobCounts, JobQueue,
-    JobState, NewJob, Source, Time,
+    JobState, Lane, NewJob, Source, Time,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -35,6 +35,7 @@ pub struct IngestBatch {
     pub chunks: Vec<Chunk>,
     pub now: Time,
     pub replace: bool,
+    pub lane: Lane,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +90,13 @@ pub struct ChangeSet {
 }
 
 impl ChangeSet {
+    pub fn queued_in(mut self, lane: Lane) -> Self {
+        for job in &mut self.jobs {
+            job.lane = lane;
+        }
+        self
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entities.is_empty()
             && self.aliases.is_empty()
@@ -247,7 +255,13 @@ pub trait Ledger: Send + Sync {
     async fn point_ids(&self, corpus: &str) -> Result<Vec<String>>;
 
     async fn enqueue(&self, corpus: &str, jobs: &[NewJob], now: Time) -> Result<()>;
-    async fn claim_jobs(&self, corpus: &str, now: Time, limit: usize) -> Result<Vec<Job>>;
+    async fn claim_jobs(
+        &self,
+        corpus: &str,
+        lane: Lane,
+        now: Time,
+        limit: usize,
+    ) -> Result<Vec<Job>>;
     async fn claim_source_jobs(
         &self,
         corpus: &str,
@@ -282,9 +296,11 @@ pub trait Ledger: Send + Sync {
     async fn job_queue(&self, now: Time) -> Result<JobQueue>;
     async fn prune_jobs(&self, state: JobState, before: Time, limit: usize) -> Result<usize>;
     async fn drop_orphan_jobs(&self, corpus: &str) -> Result<usize>;
-    async fn due_corpora(&self, now: Time, limit: usize) -> Result<Vec<String>>;
+    async fn next_due_corpus(&self, lane: Lane, after: &str, now: Time) -> Result<Option<String>>;
     async fn probe(&self, now: Time) -> Result<()> {
-        self.due_corpora(now, 1).await.map(|_| ())
+        self.next_due_corpus(Lane::Interactive, "", now)
+            .await
+            .map(|_| ())
     }
 
     async fn partitions(&self, corpus: &str) -> Result<Vec<(String, i64)>>;

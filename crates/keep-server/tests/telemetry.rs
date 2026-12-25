@@ -272,7 +272,9 @@ async fn metrics_and_traces_describe_the_work_without_naming_anyone() {
         ],
     );
     drive(&s).await;
-    let text = s.metrics_until("keep_jobs{state=\"pending\"} 0").await;
+    let text = s
+        .metrics_until("keep_jobs{lane=\"interactive\",state=\"pending\"} 0")
+        .await;
     for line in [
         "keep_tool_call_duration_seconds_count{tool=\"memory_write\",outcome=\"ok\"} 1",
         "keep_tool_call_duration_seconds_count{tool=\"memory_read\",outcome=\"invalid\"} 1",

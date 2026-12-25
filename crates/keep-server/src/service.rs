@@ -6,7 +6,7 @@ use anyhow::{Context as _, anyhow, bail};
 use axum::http::HeaderMap;
 use chrono::{DateTime, NaiveDate, Utc};
 use keep_knowledge::engine::JobRetention;
-use keep_knowledge::model::{FactStatus, JobCounts};
+use keep_knowledge::model::{FactStatus, JobCounts, Lane};
 use keep_knowledge::session_extract::{SessionExtractor, SessionInput, SessionTurn, text_turns};
 use keep_knowledge::session_summary::SessionSummarizer;
 use keep_knowledge::{
@@ -45,8 +45,7 @@ const DEFAULT_COLLECTION: &str = "general";
 const MAX_SUMMARIZE_EPISODES: usize = 200;
 const MAX_SUMMARIZE_CHARS: usize = 200_000;
 
-const WORKER_CORPORA: usize = 20;
-const WORKER_ROUNDS: usize = 10;
+const WORKER_BATCHES: usize = 200;
 
 pub const WORKER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -111,7 +110,7 @@ pub struct KeepService {
     summarizer: Option<SessionSummarizer>,
     ingest_job_budget: std::time::Duration,
     auto_curate: bool,
-    pending_curations: tokio::sync::Mutex<BTreeMap<(String, String), Scope>>,
+    pending_curations: tokio::sync::Mutex<BTreeMap<(String, String), (Scope, Lane)>>,
     telemetry: Option<Arc<Telemetry>>,
 }
 
@@ -335,10 +334,7 @@ impl KeepService {
     }
 
     pub async fn run_due_jobs(&self) -> Result<keep_knowledge::engine::JobRun, ApiError> {
-        let run = self
-            .knowledge
-            .run_due_jobs(WORKER_CORPORA, WORKER_ROUNDS)
-            .await?;
+        let run = self.knowledge.run_due_jobs(WORKER_BATCHES).await?;
         if self.auto_curate && self.profile_writes {
             let drained = self.drain_pending_curations().await;
             if drained == 0 && run.succeeded > 0 {
@@ -348,27 +344,27 @@ impl KeepService {
         Ok(run)
     }
 
+    async fn curate_later(&self, scope: &Scope, lane: Lane) {
+        let mut pending = self.pending_curations.lock().await;
+        let entry = pending
+            .entry((scope.corpus(), scope.partition()))
+            .or_insert_with(|| (scope.clone(), lane));
+        entry.1 = entry.1.min(lane);
+    }
+
     async fn drain_pending_curations(&self) -> usize {
-        let entries: Vec<((String, String), Scope)> = {
-            let guard = self.pending_curations.lock().await;
-            guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-        };
-        let count = entries.len();
-        let mut reconciled_scopes = BTreeSet::new();
-        for ((corpus, source_id), scope) in entries {
-            let scope_key = (corpus.clone(), scope.partition());
-            if reconciled_scopes.insert(scope_key) {
+        let pending = std::mem::take(&mut *self.pending_curations.lock().await);
+        let count = pending.len();
+        for ((corpus, partition), (scope, lane)) in pending {
+            let done = matches!(
+                self.knowledge.job_counts(&corpus, &partition).await,
+                Ok(c) if c.pending == 0
+            );
+            if done || lane == Lane::Interactive {
                 let _ = self.reconcile_learned_facts(&scope).await;
             }
-            let done = match self.knowledge.job_counts(&corpus, &scope.partition()).await {
-                Ok(c) => c.pending == 0,
-                Err(_) => false,
-            };
-            if done {
-                self.pending_curations
-                    .lock()
-                    .await
-                    .remove(&(corpus, source_id));
+            if !done {
+                self.curate_later(&scope, lane).await;
             }
         }
         count
@@ -890,6 +886,15 @@ impl KeepService {
                 )));
             }
         };
+        let lane = match req.priority.as_deref() {
+            None | Some("interactive") => Lane::Interactive,
+            Some("bulk") => Lane::Bulk,
+            Some(other) => {
+                return Err(ApiError::invalid(format!(
+                    "priority must be interactive or bulk, not {other:?}"
+                )));
+            }
+        };
         let source_id = match req.source_id {
             Some(id) if id.trim().is_empty() => {
                 return Err(ApiError::invalid("source_id is empty"));
@@ -923,16 +928,14 @@ impl KeepService {
             kind,
             metadata: req.metadata.unwrap_or_default(),
         };
-        let report = if req.replace {
-            self.knowledge
-                .ingest_revision(&corpus, source, episodes)
-                .await?
-        } else {
-            self.knowledge.ingest(&corpus, source, episodes).await?
-        };
+        let report = self
+            .knowledge
+            .ingest_in(lane, &corpus, source, episodes, req.replace)
+            .await?;
 
+        let run_later = lane == Lane::Bulk || self.ingest_job_budget.is_zero();
         let deadline = Instant::now() + self.ingest_job_budget;
-        let jobs = if self.ingest_job_budget.is_zero() {
+        let jobs = if run_later {
             Ok(Default::default())
         } else {
             self.knowledge
@@ -944,6 +947,7 @@ impl KeepService {
             Err(e) => (None, Some(ApiError::from(e).code.as_str())),
         };
         let mut enrichment = match jobs_error {
+            None if lane == Lane::Bulk && report.jobs_enqueued > 0 => json!({ "state": "pending" }),
             None => self.enrichment(&scope).await,
             Some(_) => json!({ "state": "unknown" }),
         };
@@ -953,16 +957,13 @@ impl KeepService {
         let mut auto_curate_pending = false;
         let auto_curated = if self.auto_curate && self.profile_writes {
             let still_pending = jobs_error.is_some()
-                || self.ingest_job_budget.is_zero()
+                || run_later
                 || enrichment.get("state").and_then(Value::as_str) == Some("pending");
             if still_pending {
-                self.pending_curations
-                    .lock()
-                    .await
-                    .insert((corpus.clone(), source_id.clone()), scope.clone());
+                self.curate_later(&scope, lane).await;
                 auto_curate_pending = true;
             }
-            if jobs_error.is_none() {
+            if jobs_error.is_none() && lane == Lane::Interactive {
                 match self.reconcile_learned_facts(&scope).await {
                     Ok(n) => Some(n),
                     Err(e) => {
