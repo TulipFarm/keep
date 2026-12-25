@@ -804,12 +804,15 @@ impl Ledger for PgLedger {
         let c = self.client().await?;
         let id: Option<String> = c
             .query_opt(
-                "SELECT en.id FROM knowledge_entities en
-                 WHERE en.corpus = $1 AND en.partition_label = $2
-                   AND (en.norm_name = $3 OR EXISTS (
-                     SELECT 1 FROM knowledge_entity_aliases a
-                     WHERE a.corpus = en.corpus AND a.entity_id = en.id AND a.norm_alias = $3))
-                 ORDER BY en.id LIMIT 1",
+                "SELECT id FROM (
+                     SELECT id FROM knowledge_entities
+                     WHERE corpus = $1 AND partition_label = $2 AND norm_name = $3
+                     UNION
+                     SELECT en.id FROM knowledge_entity_aliases a
+                     JOIN knowledge_entities en ON en.corpus = a.corpus AND en.id = a.entity_id
+                     WHERE a.corpus = $1 AND a.norm_alias = $3 AND en.partition_label = $2
+                 ) named
+                 ORDER BY id LIMIT 1",
                 &[&corpus, &partition, &normalized],
             )
             .await
@@ -831,13 +834,16 @@ impl Ledger for PgLedger {
         let c = self.client().await?;
         let ids: Vec<String> = c
             .query(
-                "SELECT en.id FROM knowledge_entities en
-                 WHERE en.corpus = $1 AND en.partition_label = ANY($2)
-                   AND (en.norm_name = $3 OR EXISTS (
-                     SELECT 1 FROM knowledge_entity_aliases a
-                     WHERE a.corpus = en.corpus AND a.entity_id = en.id AND a.norm_alias = $3
-                       AND ($4::text[] IS NULL OR a.source_id = ANY($4))))
-                 ORDER BY en.id",
+                "SELECT id FROM (
+                     SELECT id FROM knowledge_entities
+                     WHERE corpus = $1 AND partition_label = ANY($2) AND norm_name = $3
+                     UNION
+                     SELECT en.id FROM knowledge_entity_aliases a
+                     JOIN knowledge_entities en ON en.corpus = a.corpus AND en.id = a.entity_id
+                     WHERE a.corpus = $1 AND a.norm_alias = $3 AND en.partition_label = ANY($2)
+                       AND ($4::text[] IS NULL OR a.source_id = ANY($4))
+                 ) named
+                 ORDER BY id",
                 &[&corpus, &partitions, &normalized, &sources],
             )
             .await
