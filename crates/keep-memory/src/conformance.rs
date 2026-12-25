@@ -708,6 +708,7 @@ async fn annotations_and_metadata(f: Fixture) {
         valid_to: None,
         confidence: Some(Confidence::High),
         note: Some("said twice".into()),
+        ..Annotation::default()
     };
     let a = f
         .svc

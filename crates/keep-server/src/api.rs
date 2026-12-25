@@ -662,6 +662,120 @@ pub struct KnowledgeSummarizeReq {
     pub collections: Option<Vec<String>>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryEntryAddReq {
+    #[serde(default)]
+    pub scope: Option<ScopeArg>,
+    #[schemars(description = "File path. A new path creates the file. Give this or `memory_id`.")]
+    #[serde(default)]
+    pub path: Option<String>,
+    #[schemars(description = "File id (`mem_...`) of an existing file.")]
+    #[serde(default)]
+    pub memory_id: Option<String>,
+    #[schemars(description = "What to remember, as one line of text without a list marker.")]
+    pub text: String,
+    #[schemars(
+        description = "Your own name for this sort of memory, such as `rule`, 1-64 bytes. Duplicates are looked for within one kind."
+    )]
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[schemars(
+        description = "Small facts kept beside the text and never shown in the Markdown: at most 16 keys of 64 bytes, with values of up to 1024 bytes."
+    )]
+    #[serde(default)]
+    pub fields: BTreeMap<String, String>,
+    #[schemars(description = "Where it came from, at most 16 strings of up to 512 bytes.")]
+    #[serde(default)]
+    pub sources: Vec<String>,
+    #[schemars(
+        description = "When it stops being true, RFC 3339 or YYYY-MM-DD. After that, agents no longer see it."
+    )]
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[schemars(
+        description = "Keep only this many of the newest entries of this `kind` in the file, 1-128. Older ones stay in history."
+    )]
+    #[serde(default)]
+    pub keep_newest: Option<usize>,
+    #[schemars(description = "Description for a new file. Ignored when the file exists.")]
+    #[serde(default)]
+    pub description: Option<String>,
+    #[schemars(description = "Makes a retry return the first answer instead of adding again.")]
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryEntryListReq {
+    #[serde(default)]
+    pub scope: Option<ScopeArg>,
+    #[schemars(description = "File path. Give this or `memory_id`.")]
+    #[serde(default)]
+    pub path: Option<String>,
+    #[schemars(description = "File id (`mem_...`).")]
+    #[serde(default)]
+    pub memory_id: Option<String>,
+    #[schemars(description = "Only entries of this kind.")]
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[schemars(description = "Also return entries past their `expires_at`.")]
+    #[serde(default)]
+    pub include_expired: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryEntryUpdateReq {
+    #[serde(default)]
+    pub scope: Option<ScopeArg>,
+    #[schemars(description = "File path. Give this or `memory_id`.")]
+    #[serde(default)]
+    pub path: Option<String>,
+    #[schemars(description = "File id (`mem_...`).")]
+    #[serde(default)]
+    pub memory_id: Option<String>,
+    #[schemars(description = "Entry id (`ent_...`) from `memory_entry_list`.")]
+    pub entry_id: String,
+    #[schemars(description = "New text, as one line.")]
+    #[serde(default)]
+    pub text: Option<String>,
+    #[schemars(description = "New kind. An empty string removes it.")]
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[schemars(description = "Replaces all fields.")]
+    #[serde(default)]
+    pub fields: Option<BTreeMap<String, String>>,
+    #[schemars(description = "Replaces all sources.")]
+    #[serde(default)]
+    pub sources: Option<Vec<String>>,
+    #[schemars(description = "New expiry, RFC 3339 or YYYY-MM-DD. An empty string removes it.")]
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[schemars(description = "Fail with `conflict` if the file has moved past this revision.")]
+    #[serde(default)]
+    pub expected_revision_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryEntryRemoveReq {
+    #[serde(default)]
+    pub scope: Option<ScopeArg>,
+    #[schemars(description = "File path. Give this or `memory_id`.")]
+    #[serde(default)]
+    pub path: Option<String>,
+    #[schemars(description = "File id (`mem_...`).")]
+    #[serde(default)]
+    pub memory_id: Option<String>,
+    #[schemars(description = "Entry ids to remove, 1-128. If one is unknown, none is removed.")]
+    pub entry_ids: Vec<String>,
+    #[schemars(description = "Fail with `conflict` if the file has moved past this revision.")]
+    #[serde(default)]
+    pub expected_revision_id: Option<String>,
+}
+
 pub struct ToolSpec {
     pub name: &'static str,
     pub description: &'static str,
@@ -732,6 +846,40 @@ pub const TOOLS: &[ToolSpec] = &[
         "Create a memory file, or change one with compare-and-swap. To change an \
          existing file pass the `revisionId` you last read as `expected_revision_id`; \
          a `conflict` error carries the current revision so you can re-read and retry."
+    ),
+    tool!(
+        "memory_entry_add",
+        MemoryEntryAddReq,
+        false,
+        false,
+        "Remember one thing as one list item in a memory file, with an optional kind, \
+         fields, sources and expiry that the Markdown does not show. Needs no revision id \
+         and creates the file if needed. If the file already says nearly the same thing \
+         under the same kind, that entry takes the new wording and keeps all sources."
+    ),
+    tool!(
+        "memory_entry_list",
+        MemoryEntryListReq,
+        true,
+        false,
+        "List the entries of a memory file, newest first, with ids, kinds, fields, sources \
+         and expiry. A file written only as Markdown has no entries until the first \
+         `memory_entry_add`; read it with `memory_read`."
+    ),
+    tool!(
+        "memory_entry_update",
+        MemoryEntryUpdateReq,
+        false,
+        false,
+        "Change one entry of a memory file by id. Anything you leave out stays as it is."
+    ),
+    tool!(
+        "memory_entry_remove",
+        MemoryEntryRemoveReq,
+        false,
+        false,
+        "Remove entries from a memory file by id. They stay in its history; use \
+         `memory_forget` to erase one for good."
     ),
     tool!(
         "memory_export",
@@ -949,5 +1097,9 @@ names_file!(
     MemoryUpdateMetadataReq,
     MemoryDeleteReq,
     MemoryRestoreReq,
-    MemoryForgetReq
+    MemoryForgetReq,
+    MemoryEntryAddReq,
+    MemoryEntryListReq,
+    MemoryEntryUpdateReq,
+    MemoryEntryRemoveReq
 );

@@ -2,8 +2,11 @@ use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
 
-use crate::codec::{self, Block, EntryMode};
+use crate::codec::{self, Block, EntryKind, EntryMode, bullet_text};
 use crate::model::{Annotation, Entry, Lineage};
+use crate::words::similarity;
+
+const SAME_BULLET: f64 = 0.5;
 
 pub struct AlignCtx<'a> {
     pub now: DateTime<Utc>,
@@ -73,6 +76,28 @@ pub fn align(old: &[Entry], text: &str, mode: EntryMode, cx: AlignCtx<'_>) -> Ve
         }
     }
 
+    let mut reworded: Vec<(f64, usize, usize)> = Vec::new();
+    for (i, e) in old.iter().enumerate() {
+        if matched_old[i].is_some() || e.kind != EntryKind::Bullet {
+            continue;
+        }
+        for (j, b) in blocks.iter().enumerate() {
+            if matched_new[j].is_none() && b.kind == EntryKind::Bullet {
+                let score = similarity(bullet_text(&e.text), bullet_text(frag(b)));
+                if score >= SAME_BULLET {
+                    reworded.push((score, i, j));
+                }
+            }
+        }
+    }
+    reworded.sort_by(|a, b| b.0.total_cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+    for (_, i, j) in reworded {
+        if matched_old[i].is_none() && matched_new[j].is_none() {
+            matched_old[i] = Some(j);
+            matched_new[j] = Some(i);
+        }
+    }
+
     let pairs: Vec<(usize, usize)> = matched_new
         .iter()
         .enumerate()
@@ -129,6 +154,11 @@ pub fn align(old: &[Entry], text: &str, mode: EntryMode, cx: AlignCtx<'_>) -> Ve
                 let mut e = old[i].clone();
                 e.kind = b.kind;
                 if e.text != text {
+                    if e.annotation.expires_at.is_some()
+                        && similarity(bullet_text(&e.text), bullet_text(&text)) < SAME_BULLET
+                    {
+                        e.annotation.expires_at = None;
+                    }
                     e.text = text;
                     e.updated_at = cx.now;
                     e.lineage.updated_by = cx.actor.to_owned();
@@ -192,7 +222,6 @@ fn entry_key(e: &Entry, mode: EntryMode) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::EntryKind;
 
     fn run(old: &[Entry], text: &str, deps: &[&str], counter: &mut u32) -> Vec<Entry> {
         let deps: BTreeSet<String> = deps.iter().map(|s| s.to_string()).collect();

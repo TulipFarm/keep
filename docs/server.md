@@ -479,6 +479,10 @@ input schema is in `tools/list`, or `GET /v1/tools` over HTTP.
 | `memory_list` | `POST /v1/memory/list` | Categorised file tree, with ids, revision ids and sizes |
 | `memory_read` | `POST /v1/memory/read` | One file by `path` or `memory_id`, optionally an older `revision_id` |
 | `memory_write` | `POST /v1/memory/write` | Create a file with `text`, or change one with `text` or an `edit`, using compare-and-swap |
+| `memory_entry_add` | `POST /v1/memory/entry_add` | Remember one thing as one list item, with an optional `kind`, `fields`, `sources` and `expires_at`; see [Typed memories](#typed-memories) |
+| `memory_entry_list` | `POST /v1/memory/entry_list` | A file's entries, newest first, optionally of one `kind`. Needs `read`. |
+| `memory_entry_update` | `POST /v1/memory/entry_update` | Change one entry by id. Anything left out stays as it is. |
+| `memory_entry_remove` | `POST /v1/memory/entry_remove` | Remove 1 to 128 entries by id. They stay in history. |
 | `memory_update_metadata` | `POST /v1/memory/update_metadata` | Change a file's `description` or `display_name` with compare-and-swap. Recorded in history and undoable. |
 | `memory_history` | `POST /v1/memory/history` | A file's revisions, newest first |
 | `memory_undo` | `POST /v1/memory/undo` | Undo the latest change, or go back to `target_revision_id` |
@@ -790,6 +794,49 @@ let Keep merge non-overlapping entry edits instead.
 
 Pass an `idempotency_key` on creates so a retried request replays the first
 result instead of failing, also after a server restart.
+
+### Typed memories
+
+`memory_entry_add` saves one memory without reading the file first:
+
+```json
+{
+  "path": "/areas/lessons.md",
+  "text": "Wait 10 minutes after a deploy before you check the error rate",
+  "kind": "correction",
+  "fields": { "run": "run-2" },
+  "sources": ["run-2"],
+  "expires_at": "2027-01-31",
+  "keep_newest": 20,
+  "idempotency_key": "run-2-lesson-1"
+}
+```
+
+Only `text` and a `path` or `memory_id` are required. The answer has the
+`entry` with its `entryId`, and says what else happened:
+
+| Field | Meaning |
+| --- | --- |
+| `created` | The file did not exist |
+| `merged` | The file already said nearly the same under this kind, so that entry took the new wording |
+| `droppedSources` | How many of the oldest sources were dropped to stay within 16 |
+| `trimmed` | Ids of older entries removed by `keep_newest`, which needs a `kind` |
+| `expired` | Ids of entries removed because they were past their `expires_at` |
+
+- [Memory](memory.md#typed-memories) explains when two entries count as the
+  same, and what happens when someone edits the Markdown.
+- In `memory_entry_update`, `fields` and `sources` replace the old ones, and
+  an empty `kind` or `expires_at` clears it.
+- `memory_entry_update` and `memory_entry_remove` take an optional
+  `expected_revision_id`. Without it they apply to the current file.
+- `memory_entry_list` returns only entries whose text is a list item. A file
+  written only as Markdown has none until the first `memory_entry_add`.
+- `memory_read` returns the whole Markdown, with `expiredEntries` when some
+  of it has expired. `include_entries` adds the hidden data.
+
+Upgrade every server that shares a database before using these tools. An
+older server does not know the hidden data and drops it when it changes the
+file.
 
 ## Errors
 

@@ -63,7 +63,57 @@ carries hidden data that the Markdown never shows:
   of the sections it replaced.
 - an optional **annotation**: a confidence level, a source note and a
   validity window (`valid_from` and `valid_to`). Annotations are descriptive
-  and can be changed through a separate operation.
+  and can be changed through a separate operation. An annotation also holds
+  the kind, fields, sources and expiry of a [typed memory](#typed-memories).
+
+## Typed memories
+
+An agent that learns one thing at a time should not have to read and rewrite
+a whole file for it. A **typed memory** is one list item with hidden data:
+
+| Part | Holds |
+| --- | --- |
+| text | One line, the only part shown in the Markdown |
+| kind | Your own name for this sort of memory, such as `rule` or `correction` |
+| fields | Up to 16 small key and value pairs |
+| sources | Up to 16 strings that say where it came from |
+| expiry | When it stops being true |
+
+**Adding.** An add needs no revision. It creates the file if needed and puts
+the item after the last one of the same kind, or at the end of the file. Adds
+from several agents at once are all kept. The first add switches the file to
+bullet entries; its text stays the same, and its existing list items become
+entries without a kind.
+
+**Saying it again.** If an entry of the same kind has the same words, or
+shares at least 80% of the distinct words of both, the new one is merged into
+it. The entry takes the new wording, keeps the sources of both, and counts as
+just updated. New fields replace old ones with the same key. The old expiry
+stays unless a new one is given. Above 16 sources the oldest are dropped, and
+the answer says how many. The old wording stays in history.
+
+The comparison looks at words, not meaning. "Wait 5 minutes after a deploy
+before you check the error rate" and the same sentence with 10 minutes are
+one memory, which is usually a correction. Two long sentences that differ
+only in a person's name also merge. Give such facts a different kind, or put
+them in a file for each person.
+
+**Keeping a file short.** An add can name how many entries of its kind to
+keep. The ones updated longest ago are removed, never the one just added.
+
+**Expiry.** From its expiry on, an entry is left out of the context an agent
+receives, and out of the list unless asked for. The next add to the file
+removes it. Until then the Markdown still shows it, because reading a file
+always returns exactly what was saved.
+
+**Editing by hand.** The file stays plain Markdown. An item that was moved or
+lightly reworded keeps its hidden data, matched by the words it shares with
+the old one. A line that replaces an unrelated item in the same place takes
+over its kind, fields and sources, but not its expiry, so new text never
+disappears because of a date set for something else.
+
+Removing an entry keeps it in history. To erase it for good, forget it: that
+also clears matching text from kinds and fields.
 
 ## Operations
 
@@ -78,6 +128,7 @@ the tree to still be at a given revision.
 | view, list | Read one file, or page through the directory |
 | edit | Replace a unique string, insert at a line, apply ordered patch hunks, or rewrite the file |
 | edit with merge | As edit, but a stale edit is replayed onto the newer version when the two changed different entries |
+| add, update, remove an entry | Change one [typed memory](#typed-memories) by id, without reading the file first |
 | rename | Move a file to another path, keeping its id and history |
 | update metadata, annotate | Change the display name, description or entry mode (a new revision that shows in history and can be undone), or one entry's annotation |
 | delete | Move a file to the trash |
@@ -157,7 +208,9 @@ per category, and tells the agent how to page through the rest. Files are
 chosen by project, explicit reference, word overlap with the current request,
 and recency. A file that does not fit whole is cut to its most relevant
 entries, marked as an excerpt, with the byte ranges it kept. The finished
-block is counted again, and it never exceeds the budget.
+block is counted again, and it never exceeds the budget. Expired entries are
+left out first, with a note saying how many, and byte ranges count from the
+text without them.
 
 **Several trees in one block.** The context can merge trees in layers, such
 as a project tree followed by the user's personal tree. The layers share one
@@ -177,7 +230,8 @@ so its text cannot pose as part of the surrounding prompt.
 
 Export writes the current files to a plain folder of Markdown, plus an
 optional `.memory/manifest.json` with ids, versions and checksums. Revisions,
-lineage and annotations stay behind.
+lineage and annotations stay behind, including kinds, fields, sources and
+expiry dates. Entries past their expiry are exported like any other text.
 
 Some file names make coding agents treat a file as trusted instructions, for
 example `AGENTS.md`, `CLAUDE.md` or anything under `.github/`. By default,

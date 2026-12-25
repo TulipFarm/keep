@@ -1,0 +1,445 @@
+{
+  "added": [
+    {
+      "changed": true,
+      "created": true,
+      "droppedSources": 0,
+      "entry": {
+        "entryId": "ent-1",
+        "fields": {
+          "run": "run-1"
+        },
+        "kind": "rejection",
+        "sources": [
+          "run-1"
+        ],
+        "text": "Never promise a delivery date"
+      },
+      "expired": [],
+      "head": {
+        "revisionId": "rev-1",
+        "version": "sha256-1"
+      },
+      "memoryId": "mem-1",
+      "merged": false,
+      "path": "/areas/lessons.md",
+      "replayed": false,
+      "revisionId": "rev-1",
+      "scope": "user:alex/project:shop",
+      "seq": 1,
+      "trimmed": []
+    },
+    {
+      "changed": true,
+      "created": false,
+      "droppedSources": 0,
+      "entry": {
+        "entryId": "ent-2",
+        "fields": {
+          "run": "run-1"
+        },
+        "kind": "correction",
+        "sources": [
+          "run-1"
+        ],
+        "text": "Wait 5 minutes after a deploy before you check the error rate"
+      },
+      "expired": [],
+      "head": {
+        "revisionId": "rev-2",
+        "version": "sha256-2"
+      },
+      "memoryId": "mem-1",
+      "merged": false,
+      "path": "/areas/lessons.md",
+      "replayed": false,
+      "revisionId": "rev-2",
+      "scope": "user:alex/project:shop",
+      "seq": 2,
+      "trimmed": []
+    },
+    {
+      "changed": true,
+      "created": false,
+      "droppedSources": 0,
+      "entry": {
+        "entryId": "ent-3",
+        "fields": {
+          "run": "run-1"
+        },
+        "kind": "suggestion",
+        "sources": [
+          "run-1"
+        ],
+        "text": "Add a step that checks stock first"
+      },
+      "expired": [],
+      "head": {
+        "revisionId": "rev-3",
+        "version": "sha256-3"
+      },
+      "memoryId": "mem-1",
+      "merged": false,
+      "path": "/areas/lessons.md",
+      "replayed": false,
+      "revisionId": "rev-3",
+      "scope": "user:alex/project:shop",
+      "seq": 3,
+      "trimmed": []
+    },
+    {
+      "changed": true,
+      "created": false,
+      "droppedSources": 0,
+      "entry": {
+        "entryId": "ent-2",
+        "fields": {
+          "run": "run-2"
+        },
+        "kind": "correction",
+        "sources": [
+          "run-1",
+          "run-2"
+        ],
+        "text": "Wait 10 minutes after a deploy before you check the error rate"
+      },
+      "expired": [],
+      "head": {
+        "revisionId": "rev-4",
+        "version": "sha256-4"
+      },
+      "memoryId": "mem-1",
+      "merged": true,
+      "path": "/areas/lessons.md",
+      "replayed": false,
+      "revisionId": "rev-4",
+      "scope": "user:alex/project:shop",
+      "seq": 4,
+      "trimmed": []
+    },
+    {
+      "changed": true,
+      "created": false,
+      "droppedSources": 0,
+      "entry": {
+        "entryId": "ent-1",
+        "fields": {
+          "run": "run-2"
+        },
+        "kind": "rejection",
+        "sources": [
+          "run-1",
+          "run-2"
+        ],
+        "text": "never promise a delivery date."
+      },
+      "expired": [],
+      "head": {
+        "revisionId": "rev-5",
+        "version": "sha256-5"
+      },
+      "memoryId": "mem-1",
+      "merged": true,
+      "path": "/areas/lessons.md",
+      "replayed": false,
+      "revisionId": "rev-5",
+      "scope": "user:alex/project:shop",
+      "seq": 5,
+      "trimmed": []
+    },
+    {
+      "changed": true,
+      "created": false,
+      "droppedSources": 0,
+      "entry": {
+        "entryId": "ent-4",
+        "fields": {
+          "run": "run-2"
+        },
+        "kind": "approval",
+        "sources": [
+          "run-2"
+        ],
+        "text": "Never promise a delivery date"
+      },
+      "expired": [],
+      "head": {
+        "revisionId": "rev-6",
+        "version": "sha256-6"
+      },
+      "memoryId": "mem-1",
+      "merged": false,
+      "path": "/areas/lessons.md",
+      "replayed": false,
+      "revisionId": "rev-6",
+      "scope": "user:alex/project:shop",
+      "seq": 6,
+      "trimmed": []
+    },
+    {
+      "changed": true,
+      "created": false,
+      "droppedSources": 0,
+      "entry": {
+        "entryId": "ent-5",
+        "fields": {
+          "run": "run-3"
+        },
+        "kind": "rejection",
+        "sources": [
+          "run-3"
+        ],
+        "text": "Do not send two reminders in one day"
+      },
+      "expired": [],
+      "head": {
+        "revisionId": "rev-7",
+        "version": "sha256-7"
+      },
+      "memoryId": "mem-1",
+      "merged": false,
+      "path": "/areas/lessons.md",
+      "replayed": false,
+      "revisionId": "rev-7",
+      "scope": "user:alex/project:shop",
+      "seq": 7,
+      "trimmed": []
+    },
+    {
+      "changed": true,
+      "created": false,
+      "droppedSources": 0,
+      "entry": {
+        "entryId": "ent-6",
+        "fields": {
+          "run": "run-4"
+        },
+        "kind": "rejection",
+        "sources": [
+          "run-4"
+        ],
+        "text": "Leave the discount column empty"
+      },
+      "expired": [],
+      "head": {
+        "revisionId": "rev-8",
+        "version": "sha256-8"
+      },
+      "memoryId": "mem-1",
+      "merged": false,
+      "path": "/areas/lessons.md",
+      "replayed": false,
+      "revisionId": "rev-8",
+      "scope": "user:alex/project:shop",
+      "seq": 8,
+      "trimmed": [
+        "ent-1"
+      ]
+    }
+  ],
+  "entries": [
+    {
+      "entryId": "ent-3",
+      "fields": {
+        "area": "tools"
+      },
+      "kind": "suggestion",
+      "sources": [
+        "run-1"
+      ],
+      "text": "Check stock before you quote"
+    },
+    {
+      "entryId": "ent-6",
+      "fields": {
+        "run": "run-4"
+      },
+      "kind": "rejection",
+      "sources": [
+        "run-4"
+      ],
+      "text": "Leave the discount column empty"
+    },
+    {
+      "entryId": "ent-5",
+      "fields": {
+        "run": "run-3"
+      },
+      "kind": "rejection",
+      "sources": [
+        "run-3"
+      ],
+      "text": "Do not send two reminders in one day"
+    },
+    {
+      "entryId": "ent-2",
+      "fields": {
+        "run": "run-2"
+      },
+      "kind": "correction",
+      "sources": [
+        "run-1",
+        "run-2"
+      ],
+      "text": "Wait 10 minutes after a deploy before you check the error rate"
+    }
+  ],
+  "history": [
+    {
+      "actor": "alex",
+      "change": "edit",
+      "harness": null,
+      "isHead": true,
+      "path": "/areas/lessons.md",
+      "revisionId": "rev-10",
+      "seq": 10,
+      "sizeBytes": 169,
+      "version": "sha256-10"
+    },
+    {
+      "actor": "alex",
+      "change": "edit",
+      "harness": null,
+      "isHead": false,
+      "path": "/areas/lessons.md",
+      "revisionId": "rev-9",
+      "seq": 9,
+      "sizeBytes": 201,
+      "version": "sha256-9"
+    },
+    {
+      "actor": "alex",
+      "change": "edit",
+      "harness": null,
+      "isHead": false,
+      "path": "/areas/lessons.md",
+      "revisionId": "rev-8",
+      "seq": 8,
+      "sizeBytes": 207,
+      "version": "sha256-8"
+    },
+    {
+      "actor": "alex",
+      "change": "edit",
+      "harness": null,
+      "isHead": false,
+      "path": "/areas/lessons.md",
+      "revisionId": "rev-7",
+      "seq": 7,
+      "sizeBytes": 206,
+      "version": "sha256-7"
+    },
+    {
+      "actor": "alex",
+      "change": "edit",
+      "harness": null,
+      "isHead": false,
+      "path": "/areas/lessons.md",
+      "revisionId": "rev-6",
+      "seq": 6,
+      "sizeBytes": 167,
+      "version": "sha256-6"
+    },
+    {
+      "actor": "alex",
+      "change": "edit",
+      "harness": null,
+      "isHead": false,
+      "path": "/areas/lessons.md",
+      "revisionId": "rev-5",
+      "seq": 5,
+      "sizeBytes": 135,
+      "version": "sha256-5"
+    },
+    {
+      "actor": "alex",
+      "change": "edit",
+      "harness": null,
+      "isHead": false,
+      "path": "/areas/lessons.md",
+      "revisionId": "rev-4",
+      "seq": 4,
+      "sizeBytes": 134,
+      "version": "sha256-4"
+    },
+    {
+      "actor": "alex",
+      "change": "edit",
+      "harness": null,
+      "isHead": false,
+      "path": "/areas/lessons.md",
+      "revisionId": "rev-3",
+      "seq": 3,
+      "sizeBytes": 133,
+      "version": "sha256-3"
+    },
+    {
+      "actor": "alex",
+      "change": "edit",
+      "harness": null,
+      "isHead": false,
+      "path": "/areas/lessons.md",
+      "revisionId": "rev-2",
+      "seq": 2,
+      "sizeBytes": 96,
+      "version": "sha256-2"
+    },
+    {
+      "actor": "alex",
+      "change": "create",
+      "harness": null,
+      "isHead": false,
+      "path": "/areas/lessons.md",
+      "revisionId": "rev-1",
+      "seq": 1,
+      "sizeBytes": 32,
+      "version": "sha256-1"
+    }
+  ],
+  "markdown": [
+    "- Do not send two reminders in one day",
+    "- Leave the discount column empty",
+    "- Wait 10 minutes after a deploy before you check the error rate",
+    "- Check stock before you quote"
+  ],
+  "removed": {
+    "changed": true,
+    "head": {
+      "revisionId": "rev-10",
+      "version": "sha256-10"
+    },
+    "memoryId": "mem-1",
+    "path": "/areas/lessons.md",
+    "removed": [
+      "ent-4"
+    ],
+    "replayed": false,
+    "revisionId": "rev-10",
+    "scope": "user:alex/project:shop",
+    "seq": 10
+  },
+  "updated": {
+    "changed": true,
+    "entry": {
+      "entryId": "ent-3",
+      "fields": {
+        "area": "tools"
+      },
+      "kind": "suggestion",
+      "sources": [
+        "run-1"
+      ],
+      "text": "Check stock before you quote"
+    },
+    "head": {
+      "revisionId": "rev-9",
+      "version": "sha256-9"
+    },
+    "memoryId": "mem-1",
+    "path": "/areas/lessons.md",
+    "replayed": false,
+    "revisionId": "rev-9",
+    "scope": "user:alex/project:shop",
+    "seq": 9
+  }
+}

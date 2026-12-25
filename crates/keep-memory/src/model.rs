@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use keep_core::memory::Category;
@@ -27,7 +27,15 @@ pub struct Annotation {
     pub confidence: Option<Confidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
 }
+
+pub const MAX_SOURCES: usize = 16;
 
 impl Annotation {
     pub fn is_empty(&self) -> bool {
@@ -37,6 +45,15 @@ impl Annotation {
     pub fn mentions(&self, needle: &str) -> bool {
         self.sources.iter().any(|s| s.contains(needle))
             || self.note.as_deref().is_some_and(|n| n.contains(needle))
+            || self.kind.as_deref().is_some_and(|k| k.contains(needle))
+            || self
+                .fields
+                .iter()
+                .any(|(k, v)| k.contains(needle) || v.contains(needle))
+    }
+
+    pub fn expired(&self, now: DateTime<Utc>) -> bool {
+        self.expires_at.is_some_and(|t| t <= now)
     }
 }
 
@@ -230,6 +247,20 @@ pub struct ReceiptOutcome {
     pub version: Option<String>,
     pub seq: Option<u64>,
     pub tree_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<EntryChange>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EntryChange {
+    pub entry_id: Option<String>,
+    pub created: bool,
+    pub merged: bool,
+    pub dropped_sources: usize,
+    pub trimmed: Vec<String>,
+    pub expired: Vec<String>,
+    pub removed: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

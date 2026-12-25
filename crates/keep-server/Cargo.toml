@@ -47,6 +47,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 tokio = { workspace = true, features = ["sync", "signal", "io-std"] }
 
 [dev-dependencies]
+futures-util.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 tempfile.workspace = true
 tower.workspace = true

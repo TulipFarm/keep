@@ -30,6 +30,7 @@ fn stdio_round_trip() {
         "knowledge_traverse",
         "knowledge_rebuild_projection",
         "memory_update_metadata",
+        "memory_entry_add",
     ] {
         assert!(names.iter().any(|n| n == want), "missing {want}: {names:?}");
     }
