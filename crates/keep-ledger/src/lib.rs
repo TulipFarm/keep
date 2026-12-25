@@ -284,6 +284,18 @@ impl LedgerTx for PgTx {
         Ok(())
     }
 
+    async fn tree_ids(&mut self, prefix: &str) -> Result<Vec<String>> {
+        let rows = self
+            .q(
+                "SELECT tree_id FROM memory_trees WHERE starts_with(tree_id, $1)
+                 ORDER BY tree_id COLLATE \"C\"",
+                &[&prefix],
+            )
+            .await
+            .map_err(db)?;
+        Ok(rows.iter().map(|r| r.get(0)).collect())
+    }
+
     async fn files(&mut self, tree_id: &str, include_trashed: bool) -> Result<Vec<FileRecord>> {
         let rows = self
             .q(

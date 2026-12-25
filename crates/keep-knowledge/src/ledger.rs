@@ -280,6 +280,7 @@ pub trait Ledger: Send + Sync {
         succeeded: bool,
     ) -> Result<JobCounts>;
     async fn prune_jobs(&self, state: JobState, before: Time, limit: usize) -> Result<usize>;
+    async fn drop_orphan_jobs(&self, corpus: &str) -> Result<usize>;
     async fn due_corpora(&self, now: Time, limit: usize) -> Result<Vec<String>>;
     async fn probe(&self, now: Time) -> Result<()> {
         self.due_corpora(now, 1).await.map(|_| ())
@@ -297,6 +298,12 @@ pub trait Ledger: Send + Sync {
         corpus: &str,
         partitions: &[String],
         collections: &[String],
+    ) -> Result<Vec<String>>;
+    async fn partition_sources(
+        &self,
+        corpus: &str,
+        partition: Option<&str>,
+        limit: usize,
     ) -> Result<Vec<String>>;
     async fn cached_index(&self, corpus: &str, partition: &str) -> Result<Option<(i64, String)>>;
     async fn store_index(

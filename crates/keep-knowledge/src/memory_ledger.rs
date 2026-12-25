@@ -825,6 +825,21 @@ impl Ledger for MemoryLedger {
         Ok(gone.len())
     }
 
+    async fn drop_orphan_jobs(&self, corpus: &str) -> Result<usize> {
+        let mut guard = self.lock();
+        let s = &mut *guard;
+        let before = s.jobs.len();
+        s.jobs.retain(|j| {
+            let k = key(corpus, &j.target);
+            j.corpus != corpus
+                || j.kind == JobKind::Unproject
+                || s.episodes.contains_key(&k)
+                || s.chunks.contains_key(&k)
+                || s.facts.contains_key(&k)
+        });
+        Ok(before - s.jobs.len())
+    }
+
     async fn due_corpora(&self, now: Time, limit: usize) -> Result<Vec<String>> {
         let mut out = std::collections::BTreeSet::new();
         for j in &self.lock().jobs {
@@ -950,6 +965,22 @@ impl Ledger for MemoryLedger {
                     && collections.contains(&x.collection)
             })
             .map(|x| x.id.clone())
+            .collect())
+    }
+
+    async fn partition_sources(
+        &self,
+        corpus: &str,
+        partition: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        Ok(self
+            .lock()
+            .sources
+            .values()
+            .filter(|x| x.corpus == corpus && partition.is_none_or(|p| x.partition == p))
+            .map(|x| x.id.clone())
+            .take(limit)
             .collect())
     }
 

@@ -1364,6 +1364,24 @@ impl Ledger for PgLedger {
         Ok(n as usize)
     }
 
+    async fn drop_orphan_jobs(&self, corpus: &str) -> Result<usize> {
+        let c = self.client().await?;
+        let n = c
+            .execute(
+                "DELETE FROM knowledge_jobs j WHERE j.corpus = $1 AND j.kind <> 'unproject'
+                   AND NOT EXISTS (SELECT 1 FROM knowledge_episodes e
+                                   WHERE e.corpus = j.corpus AND e.id = j.target)
+                   AND NOT EXISTS (SELECT 1 FROM knowledge_chunks c
+                                   WHERE c.corpus = j.corpus AND c.id = j.target)
+                   AND NOT EXISTS (SELECT 1 FROM knowledge_facts f
+                                   WHERE f.corpus = j.corpus AND f.id = j.target)",
+                &[&corpus],
+            )
+            .await
+            .map_err(db)?;
+        Ok(n as usize)
+    }
+
     async fn due_corpora(&self, now: Time, limit: usize) -> Result<Vec<String>> {
         let c = self.client().await?;
         Ok(c.query(DUE_CORPORA, &[&now, &(limit as i64)])
@@ -1499,6 +1517,26 @@ impl Ledger for PgLedger {
              WHERE corpus = $1 AND partition_label = ANY($2) AND collection = ANY($3)
              ORDER BY id",
             &[&corpus, &partitions, &collections],
+        )
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| r.get(0))
+        .collect())
+    }
+
+    async fn partition_sources(
+        &self,
+        corpus: &str,
+        partition: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        let c = self.client().await?;
+        Ok(c.query(
+            "SELECT id FROM knowledge_sources
+             WHERE corpus = $1 AND ($2::text IS NULL OR partition_label = $2)
+             ORDER BY id COLLATE \"C\" LIMIT $3",
+            &[&corpus, &partition, &(limit as i64)],
         )
         .await
         .map_err(db)?

@@ -89,6 +89,7 @@ where
         profile_needs_permission,
         forget_text_everywhere,
         forget_entry_and_file,
+        forget_whole_tree,
     );
     eprintln!("conformance: limits");
     limits(fixture(make().await, small_limits()).await).await;
@@ -1264,4 +1265,80 @@ async fn limits(f: Fixture) {
             ..
         })
     ));
+}
+
+async fn forget_whole_tree(f: Fixture) {
+    const OTHER: &str = "user/sam/project/api";
+    const NEIGHBOUR: &str = "user/sam/project/api2";
+    for tree in [OTHER, NEIGHBOUR] {
+        f.svc.ensure_tree(tree, tree).await.expect("tree");
+        f.svc
+            .create(&owner(), tree, &CreateFile::new("/topics/a.md", "other\n"))
+            .await
+            .expect("other");
+    }
+    assert_eq!(
+        f.svc.tree_ids("user/sam/project/").await.expect("ids"),
+        [OTHER, NEIGHBOUR]
+    );
+    assert_eq!(
+        f.svc.tree_ids("user/%/project/").await.expect("ids"),
+        Vec::<String>::new()
+    );
+
+    let keyed = owner().with_key("tree-key");
+    let request = CreateFile::new("/topics/a.md", "first\n");
+    let a = f.svc.create(&keyed, TREE, &request).await.expect("a");
+    f.svc
+        .edit(
+            &owner(),
+            TREE,
+            &a.memory_id,
+            &a.head,
+            &Edit::Write {
+                text: "second\n".into(),
+            },
+        )
+        .await
+        .expect("edit");
+    let b = f
+        .svc
+        .create(&owner(), TREE, &CreateFile::new("/topics/b.md", "bin\n"))
+        .await
+        .expect("b");
+    f.svc
+        .delete(&owner(), TREE, &b.memory_id, &b.head)
+        .await
+        .expect("trash");
+    let before = f.svc.tree(TREE).await.expect("tree");
+
+    let out = f.svc.forget_tree(TREE).await.expect("forget tree");
+    assert_eq!((out.files_purged, out.revisions_purged), (2, 3));
+    assert!(stored_revisions(&f).await.is_empty());
+    let after = f.svc.tree(TREE).await.expect("tree");
+    assert_eq!(after.erasure_generation, before.erasure_generation + 1);
+    assert!(after.tree_revision > before.tree_revision);
+    assert_eq!(
+        f.svc.create(&keyed, TREE, &request).await,
+        Err(MemoryError::IdempotencyKeyRetired)
+    );
+    for tree in [OTHER, NEIGHBOUR] {
+        let v = f.svc.view_by_path(tree, "/topics/a.md").await;
+        assert_eq!(v.expect("kept").text(), "other\n");
+    }
+
+    let again = f.svc.forget_tree(TREE).await.expect("again");
+    assert_eq!((again.files_purged, again.revisions_purged), (0, 0));
+    let empty = f.svc.tree(TREE).await.expect("tree");
+    assert!(empty.erasure_generation > after.erasure_generation);
+    let missing = f.svc.forget_tree("user/nobody").await.expect("missing");
+    assert_eq!((missing.files_purged, missing.revisions_purged), (0, 0));
+    assert!(f.svc.tree("user/nobody").await.is_err());
+
+    f.svc
+        .create(&owner(), TREE, &CreateFile::new("/topics/a.md", "new\n"))
+        .await
+        .expect("the path is free again");
+    let replay = f.svc.replay_erasure_journal(TREE).await.expect("replay");
+    assert_eq!(replay.files_purged, 0);
 }

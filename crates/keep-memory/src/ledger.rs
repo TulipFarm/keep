@@ -12,6 +12,7 @@ pub trait MemoryLedger: Send + Sync {
 pub trait LedgerTx: Send {
     async fn tree(&mut self, tree_id: &str) -> Result<Option<TreeRecord>>;
     async fn put_tree(&mut self, tree: &TreeRecord) -> Result<()>;
+    async fn tree_ids(&mut self, prefix: &str) -> Result<Vec<String>>;
 
     async fn files(&mut self, tree_id: &str, include_trashed: bool) -> Result<Vec<FileRecord>>;
     async fn file(&mut self, memory_id: &str) -> Result<Option<FileRecord>>;
