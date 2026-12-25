@@ -12,6 +12,7 @@ name: keep-dev
 services:
   postgres:
     image: pgvector/pgvector:0.8.7-pg18
+    init: true
     profiles: ["postgres-vector", "postgres-qdrant"]
     environment:
       POSTGRES_USER: keep
