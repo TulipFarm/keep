@@ -378,6 +378,7 @@ R
 #!/bin/sh
 # Starts the Keep daemon (via launchd / systemd if installed, else background process).
 D="${KEEP_HOME:-$HOME/.keep}"
+rm -f "$D/paused"
 if [ "$(uname -s)" = Darwin ] && [ -f "$HOME/Library/LaunchAgents/ai.tulipfarm.keep.plist" ]; then
   UID_NUM="$(id -u)"
   launchctl bootstrap "gui/$UID_NUM" "$HOME/Library/LaunchAgents/ai.tulipfarm.keep.plist" >/dev/null 2>&1 || true
@@ -400,6 +401,7 @@ S
     cat > "$HOME_DIR/stop.sh" <<'S'
 #!/bin/sh
 D="${KEEP_HOME:-$HOME/.keep}"
+: > "$D/paused"
 if [ "$(uname -s)" = Darwin ] && [ -f "$HOME/Library/LaunchAgents/ai.tulipfarm.keep.plist" ]; then
   launchctl bootout "gui/$(id -u)/ai.tulipfarm.keep" >/dev/null 2>&1 || true
   echo "Keep stopped (launchd)."
@@ -413,6 +415,7 @@ fi
 [ -f "$D/keep.pid" ] && kill "$(cat "$D/keep.pid")" 2>/dev/null && rm -f "$D/keep.pid" && echo "Keep stopped." || echo "Keep is not running."
 S
     chmod +x "$HOME_DIR/run.sh" "$HOME_DIR/start.sh" "$HOME_DIR/stop.sh"
+    rm -f "$HOME_DIR/paused"
   fi
   write_inspect_script
 

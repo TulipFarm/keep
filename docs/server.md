@@ -52,6 +52,47 @@ daemon with a private certificate, pass `--server-ca ca.pem` or set
 `keep mcp` without `--server` on in-memory storage prints a note on stderr
 that its Memory is neither shared nor kept.
 
+### When Keep is down
+
+An agent connected with `keep mcp --server` to the Keep installed on the same
+machine starts it again when a call finds it stopped, then sends the call
+once more. It starts Keep's Docker database first if that is stopped, for
+example after a reboot. When several agents call at the same time, only one
+starts Keep and the others wait.
+
+This applies only when `--server` is a loopback `http://` address whose port
+matches `KEEP_BIND` in `~/.keep/env` (or `$KEEP_HOME/env`). Any other server
+is never started, and its calls fail with reason `SERVER_UNREACHABLE`.
+
+- **From an agent:** the extra MCP tool `keep_init` does the same on request.
+  It returns `status`, the `actions` it took, `url`, `storage` and `version`.
+  It also restarts a Keep that is running but not answering, which an
+  ordinary call never does.
+- **From a terminal:** run `keep init`.
+
+A call that Keep received but could not finish because its storage was down is
+repeated only if the tool is read-only. A write returns `unavailable` with
+reason `RECOVERED_RETRY`: storage is back, and the caller decides whether to
+send it again.
+
+Recovery never deletes data. When it cannot continue, the error is
+`unavailable` with one of these reasons:
+
+| Reason | Meaning | What to do |
+| --- | --- | --- |
+| `KEEP_PAUSED` | Stopped with `~/.keep/stop.sh` | Run `~/.keep/start.sh` |
+| `DATABASE_MISSING` | The database's Docker volume no longer exists | Restore it, or run `keep init --fresh` to start empty |
+| `DOCKER_NOT_RUNNING` | Docker is not running or not installed | Start Docker |
+| `DATABASE_START_FAILED` | The database container did not start | Read `docker compose -p keep-db logs` |
+| `PORT_IN_USE` | Another program answers on Keep's port | Stop that program |
+| `KEEP_NOT_READY` | Running, but not ready | Call `keep_init` or run `keep init` |
+| `KEEP_STARTING` | Still starting | Try again shortly |
+| `START_FAILED` | Keep stopped while starting | Read `~/.keep/keep.log` |
+
+`stop.sh` from an older install does not record that Keep was stopped on
+purpose, so agents would start it again. Run the installer once more to
+update the script.
+
 ### Storage profiles
 
 | `--storage` / `KEEP_STORAGE` | Records | Vectors | Shared between processes |
@@ -604,7 +645,7 @@ MCP the tool result has `isError: true` and the same object as
 | `payload_too_large` | 413 | Body larger than `--max-body-bytes` |
 | `limit_exceeded` | 422 | A size limit, such as file or entry length |
 | `budget_exceeded` | 422 | Requested budget above the maximum, required context does not fit, or the caller's evidence budget is spent |
-| `unavailable` | 503 | Storage unreachable; `retryable` is true |
+| `unavailable` | 503 | Storage or server unreachable; `retryable` is true unless a person has to act (see [When Keep is down](#when-keep-is-down)) |
 | `internal` | 500 | Anything else |
 
 `reason` carries the engine's own code when there is one.

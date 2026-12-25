@@ -70,6 +70,13 @@ impl ErrorCode {
     }
 }
 
+const NEEDS_A_PERSON: [&str; 4] = [
+    "KEEP_PAUSED",
+    "DATABASE_MISSING",
+    "DOCKER_NOT_RUNNING",
+    "PORT_IN_USE",
+];
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ApiError {
     pub code: ErrorCode,
@@ -94,6 +101,14 @@ impl ApiError {
             reason: None,
             details: None,
         }
+    }
+
+    pub fn retryable(&self) -> bool {
+        let blocked = self
+            .reason
+            .as_deref()
+            .is_some_and(|r| NEEDS_A_PERSON.contains(&r));
+        self.code.retryable() && !blocked
     }
 
     pub fn invalid(message: impl Into<String>) -> Self {
@@ -122,7 +137,7 @@ impl ApiError {
         let mut e = json!({
             "code": self.code.as_str(),
             "message": self.message,
-            "retryable": self.code.retryable(),
+            "retryable": self.retryable(),
         });
         if let Some(r) = &self.reason {
             e["reason"] = json!(r);

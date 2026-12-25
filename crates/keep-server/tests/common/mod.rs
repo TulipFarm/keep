@@ -25,6 +25,10 @@ impl Session {
         }
         cmd.env("KEEP_EMBEDDER", "hash");
         cmd.env(
+            "KEEP_HOME",
+            concat!(env!("CARGO_TARGET_TMPDIR"), "/no-keep"),
+        );
+        cmd.env(
             "KEEP_DATA_DIR",
             concat!(env!("CARGO_TARGET_TMPDIR"), "/keep-data"),
         );

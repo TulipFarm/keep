@@ -26,6 +26,10 @@ pub enum Command {
     Mcp(McpArgs),
     #[command(about = "Serve the JSON API over HTTP.")]
     Serve(HttpArgs),
+    #[command(
+        about = "Start the Keep installed on this machine, and its database, if they are not running."
+    )]
+    Init(InitArgs),
     #[command(about = "Make and hash bearer tokens for a tokens file.")]
     #[command(subcommand)]
     Token(TokenCommand),
@@ -37,6 +41,15 @@ pub enum Command {
         about = "Download the pinned local embedding model into the model cache and verify its SHA-256 digests, so a later `--embedder local` start never touches the network. For baking the model into an image."
     )]
     FetchModel(FetchModelArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct InitArgs {
+    #[arg(
+        help = "If the database's Docker volume no longer exists, create an empty one. Existing data is never removed."
+    )]
+    #[arg(long)]
+    pub fresh: bool,
 }
 
 #[derive(Debug, Args)]
