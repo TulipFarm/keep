@@ -14,7 +14,7 @@ const LABEL: &str = "ai.tulipfarm.keep";
 const UNIT: &str = "keep.service";
 const COMPOSE_PROJECT: &str = "keep-db";
 const BUNDLED_POSTGRES: &str = "postgres://keep:keep-local-only@127.0.0.1:";
-const DATA_VOLUME: &str = "keep-db_postgres-data";
+pub(crate) const DATA_VOLUME: &str = "keep-db_postgres-data";
 const POLL: Duration = Duration::from_millis(200);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const STUCK_AFTER: Duration = Duration::from_secs(15);
@@ -30,7 +30,7 @@ pub enum Trigger {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Probe {
+pub(crate) enum Probe {
     Ready,
     NotReady,
     Silent,
@@ -38,10 +38,18 @@ enum Probe {
     NotKeep,
 }
 
-enum Service {
+pub(crate) enum Service {
     Launchd(PathBuf),
     Systemd,
     Background,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Database {
+    NoDocker,
+    Running,
+    Stopped,
+    Missing,
 }
 
 pub struct LocalKeep {
@@ -62,7 +70,7 @@ pub(crate) fn keep_home() -> Option<PathBuf> {
     std::env::home_dir().map(|h| h.join(".keep"))
 }
 
-fn read_env(path: &Path) -> Option<BTreeMap<String, String>> {
+pub(crate) fn read_env(path: &Path) -> Option<BTreeMap<String, String>> {
     let text = std::fs::read_to_string(path).ok()?;
     let unquote = |v: &str| {
         ['"', '\'']
@@ -80,7 +88,7 @@ fn read_env(path: &Path) -> Option<BTreeMap<String, String>> {
     )
 }
 
-fn is_loopback(url: &reqwest::Url) -> bool {
+pub(crate) fn is_loopback(url: &reqwest::Url) -> bool {
     url.host_str().is_some_and(|h| {
         h == "localhost"
             || h.trim_matches(['[', ']'])
@@ -153,6 +161,27 @@ impl LocalKeep {
         &self.url
     }
 
+    pub(crate) fn file(&self, name: &str) -> PathBuf {
+        self.home.join(name)
+    }
+
+    pub(crate) fn setting(&self, key: &str) -> Option<&str> {
+        self.env.get(key).map(String::as_str)
+    }
+
+    pub fn storage(&self) -> &str {
+        self.setting("KEEP_STORAGE").unwrap_or("in-memory")
+    }
+
+    pub fn sqlite_file(&self) -> PathBuf {
+        self.home
+            .join(self.setting("KEEP_SQLITE_PATH").unwrap_or("keep.db"))
+    }
+
+    pub fn has_bundled_database(&self) -> bool {
+        self.compose().is_some()
+    }
+
     fn log(&self) -> String {
         self.home.join("keep.log").display().to_string()
     }
@@ -205,7 +234,7 @@ impl LocalKeep {
         Ok(done)
     }
 
-    async fn probe(&self) -> Probe {
+    pub(crate) async fn probe(&self) -> Probe {
         let get = |path: &str| self.client.get(format!("{}{path}", self.url)).send();
         let health = match get("/v1/health").await {
             Err(e) if e.is_connect() => return Probe::Refused,
@@ -322,20 +351,12 @@ impl LocalKeep {
     }
 
     fn uses_qdrant(&self) -> bool {
-        self.env
-            .get("KEEP_STORAGE")
-            .is_some_and(|s| s == "postgres-qdrant")
+        self.storage() == "postgres-qdrant"
     }
 
     fn check_sqlite_file(&self, fresh: bool) -> Result<(), ApiError> {
-        if self.env.get("KEEP_STORAGE").is_none_or(|s| s != "sqlite") {
-            return Ok(());
-        }
-        let file = match self.env.get("KEEP_SQLITE_PATH") {
-            Some(path) => self.home.join(path),
-            None => self.home.join("keep.db"),
-        };
-        if !keep_sqlite::is_missing(&file) {
+        let file = self.sqlite_file();
+        if self.storage() != "sqlite" || !keep_sqlite::is_missing(&file) {
             return Ok(());
         }
         if fresh {
@@ -353,15 +374,10 @@ impl LocalKeep {
         ))
     }
 
-    async fn start_database(&self, fresh: bool) -> Result<bool, ApiError> {
-        let (Some(mut ps), Some(mut up)) = (self.compose(), self.compose()) else {
-            return Ok(false);
-        };
+    pub(crate) async fn database(&self) -> Option<Database> {
+        let mut ps = self.compose()?;
         if !succeeds(&mut docker(), &["info"]).await {
-            return Err(failure(
-                "DOCKER_NOT_RUNNING",
-                "Keep's database runs in Docker, and Docker is not running. Start Docker, then try again.",
-            ));
+            return Some(Database::NoDocker);
         }
         ps.args(["ps", "--status", "running", "--services"]);
         let names = output(&mut ps, COMMAND_TIMEOUT)
@@ -369,17 +385,37 @@ impl LocalKeep {
             .map_or(String::new(), |(_, names)| names);
         let running = |name: &str| names.lines().any(|l| l.trim() == name);
         if running("postgres") && (!self.uses_qdrant() || running("qdrant")) {
-            return Ok(false);
+            return Some(Database::Running);
         }
-        if !fresh && !succeeds(&mut docker(), &["volume", "inspect", DATA_VOLUME]).await {
-            return Err(failure(
-                "DATABASE_MISSING",
-                format!(
-                    "Keep's saved data is missing: the Docker volume {DATA_VOLUME} does not exist. \
-                     Nothing was started. Restore the volume from a backup, or ask the user to run \
-                     `keep init --fresh` to start with an empty Keep."
-                ),
-            ));
+        if succeeds(&mut docker(), &["volume", "inspect", DATA_VOLUME]).await {
+            return Some(Database::Stopped);
+        }
+        Some(Database::Missing)
+    }
+
+    async fn start_database(&self, fresh: bool) -> Result<bool, ApiError> {
+        let Some(mut up) = self.compose() else {
+            return Ok(false);
+        };
+        match self.database().await {
+            None | Some(Database::Running) => return Ok(false),
+            Some(Database::NoDocker) => {
+                return Err(failure(
+                    "DOCKER_NOT_RUNNING",
+                    "Keep's database runs in Docker, and Docker is not running. Start Docker, then try again.",
+                ));
+            }
+            Some(Database::Missing) if !fresh => {
+                return Err(failure(
+                    "DATABASE_MISSING",
+                    format!(
+                        "Keep's saved data is missing: the Docker volume {DATA_VOLUME} does not exist. \
+                         Nothing was started. Restore the volume from a backup, or ask the user to run \
+                         `keep init --fresh` to start with an empty Keep."
+                    ),
+                ));
+            }
+            Some(Database::Missing | Database::Stopped) => {}
         }
         up.args(["up", "-d", "--wait"]);
         match output(&mut up, DATABASE_TIMEOUT).await {
@@ -393,7 +429,7 @@ impl LocalKeep {
         }
     }
 
-    fn service(&self) -> Service {
+    pub(crate) fn service(&self) -> Service {
         let Some(home) = std::env::home_dir() else {
             return Service::Background;
         };
@@ -456,7 +492,7 @@ impl LocalKeep {
         }
     }
 
-    async fn running_pid(&self) -> Option<String> {
+    pub(crate) async fn running_pid(&self) -> Option<String> {
         let pid = std::fs::read_to_string(self.home.join("keep.pid")).ok()?;
         let pid = pid.trim().parse::<u32>().ok()?.to_string();
         let mut ps = Command::new("ps");

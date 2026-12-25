@@ -4,7 +4,7 @@ mod value;
 mod vector;
 
 pub use db::{Db, OpenTx, Query, Tx};
-pub use file::{BACKEND, Migration, allow_empty, is_missing};
+pub use file::{BACKEND, Migration, allow_empty, backup, is_missing};
 pub use rusqlite;
 pub use value::{Floats, Json, Micros, list};
 pub use vector::SqliteVectorIndex;

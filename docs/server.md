@@ -93,6 +93,29 @@ Recovery never deletes data. When it cannot continue, the error is
 purpose, so agents would start it again. Run the installer once more to
 update the script.
 
+### Checking an install
+
+`keep doctor` checks the Keep used on this machine and says how to fix each
+problem:
+
+```
+ok    install: /Users/priya/.keep
+ok    storage: /Users/priya/.keep/keep.db
+ok    server: ready at http://127.0.0.1:7357
+ok    version: 0.4.0
+ok    token: accepted
+ok    search: by words and by meaning
+ok    service: launchd starts Keep when you log in
+ok    Claude Code: connected
+FAIL  Codex: the server refuses its token
+      Fix: copy KEEP_API_TOKEN from /Users/priya/.keep/env to /Users/priya/.codex/config.toml
+```
+
+It repairs nothing and never prints a token. It sends the server one small
+search, which calls your embedding provider if you use one. It exits with 1 if
+any line says `FAIL`. For Claude Code, Codex, Copilot CLI and OpenCode it reads
+each agent's own settings file, not the settings of a single project.
+
 ### Storage profiles
 
 | `--storage` / `KEEP_STORAGE` | Records | Vectors | Shared between processes |
@@ -131,8 +154,29 @@ If another program is reading the file at that moment, the log is cleaned
 after the next write that finds no reader, or when Keep starts again. Copies
 you made of the file keep what they had.
 
-To copy the file, stop the daemon first and copy `keep.db`. If `keep.db-wal`
-is still there, copy it as well.
+To back up, run this at any time, also while Keep runs:
+
+```sh
+keep backup ~/keep-backup.db
+```
+
+The copy is one file, readable only by you. It holds every write that Keep
+answered before the backup began, and Keep checks it before saying it is done.
+An existing file is never replaced. A backup keeps text you forget later, so
+delete old backups when that matters.
+
+To restore, stop Keep, put the backup in place of `keep.db`, and start Keep:
+
+```sh
+~/.keep/stop.sh
+cp ~/keep-backup.db ~/.keep/keep.db
+~/.keep/start.sh
+```
+
+Restore only files made by `keep backup`. A `keep.db` copied by hand can be
+damaged by a `keep.db-wal` left from another time.
+
+For a Postgres Keep, `keep backup` prints the `pg_dump` command to use.
 
 Search compares the question with every passage in the project, so its time
 grows with the project. Measured on a laptop with 16 GB of memory and vectors
