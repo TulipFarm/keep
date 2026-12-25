@@ -22,6 +22,8 @@ use crate::tls::TlsListener;
 
 pub const DEFAULT_MAX_BODY_BYTES: usize = 1 << 20;
 
+const SEARCH_MAX_BODY_BYTES: usize = 4 << 20;
+
 struct AppState {
     service: Arc<KeepService>,
     auth: Auth,
@@ -38,6 +40,12 @@ pub fn router(service: Arc<KeepService>, auth: impl Into<Auth>, max_body_bytes: 
         .route("/v1/health/ready", get(ready))
         .route("/v1/tools", get(tools))
         .route("/v1/{area}/{op}", post(call))
+        .route(
+            "/v1/knowledge/search",
+            post(search).layer(DefaultBodyLimit::max(
+                max_body_bytes.max(SEARCH_MAX_BODY_BYTES),
+            )),
+        )
         .fallback(fallback)
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(middleware::from_fn_with_state(state.clone(), count))
@@ -210,6 +218,24 @@ async fn tools(
 async fn call(
     State(state): State<Arc<AppState>>,
     Path((area, op)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<axum::Json<Value>, ErrorResponse> {
+    run(state, &area, &op, headers, body).await
+}
+
+async fn search(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<axum::Json<Value>, ErrorResponse> {
+    run(state, "knowledge", "search", headers, body).await
+}
+
+async fn run(
+    state: Arc<AppState>,
+    area: &str,
+    op: &str,
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<axum::Json<Value>, ErrorResponse> {
