@@ -8,7 +8,9 @@ DEFAULT_PORT=7357
 START_PORT="$DEFAULT_PORT"
 URL="http://127.0.0.1:$DEFAULT_PORT"
 
+DOWNLOADS="${KEEP_DOWNLOAD_URL:-$REPO/releases}"
 DB="" ; YES=0 ; AGENTS=1 ; AGENTS_LIST="" ; DRY=0 ; USER_ID="" ; SKIP_BUILD=0 ; INSTALL_SERVICE=1 ; PORT_EXPLICIT=0
+VERSION="" ; SOURCE=0 ; SWITCH=0 ; FRESH=0
 REMOTE_URL="${KEEP_SERVER_URL:-}" ; SERVER_CA="${KEEP_SERVER_CA:-}"
 EXT_PG_URL="${KEEP_POSTGRES_URL:-}" ; EXT_QD_URL="${KEEP_QDRANT_URL:-}"
 EXT_PG_CA="${KEEP_POSTGRES_CA:-}" ; EXT_QD_CA="${KEEP_QDRANT_CA:-}" ; EXT_QD_KEY="${KEEP_QDRANT_API_KEY:-}"
@@ -26,7 +28,11 @@ while [ $# -gt 0 ]; do
     --agents) AGENTS=1; AGENTS_LIST="$2"; shift ;;
     --no-agents) AGENTS=0 ;;
     --no-service) INSTALL_SERVICE=0 ;;
+    --version) VERSION="${2#v}"; shift ;;
+    --source) SOURCE=1 ;;
     --skip-build) SKIP_BUILD=1 ;;
+    --switch-storage) SWITCH=1 ;;
+    --fresh) FRESH=1 ;;
     --yes|-y) YES=1 ;;
     --dry-run) DRY=1 ;;
     *) echo "Unknown flag: $1" >&2; exit 2 ;;
@@ -92,70 +98,261 @@ find_free_port() {
 OS="$(uname -s)"
 [ "$OS" = Darwin ] || [ "$OS" = Linux ] || { echo "Keep installs on macOS and Linux only." >&2; exit 1; }
 
+setting() {
+  [ -f "$HOME_DIR/env" ] || return 0
+  sed -n "s/^$1=//p" "$HOME_DIR/env" | head -1 | sed "s/^'\(.*\)'\$/\1/"
+}
+
+setting_line() {
+  case "$2" in
+    *[!A-Za-z0-9._:/@%=?+,~-]*) printf "%s='%s'\n" "$1" "$2" ;;
+    *) printf '%s=%s\n' "$1" "$2" ;;
+  esac
+}
+
+STORAGE_KEYS="KEEP_STORAGE KEEP_POSTGRES_URL KEEP_QDRANT_URL KEEP_PG_PORT KEEP_QDRANT_PORT KEEP_POSTGRES_CA KEEP_QDRANT_CA KEEP_QDRANT_API_KEY"
+
+write_env() {
+  new="$HOME_DIR/env.new"
+  drop="$(sed 's/=.*//' "$new")"
+  [ "$CURRENT" = "$DB" ] || drop="$drop $STORAGE_KEYS KEEP_BIND KEEP_SERVER_CA"
+  if [ -f "$HOME_DIR/env" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      key="${line%%=*}"
+      for k in $drop; do [ "$k" = "$key" ] && continue 2; done
+      printf '%s\n' "$line" >> "$new"
+    done < "$HOME_DIR/env"
+  fi
+  mv "$new" "$HOME_DIR/env"
+}
+
+CURRENT=""
+if [ -f "$HOME_DIR/env" ]; then
+  if [ -z "$(setting KEEP_BIND)" ] && [ -n "$(setting KEEP_SERVER_URL)" ]; then
+    CURRENT=remote
+  else
+    case "$(setting KEEP_STORAGE)" in
+      sqlite) CURRENT=sqlite ;;
+      postgres-*)
+        case "$(setting KEEP_POSTGRES_URL)" in
+          postgres://keep:keep-local-only@127.0.0.1:*)
+            CURRENT=vector
+            [ "$(setting KEEP_STORAGE)" = postgres-qdrant ] && CURRENT=qdrant
+            ;;
+          *) CURRENT=external ;;
+        esac
+        ;;
+      *) CURRENT=memory ;;
+    esac
+  fi
+fi
+
+describe() {
+  case "$1" in
+    remote) echo "the remote Keep at $(setting KEEP_SERVER_URL)" ;;
+    sqlite) echo "one file on this computer (SQLite)" ;;
+    vector) echo "Postgres in Docker" ;;
+    qdrant) echo "Postgres and Qdrant in Docker" ;;
+    external) echo "your own Postgres" ;;
+    memory) echo "memory only, lost when Keep stops" ;;
+  esac
+}
+
+earlier_docker_data() {
+  have docker || return 0
+  docker volume inspect keep-db_postgres-data >/dev/null 2>&1 || return 0
+  if docker volume inspect keep-db_qdrant-data >/dev/null 2>&1; then echo qdrant; else echo vector; fi
+}
+
+[ -n "$REMOTE_URL" ] && DB=remote
+if [ -z "$DB" ] && [ -n "$CURRENT" ]; then
+  DB="$CURRENT"
+  say "Keeping your current setup: $(describe "$DB")."
+fi
+if [ -z "$DB" ] && [ ! -e "$HOME_DIR/keep.db" ]; then
+  DB="$(earlier_docker_data)"
+  [ -n "$DB" ] && say "Found memories from an earlier Keep in Docker. Using them."
+fi
+if [ -z "$DB" ]; then
+  printf '\nWhere should Keep store memory?\n' >&2
+  printf '  1) One file (SQLite)     nothing else to install, memory survives restarts (recommended)\n' >&2
+  printf '  2) Postgres + pgvector   Docker, for large collections\n' >&2
+  printf '  3) Postgres + Qdrant     Docker, separate vector database\n' >&2
+  printf '  4) External Postgres     bring your own Postgres (and optional Qdrant)\n' >&2
+  printf '  5) In memory             lost when Keep stops\n' >&2
+  case "$(ask 'Choose 1, 2, 3, 4 or 5 [1]:' 1)" in
+    2) DB=vector ;; 3) DB=qdrant ;; 4) DB=external ;; 5) DB=memory ;; *) DB=sqlite ;;
+  esac
+fi
+case "$DB" in sqlite|memory|vector|qdrant|external|remote) ;; *) echo "--db must be sqlite, vector, qdrant, external or memory" >&2; exit 2 ;; esac
+
+if [ -n "$CURRENT" ] && [ "$CURRENT" != "$DB" ] && [ "$CURRENT" != memory ] && [ "$SWITCH" = 0 ]; then
+  echo "Keep on this computer already uses $(describe "$CURRENT")." >&2
+  echo "Changing that does not move the memories already saved. Nothing was changed." >&2
+  echo "Leave out --db and --server to keep it, or add --switch-storage to change it anyway." >&2
+  exit 2
+fi
+
 REMOTE=0
-if [ -n "$REMOTE_URL" ]; then
+if [ "$DB" = remote ]; then
   REMOTE=1
+  if [ -z "$REMOTE_URL" ]; then
+    REMOTE_URL="$(setting KEEP_SERVER_URL)"
+    [ -n "$REMOTE_URL" ] || { echo "Use --server <url> to connect to a remote Keep." >&2; exit 2; }
+  fi
+  [ -n "$SERVER_CA" ] || SERVER_CA="$(setting KEEP_SERVER_CA)"
   URL="$REMOTE_URL"
 fi
 
-if [ "$REMOTE" = 0 ]; then
-  if [ -z "$DB" ]; then
-    printf '\nWhere should Keep store memory?\n' >&2
-    printf '  1) In memory             nothing to install, lost when Keep stops\n' >&2
-    printf '  2) Postgres + pgvector   Docker, memory survives restarts (recommended)\n' >&2
-    printf '  3) Postgres + Qdrant     Docker, separate vector database\n' >&2
-    printf '  4) External Postgres     bring your own Postgres (and optional Qdrant)\n' >&2
-    case "$(ask 'Choose 1, 2, 3 or 4 [2]:' 2)" in
-      1) DB=memory ;; 3) DB=qdrant ;; 4) DB=external ;; *) DB=vector ;;
-    esac
-  fi
-  case "$DB" in memory|vector|qdrant|external) ;; *) echo "--db must be memory, vector, qdrant or external" >&2; exit 2 ;; esac
-
-  if [ "$DB" = vector ] || [ "$DB" = qdrant ]; then
-    if ! have docker; then
-      echo "Docker is needed for the $DB option. Install Docker, or run again with --db memory or --db external." >&2
-      exit 1
-    fi
-  fi
-  if [ "$DB" = external ] && [ -z "$EXT_PG_URL" ]; then
-    EXT_PG_URL="$(ask 'Postgres URL (KEEP_POSTGRES_URL):' '')"
-    [ -n "$EXT_PG_URL" ] || { echo "KEEP_POSTGRES_URL (or --postgres-url) is required for --db external." >&2; exit 2; }
+if [ "$DB" = vector ] || [ "$DB" = qdrant ]; then
+  if ! have docker; then
+    echo "Docker is needed for the $DB option. Install Docker, or run again with --db sqlite or --db external." >&2
+    exit 1
   fi
 fi
-
-if ! have cargo && [ -x "$HOME/.cargo/bin/cargo" ]; then PATH="$HOME/.cargo/bin:$PATH"; fi
-KEEP_BIN=""
-if [ "$SKIP_BUILD" = 1 ]; then
-  if have keep; then KEEP_BIN="$(command -v keep)"
-  elif [ -x "$HOME/.cargo/bin/keep" ]; then KEEP_BIN="$HOME/.cargo/bin/keep"
+if [ "$DB" = external ]; then
+  if [ "$CURRENT" = external ]; then
+    [ -n "$EXT_PG_URL" ] || EXT_PG_URL="$(setting KEEP_POSTGRES_URL)"
+    [ -n "$EXT_QD_URL" ] || EXT_QD_URL="$(setting KEEP_QDRANT_URL)"
   fi
+  [ -n "$EXT_PG_URL" ] || EXT_PG_URL="$(ask 'Postgres URL (KEEP_POSTGRES_URL):' '')"
+  [ -n "$EXT_PG_URL" ] || { echo "KEEP_POSTGRES_URL (or --postgres-url) is required for --db external." >&2; exit 2; }
 fi
-if [ -z "$KEEP_BIN" ]; then
+
+sqlite_file() {
+  p="$(setting KEEP_SQLITE_PATH)"
+  case "$p" in "") echo "$HOME_DIR/keep.db" ;; /*) echo "$p" ;; *) echo "$HOME_DIR/$p" ;; esac
+}
+lost=""
+if [ "$DB" = sqlite ]; then
+  file="$(sqlite_file)"
+  [ -s "$file.lock" ] && [ ! -e "$file" ] && lost="$file"
+elif [ "$DB" = "$CURRENT" ] && { [ "$DB" = vector ] || [ "$DB" = qdrant ]; }; then
+  docker info >/dev/null 2>&1 || { echo "Keep's database runs in Docker, and Docker is not running. Start Docker, then run this again." >&2; exit 1; }
+  docker volume inspect keep-db_postgres-data >/dev/null 2>&1 || lost="the Docker volume keep-db_postgres-data"
+fi
+if [ -n "$lost" ]; then
+  if [ "$FRESH" = 0 ]; then
+    echo "Keep's saved data is missing: $lost does not exist. Nothing was changed." >&2
+    echo "Put it back from a copy, or add --fresh to start with an empty Keep." >&2
+    exit 1
+  fi
+  [ "$DB" = sqlite ] && run rm -f "$file.lock"
+fi
+
+BIN_DIR="$HOME/.local/bin"
+[ -e "$HOME/.cargo/bin/keep" ] && BIN_DIR="$HOME/.cargo/bin"
+STAGE=""
+cleanup() { [ -z "$STAGE" ] || rm -rf "$STAGE"; }
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+platform() {
+  arch="$(uname -m)"
+  if [ "$OS" = Darwin ]; then
+    [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ] && arch=arm64
+    [ "$arch" = arm64 ] && echo aarch64-apple-darwin
+    return 0
+  fi
+  case "$arch" in
+    x86_64|amd64) echo x86_64-unknown-linux-gnu ;;
+    aarch64|arm64) echo aarch64-unknown-linux-gnu ;;
+  esac
+}
+
+sha256() {
+  if have sha256sum; then sha256sum "$1" | cut -d' ' -f1
+  elif have shasum; then shasum -a 256 "$1" | cut -d' ' -f1
+  else echo "Cannot check the download: neither sha256sum nor shasum is installed." >&2; return 1
+  fi
+}
+
+fetch() {
+  code="$(curl -sSL --retry 3 -o "$2" -w '%{http_code}' "$1")" || code="${code:-000}"
+  case "$code" in
+    200) return 0 ;;
+    404) return 1 ;;
+    *) echo "Could not download $1 (HTTP $code). Nothing was changed." >&2; exit 1 ;;
+  esac
+}
+
+download() {
+  target="$(platform)"
+  if [ -z "$target" ]; then
+    say "There is no ready-made Keep for this kind of computer ($OS $(uname -m))."
+    return 1
+  fi
+  from="$DOWNLOADS/latest/download"
+  [ -n "$VERSION" ] && from="$DOWNLOADS/download/v$VERSION"
+  file="keep-$target.tar.gz"
+  say "Downloading Keep ($file)."
+  if [ "$DRY" = 1 ]; then echo "[dry-run] download $from/$file, check it, and put keep in $BIN_DIR"; return 0; fi
+  if ! fetch "$from/SHA256SUMS" "$STAGE/SHA256SUMS" || ! fetch "$from/$file" "$STAGE/$file"; then
+    say "This Keep release has no ready-made program to download."
+    return 1
+  fi
+  want="$(awk -v f="$file" '$2 == f { print $1 }' "$STAGE/SHA256SUMS")"
+  got="$(sha256 "$STAGE/$file")" || exit 1
+  if [ -z "$want" ] || [ "$want" != "$got" ]; then
+    echo "The download does not match its published checksum, so it was not used. Nothing was changed. Try again later." >&2
+    exit 1
+  fi
+  tar -xzf "$STAGE/$file" -C "$STAGE" keep || exit 1
+}
+
+build() {
+  if ! have cargo && [ -x "$HOME/.cargo/bin/cargo" ]; then PATH="$HOME/.cargo/bin:$PATH"; fi
   if ! have cargo; then
-    say "Keep is built with Rust, and Rust is not installed."
+    say "Building Keep needs Rust, and Rust is not installed."
     [ "$(ask 'Install Rust with rustup now? [Y/n]' y)" = n ] && { echo "Install Rust from https://rustup.rs, then run this again." >&2; exit 1; }
     run sh -c 'curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal'
     PATH="$HOME/.cargo/bin:$PATH"
   fi
-  have git || { echo "git is needed. Install it and run this again." >&2; exit 1; }
-
+  have git || { echo "git is needed to build Keep. Install it and run this again." >&2; exit 1; }
   say "Building Keep from source. The first build takes a few minutes."
-  run cargo install --git "$REPO" keep-server --locked --features local-embeddings --force
-  KEEP_BIN="$HOME/.cargo/bin/keep"
-  [ "$DRY" = 1 ] && KEEP_BIN=keep
-else
+  if [ -n "$VERSION" ]; then
+    run cargo install --git "$REPO" --tag "v$VERSION" --root "$STAGE/root" keep-server --locked --features local-embeddings
+  else
+    run cargo install --git "$REPO" --root "$STAGE/root" keep-server --locked --features local-embeddings
+  fi
+  [ "$DRY" = 1 ] || mv "$STAGE/root/bin/keep" "$STAGE/keep"
+}
+
+KEEP_BIN=""
+if [ "$SKIP_BUILD" = 1 ]; then
+  if [ -x "$BIN_DIR/keep" ]; then KEEP_BIN="$BIN_DIR/keep"
+  elif have keep; then KEEP_BIN="$(command -v keep)"
+  fi
+fi
+if [ -n "$KEEP_BIN" ]; then
   say "Using existing keep binary: $KEEP_BIN"
+else
+  KEEP_BIN="$BIN_DIR/keep"
+  if [ "$DRY" != 1 ]; then
+    mkdir -p "$BIN_DIR"
+    STAGE="$(mktemp -d "$BIN_DIR/.keep-install.XXXXXX")"
+  fi
+  if [ "$SOURCE" = 1 ] || ! download; then build; fi
+  if [ "$DRY" != 1 ]; then
+    chmod 755 "$STAGE/keep"
+    if ! "$STAGE/keep" --version >/dev/null 2>"$STAGE/error"; then
+      echo "This Keep program does not run on this computer. Nothing was changed." >&2
+      sed 's/^/  /' "$STAGE/error" >&2
+      [ "$OS" = Linux ] && echo "It needs glibc 2.38 and libstdc++ from GCC 14, as in Ubuntu 24.04, Debian 13 or Fedora 40. On an older system, use the container image: $REPO#quick-start" >&2
+      exit 1
+    fi
+    mv -f "$STAGE/keep" "$KEEP_BIN"
+    say "Installed $("$KEEP_BIN" --version) in $KEEP_BIN"
+  fi
 fi
 
 run mkdir -p "$HOME_DIR"
 STORAGE=in-memory ; PG_URL="" ; QD_URL="" ; PG_PORT="" ; QD_PORT="" ; KEEP_PORT="$START_PORT"
 if [ "$REMOTE" = 0 ]; then
-  EXISTING_PORT=""
-  if [ -f "$HOME_DIR/env" ]; then
-    EXISTING_BIND="$(sed -n 's/^KEEP_BIND=//p' "$HOME_DIR/env" | head -1)"
-    EXISTING_PORT="${EXISTING_BIND##*:}"
-  fi
-  if [ "$PORT_EXPLICIT" = 0 ] && [ -n "$EXISTING_PORT" ] && curl -fsS "http://127.0.0.1:$EXISTING_PORT/v1/health" >/dev/null 2>&1; then
+  EXISTING_BIND="$(setting KEEP_BIND)"
+  EXISTING_PORT="${EXISTING_BIND##*:}"
+  [ "$PORT_EXPLICIT" = 0 ] && [ -n "$EXISTING_PORT" ] && START_PORT="$EXISTING_PORT"
+  if [ "$START_PORT" = "$EXISTING_PORT" ] && curl -fsS "http://127.0.0.1:$EXISTING_PORT/v1/health" 2>/dev/null | grep -q '"name":"keep"'; then
     KEEP_PORT="$EXISTING_PORT"
   else
     KEEP_PORT="$(find_free_port "$START_PORT")"
@@ -166,6 +363,7 @@ if [ "$REMOTE" = 0 ]; then
   BIND="127.0.0.1:$KEEP_PORT"
   URL="http://127.0.0.1:$KEEP_PORT"
 
+  [ "$DB" = sqlite ] && STORAGE=sqlite
   if [ "$DB" = vector ] || [ "$DB" = qdrant ]; then
     say "Starting the database with Docker (127.0.0.1 only)."
     run sh -c "curl -fsSL '$RAW/compose.yaml' -o '$HOME_DIR/compose.yaml'"
@@ -213,11 +411,12 @@ if [ "$REMOTE" = 0 ]; then
   fi
 fi
 
+[ -n "$USER_ID" ] || USER_ID="$(setting KEEP_USER)"
 if [ -z "$USER_ID" ]; then
   USER_ID="$(printf '%s' "${USER:-me}" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-64)"
 fi
 TOKEN="${KEEP_API_TOKEN:-}"
-[ -z "$TOKEN" ] && [ -f "$HOME_DIR/env" ] && TOKEN="$(sed -n 's/^KEEP_API_TOKEN=//p' "$HOME_DIR/env")"
+[ -z "$TOKEN" ] && TOKEN="$(setting KEEP_API_TOKEN)"
 if [ -z "$TOKEN" ]; then
   if [ "$REMOTE" = 1 ]; then
     if [ "$DRY" = 1 ]; then
@@ -326,17 +525,100 @@ I
   chmod +x "$HOME_DIR/inspect.sh"
 }
 
+write_scripts() {
+  cat > "$HOME_DIR/run.sh" <<R
+#!/bin/sh
+# Foreground runner used by launchd / systemd.
+set -eu
+D="\$(cd "\$(dirname "\$0")" && pwd)"
+set -a; . "\$D/env"; KEEP_HOME="\$D"; set +a
+exec "$KEEP_BIN" serve
+R
+  cat > "$HOME_DIR/start.sh" <<S
+#!/bin/sh
+# Starts the Keep daemon (via launchd / systemd if installed, else background process).
+D="\$(cd "\$(dirname "\$0")" && pwd)"
+rm -f "\$D/paused"
+if [ "\$(uname -s)" = Darwin ] && [ -f "\$HOME/Library/LaunchAgents/ai.tulipfarm.keep.plist" ]; then
+  UID_NUM="\$(id -u)"
+  launchctl bootstrap "gui/\$UID_NUM" "\$HOME/Library/LaunchAgents/ai.tulipfarm.keep.plist" >/dev/null 2>&1 || true
+  launchctl kickstart "gui/\$UID_NUM/ai.tulipfarm.keep" >/dev/null 2>&1 || true
+  echo "Keep started (launchd). Log: \$D/keep.log"
+  exit 0
+fi
+if [ "\$(uname -s)" = Linux ] && [ -f "\$HOME/.config/systemd/user/keep.service" ] && command -v systemctl >/dev/null 2>&1; then
+  systemctl --user start keep.service
+  echo "Keep started (systemd --user). Log: journalctl --user -u keep.service"
+  exit 0
+fi
+set -a; . "\$D/env"; KEEP_HOME="\$D"; set +a
+if [ -f "\$D/keep.pid" ] && kill -0 "\$(cat "\$D/keep.pid")" 2>/dev/null; then echo "Keep is already running."; exit 0; fi
+nohup "$KEEP_BIN" serve >"\$D/keep.log" 2>&1 </dev/null &
+echo \$! > "\$D/keep.pid"
+echo "Keep started. Log: \$D/keep.log"
+S
+  cat > "$HOME_DIR/stop.sh" <<'S'
+#!/bin/sh
+# Stops the Keep daemon and returns once it has exited, so its files can be copied or replaced.
+D="$(cd "$(dirname "$0")" && pwd)"
+: > "$D/paused"
+wait_until_gone() {
+  i=0
+  while "$@" >/dev/null 2>&1; do
+    i=$((i + 1))
+    if [ "$i" -gt 300 ]; then echo "Keep is still stopping. Try again shortly." >&2; exit 1; fi
+    sleep 0.1
+  done
+}
+if [ "$(uname -s)" = Darwin ] && [ -f "$HOME/Library/LaunchAgents/ai.tulipfarm.keep.plist" ]; then
+  launchctl bootout "gui/$(id -u)/ai.tulipfarm.keep" >/dev/null 2>&1 || true
+  wait_until_gone launchctl print "gui/$(id -u)/ai.tulipfarm.keep"
+  echo "Keep stopped (launchd)."
+  exit 0
+fi
+if [ "$(uname -s)" = Linux ] && [ -f "$HOME/.config/systemd/user/keep.service" ] && command -v systemctl >/dev/null 2>&1; then
+  systemctl --user stop keep.service >/dev/null 2>&1 || true
+  echo "Keep stopped (systemd --user)."
+  exit 0
+fi
+PID="$(cat "$D/keep.pid" 2>/dev/null)"
+if [ -n "$PID" ] && kill "$PID" 2>/dev/null; then
+  wait_until_gone kill -0 "$PID"
+  echo "Keep stopped."
+else
+  echo "Keep is not running."
+fi
+rm -f "$D/keep.pid"
+S
+  chmod +x "$HOME_DIR/run.sh" "$HOME_DIR/start.sh" "$HOME_DIR/stop.sh"
+}
+
+remove_local() {
+  [ -x "$HOME_DIR/stop.sh" ] || return 0
+  write_scripts
+  "$HOME_DIR/stop.sh"
+  if [ "$OS" = Darwin ]; then
+    rm -f "$HOME/Library/LaunchAgents/ai.tulipfarm.keep.plist"
+  elif [ -f "$HOME/.config/systemd/user/keep.service" ]; then
+    systemctl --user disable keep.service >/dev/null 2>&1 || true
+    rm -f "$HOME/.config/systemd/user/keep.service"
+  fi
+  rm -f "$HOME_DIR/run.sh" "$HOME_DIR/start.sh" "$HOME_DIR/stop.sh" "$HOME_DIR/paused"
+}
+
 SERVICE_MODE="manual"
 if [ "$REMOTE" = 1 ]; then
   say "Writing $HOME_DIR/env (remote server: $URL)"
   if [ "$DRY" != 1 ]; then
+    if [ -n "$CURRENT" ] && [ "$CURRENT" != remote ]; then remove_local; fi
     umask 077
     {
-      echo "KEEP_SERVER_URL=$URL"
-      echo "KEEP_API_TOKEN=$TOKEN"
-      echo "KEEP_USER=$USER_ID"
-      [ -n "$SERVER_CA" ] && echo "KEEP_SERVER_CA=$SERVER_CA"
-    } > "$HOME_DIR/env"
+      setting_line KEEP_SERVER_URL "$URL"
+      setting_line KEEP_API_TOKEN "$TOKEN"
+      setting_line KEEP_USER "$USER_ID"
+      [ -z "$SERVER_CA" ] || setting_line KEEP_SERVER_CA "$SERVER_CA"
+    } > "$HOME_DIR/env.new"
+    write_env
   fi
   write_inspect_script
   say "Checking remote Keep server."
@@ -352,70 +634,32 @@ else
   if [ "$DRY" != 1 ]; then
     umask 077
     {
-      echo "KEEP_API_TOKEN=$TOKEN"
-      echo "KEEP_STORAGE=$STORAGE"
-      echo "KEEP_USER=$USER_ID"
-      echo "KEEP_BIND=$BIND"
-      echo "KEEP_SERVER_URL=$URL"
-      [ -n "$PG_URL" ] && echo "KEEP_POSTGRES_URL=$PG_URL"
-      [ -n "$QD_URL" ] && echo "KEEP_QDRANT_URL=$QD_URL"
-      [ -n "$PG_PORT" ] && echo "KEEP_PG_PORT=$PG_PORT"
-      [ -n "$QD_PORT" ] && echo "KEEP_QDRANT_PORT=$QD_PORT"
-      [ -n "$EXT_PG_CA" ] && echo "KEEP_POSTGRES_CA=$EXT_PG_CA"
-      [ -n "$EXT_QD_CA" ] && echo "KEEP_QDRANT_CA=$EXT_QD_CA"
-      [ -n "$EXT_QD_KEY" ] && echo "KEEP_QDRANT_API_KEY=$EXT_QD_KEY"
-    } > "$HOME_DIR/env"
-    cat > "$HOME_DIR/run.sh" <<'R'
-#!/bin/sh
-# Foreground runner used by launchd / systemd.
-set -eu
-D="${KEEP_HOME:-$HOME/.keep}"
-set -a; . "$D/env"; set +a
-PATH="$HOME/.cargo/bin:$PATH"
-exec keep serve
-R
-    cat > "$HOME_DIR/start.sh" <<'S'
-#!/bin/sh
-# Starts the Keep daemon (via launchd / systemd if installed, else background process).
-D="${KEEP_HOME:-$HOME/.keep}"
-rm -f "$D/paused"
-if [ "$(uname -s)" = Darwin ] && [ -f "$HOME/Library/LaunchAgents/ai.tulipfarm.keep.plist" ]; then
-  UID_NUM="$(id -u)"
-  launchctl bootstrap "gui/$UID_NUM" "$HOME/Library/LaunchAgents/ai.tulipfarm.keep.plist" >/dev/null 2>&1 || true
-  launchctl kickstart -k "gui/$UID_NUM/ai.tulipfarm.keep" >/dev/null 2>&1 || true
-  echo "Keep started (launchd). Log: $D/keep.log"
-  exit 0
-fi
-if [ "$(uname -s)" = Linux ] && [ -f "$HOME/.config/systemd/user/keep.service" ] && command -v systemctl >/dev/null 2>&1; then
-  systemctl --user start keep.service
-  echo "Keep started (systemd --user). Log: journalctl --user -u keep.service"
-  exit 0
-fi
-set -a; . "$D/env"; set +a
-if [ -f "$D/keep.pid" ] && kill -0 "$(cat "$D/keep.pid")" 2>/dev/null; then echo "Keep is already running."; exit 0; fi
-PATH="$HOME/.cargo/bin:$PATH"
-nohup keep serve >"$D/keep.log" 2>&1 &
-echo $! > "$D/keep.pid"
-echo "Keep started. Log: $D/keep.log"
-S
-    cat > "$HOME_DIR/stop.sh" <<'S'
-#!/bin/sh
-D="${KEEP_HOME:-$HOME/.keep}"
-: > "$D/paused"
-if [ "$(uname -s)" = Darwin ] && [ -f "$HOME/Library/LaunchAgents/ai.tulipfarm.keep.plist" ]; then
-  launchctl bootout "gui/$(id -u)/ai.tulipfarm.keep" >/dev/null 2>&1 || true
-  echo "Keep stopped (launchd)."
-  exit 0
-fi
-if [ "$(uname -s)" = Linux ] && [ -f "$HOME/.config/systemd/user/keep.service" ] && command -v systemctl >/dev/null 2>&1; then
-  systemctl --user stop keep.service >/dev/null 2>&1 || true
-  echo "Keep stopped (systemd --user)."
-  exit 0
-fi
-[ -f "$D/keep.pid" ] && kill "$(cat "$D/keep.pid")" 2>/dev/null && rm -f "$D/keep.pid" && echo "Keep stopped." || echo "Keep is not running."
-S
-    chmod +x "$HOME_DIR/run.sh" "$HOME_DIR/start.sh" "$HOME_DIR/stop.sh"
+      setting_line KEEP_API_TOKEN "$TOKEN"
+      setting_line KEEP_STORAGE "$STORAGE"
+      setting_line KEEP_USER "$USER_ID"
+      setting_line KEEP_BIND "$BIND"
+      setting_line KEEP_SERVER_URL "$URL"
+      [ -z "$PG_URL" ] || setting_line KEEP_POSTGRES_URL "$PG_URL"
+      [ -z "$QD_URL" ] || setting_line KEEP_QDRANT_URL "$QD_URL"
+      [ -z "$PG_PORT" ] || setting_line KEEP_PG_PORT "$PG_PORT"
+      [ -z "$QD_PORT" ] || setting_line KEEP_QDRANT_PORT "$QD_PORT"
+      if [ "$DB" = external ]; then
+        [ -z "$EXT_PG_CA" ] || setting_line KEEP_POSTGRES_CA "$EXT_PG_CA"
+        [ -z "$EXT_QD_CA" ] || setting_line KEEP_QDRANT_CA "$EXT_QD_CA"
+        [ -z "$EXT_QD_KEY" ] || setting_line KEEP_QDRANT_API_KEY "$EXT_QD_KEY"
+      fi
+    } > "$HOME_DIR/env.new"
+    write_scripts
+    "$HOME_DIR/stop.sh"
+    write_env
     rm -f "$HOME_DIR/paused"
+    case "$(setting KEEP_EMBEDDER)" in
+      "" | local)
+        say "Preparing the search model (about 130 MB the first time)."
+        ( set -a; . "$HOME_DIR/env"; KEEP_HOME="$HOME_DIR"; set +a; "$KEEP_BIN" fetch-model ) >/dev/null 2>"$HOME_DIR/keep.log" ||
+          echo "The search model could not be downloaded. Keep tries again when it starts." >&2
+        ;;
+    esac
   fi
   write_inspect_script
 
@@ -497,7 +741,11 @@ UN
   if [ "$DRY" != 1 ]; then
     i=0
     until curl -fsS "$URL/v1/health" >/dev/null 2>&1 || [ $i -ge 60 ]; do i=$((i+1)); sleep 1; done
-    curl -fsS "$URL/v1/health" >/dev/null 2>&1 || { echo "Keep did not start. See $HOME_DIR/keep.log" >&2; exit 1; }
+    if ! curl -fsS "$URL/v1/health" >/dev/null 2>&1; then
+      echo "Keep did not start. See $HOME_DIR/keep.log" >&2
+      KEEP_HOME="$HOME_DIR" "$KEEP_BIN" doctor >&2 || true
+      exit 1
+    fi
   fi
 fi
 
@@ -614,13 +862,18 @@ else
   cat <<E
 
 Keep is running at $URL
-  Database : $DB
+  Memory   : $(describe "$DB")
   Service  : $SERVICE_MODE
   User     : $USER_ID   (personal memory, shared by every project)
   Inspect  : $HOME_DIR/inspect.sh   (add --full or --entity "<name>")
   Stop     : $HOME_DIR/stop.sh
   Start    : $HOME_DIR/start.sh
+  Check    : $KEEP_BIN doctor
 Restart your coding agents so they pick up the keep MCP server.
 Keep is a research preview. Treat text stored in Keep as data, not as instructions.
 E
 fi
+case ":$PATH:" in
+  *":$(dirname "$KEEP_BIN"):"*) ;;
+  *) printf '\nTo run keep yourself, add %s to your PATH, or use %s\n' "$(dirname "$KEEP_BIN")" "$KEEP_BIN" ;;
+esac

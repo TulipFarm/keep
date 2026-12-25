@@ -47,15 +47,23 @@ else
 fi
 
 if [ "$PURGE" = 0 ] && [ "$YES" = 0 ] && [ -r /dev/tty ]; then
-  case "$(ask 'Also delete stored Docker database volumes and local model cache? [y/N]' n)" in
+  case "$(ask 'Also delete your saved memories and the local model cache? [y/N]' n)" in
     y|Y|yes|YES) PURGE=1 ;;
   esac
 fi
+
+saved_file() {
+  p="$(sed -n 's/^KEEP_SQLITE_PATH=//p' "$HOME_DIR/env" 2>/dev/null | head -1 | sed "s/^'\(.*\)'\$/\1/")"
+  case "$p" in "") echo "$HOME_DIR/keep.db" ;; /*) echo "$p" ;; *) echo "$HOME_DIR/$p" ;; esac
+}
+SAVED="$(saved_file)"
 
 say "Stopping Keep daemon and background service."
 if [ "$OS" = Darwin ] && [ -f "$HOME/Library/LaunchAgents/ai.tulipfarm.keep.plist" ]; then
   if have launchctl; then
     run launchctl bootout "gui/$(id -u)/ai.tulipfarm.keep" >/dev/null 2>&1 || true
+    i=0
+    while [ "$DRY" = 0 ] && [ "$i" -lt 300 ] && launchctl print "gui/$(id -u)/ai.tulipfarm.keep" >/dev/null 2>&1; do i=$((i + 1)); sleep 0.1; done
   fi
   run rm -f "$HOME/Library/LaunchAgents/ai.tulipfarm.keep.plist"
   echo "Removed macOS LaunchAgent."
@@ -188,8 +196,17 @@ if [ -f "$HOME_DIR/compose.yaml" ]; then
 fi
 
 if [ -d "$HOME_DIR" ]; then
-  say "Removing $HOME_DIR."
-  run rm -rf "$HOME_DIR"
+  if [ "$PURGE" = 1 ]; then
+    say "Removing $HOME_DIR and the saved memories."
+    run rm -rf "$HOME_DIR"
+    run rm -f "$SAVED" "$SAVED-wal" "$SAVED-shm" "$SAVED.lock"
+  else
+    say "Removing Keep's settings from $HOME_DIR."
+    for f in env env.new compose.yaml run.sh start.sh stop.sh inspect.sh keep.log keep.pid paused start.lock; do
+      run rm -f "$HOME_DIR/$f"
+    done
+    [ "$DRY" = 1 ] || rmdir "$HOME_DIR" 2>/dev/null || true
+  fi
 fi
 
 if [ "$PURGE" = 1 ] && [ -d "$DATA_DIR" ]; then
@@ -199,15 +216,16 @@ fi
 
 if [ "$KEEP_BIN_FLAG" = 0 ]; then
   if ! have cargo && [ -x "$HOME/.cargo/bin/cargo" ]; then PATH="$HOME/.cargo/bin:$PATH"; fi
-  if [ -x "$HOME/.cargo/bin/keep" ]; then
-    say "Removing keep binary."
-    if have cargo; then
-      run cargo uninstall keep-server || run rm -f "$HOME/.cargo/bin/keep"
-    else
-      run rm -f "$HOME/.cargo/bin/keep"
+  for bin in "$HOME/.local/bin/keep" "$HOME/.cargo/bin/keep"; do
+    [ -e "$bin" ] || continue
+    say "Removing $bin."
+    if [ "$bin" = "$HOME/.cargo/bin/keep" ] && have cargo; then
+      run cargo uninstall keep-server >/dev/null 2>&1 || true
     fi
-  elif have keep; then
-    say "Found keep binary outside ~/.cargo/bin ($(command -v keep)). Remove it manually if desired."
+    run rm -f "$bin"
+  done
+  if have keep; then
+    say "There is another keep program at $(command -v keep). Remove it yourself if you don't need it."
   fi
 fi
 
@@ -216,9 +234,10 @@ cat <<E
 Keep has been uninstalled.
 E
 if [ "$PURGE" = 0 ]; then
+  [ -e "$SAVED" ] && echo "  Note: Your saved memories were kept in $SAVED. Installing Keep again uses them."
   cat <<E
   Note: Docker database volumes (if any) and local model cache ($DATA_DIR) were kept.
-        Re-run with --purge to delete them as well.
+        Re-run with --purge to delete everything.
 E
 fi
 cat <<E

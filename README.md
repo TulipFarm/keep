@@ -79,7 +79,7 @@ Read https://keep.tulipfarm.ai/install.md and install Keep for me.
 
 The agent follows [install.md](https://keep.tulipfarm.ai/install.md): it checks
 what is installed on your machine, asks whether to run locally or connect
-remotely (and which database to use), enables Keep for your chosen harnesses
+remotely, enables Keep for your chosen harnesses
 (all detected by default), discovers existing harness memories to review and
 import into Keep, and shows a complete setup guide. Restart your agents
 afterwards.
@@ -90,8 +90,14 @@ Or run the installer yourself:
 curl -fsSL https://keep.tulipfarm.ai/install.sh | sh
 ```
 
-It asks the same questions. It runs on macOS and Linux, and the Postgres
-options need Docker. For a container, use `ghcr.io/tulipfarm/keep:<version>`
+It downloads a ready-made program, checks its checksum, and keeps your memory
+in one file, `~/.keep/keep.db`. Neither Docker nor Rust is needed on a Mac with
+Apple silicon (macOS 14 or newer) or on Linux with glibc 2.38 or newer, such as
+Ubuntu 24.04, Debian 13 or Fedora 40. An Intel Mac builds Keep from source,
+which needs Rust. The optional Postgres storage needs Docker. Run the same
+command again to upgrade. If something does not work, run `keep doctor`.
+
+For a container, use `ghcr.io/tulipfarm/keep:<version>`
 from the [latest release](https://github.com/TulipFarm/keep/releases/latest). See
 [Connecting coding agents](#connecting-coding-agents) for the manual steps. On
 a small or shared host, [CPU use](docs/server.md#cpu-use) lists the settings

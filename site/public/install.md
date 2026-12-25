@@ -11,7 +11,7 @@ Follow these steps in order. Ask the user before installing, changing app config
 Before asking questions, inspect what is already on this machine (do not dump raw command output to the user):
 
 - OS (`uname -s` — Keep installs on macOS and Linux).
-- Prerequisites: `keep` (already installed?), `docker` (installed AND daemon running via `docker info`?), `cargo`/`rustup`, `git`, `curl`, `python3`.
+- Whether Keep is already installed (`~/.keep/env`), and whether `curl` and `python3` are there. Docker and Rust are not needed.
 - Installed AI apps and harnesses:
   - **Claude Desktop**: `~/Library/Application Support/Claude` (macOS) or `~/.config/Claude` (Linux).
   - **Claude Code**: `claude` on `PATH` or `~/.claude`.
@@ -38,14 +38,16 @@ Wait for the answer, then follow the matching branch:
 
 ### Branch 1: On this computer
 
-Ask whether their memories should be saved permanently, adapting the note based on whether Docker is already running from Step 1:
+Keep saves memories permanently in one private file on this computer (`~/.keep/keep.db`). Nothing else has to be installed, so there is nothing to ask. Use `--db sqlite`.
 
-> **How should Keep store your memories?**
-> 1. **Save permanently** *(Recommended)* — your memories survive restarts. *(If Docker is running: "Everything needed is already ready on your computer." If Docker is missing/not running: "This uses Docker Desktop to run a local database — I can help you install/start it, or you can pick option 2 to try Keep without it.")*
-> 2. **Quick trial (temporary)** — nothing extra to install. Works right away, but memories clear when Keep stops.
-> 3. **Advanced database options** — choose a separate Qdrant vector database, or connect to an existing Postgres/Qdrant database you already run.
+Choose something else only if the user asks for it, or if Keep is already set up here:
 
-Only ask for database details (`vector` vs `qdrant`, or `KEEP_POSTGRES_URL` / `KEEP_QDRANT_URL` / CA cert) if the user chooses option 3. If they choose option 1, use Postgres + pgvector (`--db vector`) by default. If Docker is missing or stopped for option 1, offer to either wait while they install/open Docker Desktop or fall back to option 2.
+- **Keep is already installed** (`~/.keep/env` exists): this is an upgrade. Leave out `--db` and `--user`, and the installer keeps the saved memories, the place where they are stored, the port and the token.
+- **They already run Postgres, or want to:** `--db external` with their `KEEP_POSTGRES_URL` (and optional `KEEP_QDRANT_URL`).
+- **A very large collection** (more than about 100,000 passages in one project): `--db vector` or `--db qdrant` runs a database in Docker, which must be installed and running.
+- **A quick trial:** `--db memory` keeps nothing after Keep stops.
+
+Moving saved memories from one kind of storage to another is not supported. The installer refuses to change storage unless you pass `--switch-storage`. Tell the user that Keep will then start empty, and get their agreement first.
 
 ### Branch 2: Across multiple devices or web apps
 
@@ -71,14 +73,20 @@ Wait for confirmation.
 
 ## 4. Install Keep and connect the apps (do this for the user)
 
-Run the non-interactive installer behind the scenes with `--yes` so the user never has to deal with terminal prompts. Tell the user before starting if Keep needs to build from source ("Building Keep for the first time takes a few minutes — I'll wait for it and let you know when it's ready").
+Run the non-interactive installer behind the scenes with `--yes` so the user never has to deal with terminal prompts. Keep comes as a ready-made program for Macs with Apple silicon and for Linux. The first start also downloads a search model of about 130 MB. On any other computer the installer builds Keep from source, which needs `git` and Rust and takes several minutes. It says "Building Keep from source" when it does; tell the user that this takes a while.
 
-Pass `--agents <comma-list>` with the enabled CLI harnesses from `claude,codex,copilot,opencode` (or `--no-agents` if none of those four were selected). Pass `--skip-build` if `keep` is already installed and up to date.
+Pass `--agents <comma-list>` with the enabled CLI harnesses from `claude,codex,copilot,opencode` (or `--no-agents` if none of those four were selected).
 
-**Local with permanent storage (`vector` or `qdrant`) or temporary (`memory`):**
+**On this computer:**
 
 ```sh
-curl -fsSL https://keep.tulipfarm.ai/install.sh | sh -s -- --db <vector|qdrant|memory> --user <name> --agents <list> --yes
+curl -fsSL https://keep.tulipfarm.ai/install.sh | sh -s -- --db sqlite --user <name> --agents <list> --yes
+```
+
+**Upgrade an existing Keep:**
+
+```sh
+curl -fsSL https://keep.tulipfarm.ai/install.sh | sh -s -- --agents <list> --yes
 ```
 
 **Local with external Postgres (and optional Qdrant):**
@@ -100,8 +108,8 @@ KEEP_API_TOKEN='<token>' \
 (Add `--server-ca <path>` if the remote server uses a private CA.)
 
 What the installer does:
-- Installs Rust via `rustup` if missing, and builds `keep` with `local-embeddings` (the first build takes a few minutes — wait for it).
-- For local modes: starts Docker Postgres (+ pgvector or Qdrant) if chosen, writes `~/.keep/env` (mode 600), `~/.keep/start.sh`, and `~/.keep/stop.sh`, and starts `keep serve` on `http://127.0.0.1:7357`.
+- Downloads the latest `keep` release, checks it against the published SHA-256 checksum, and puts it in `~/.local/bin` (or in `~/.cargo/bin` if `keep` is already there). If the checksum is wrong or the program does not run on this computer, it stops and changes nothing.
+- For local modes: starts Docker Postgres (+ pgvector or Qdrant) only if chosen, writes `~/.keep/env` (mode 600), `~/.keep/start.sh`, and `~/.keep/stop.sh`, and starts `keep serve` on `http://127.0.0.1:7357`.
 - For remote mode: writes `~/.keep/env` (mode 600) with `KEEP_SERVER_URL`, `KEEP_API_TOKEN`, and `KEEP_USER`.
 - Configures the `keep` MCP server in each selected harness (Claude Code, Codex, Copilot CLI, OpenCode).
 
@@ -111,7 +119,7 @@ What the installer does automatically:
 - Installs `~/.keep/inspect.sh` so the user can view their memories and knowledge graph anytime.
 
 **Desktop / other MCP apps** (if selected by the user):
-Configure them directly using `KEEP_SERVER_URL` and `KEEP_API_TOKEN` from `~/.keep/env` and the `keep` binary path from `which keep` (see Step 8):
+Configure them directly using `KEEP_SERVER_URL` and `KEEP_API_TOKEN` from `~/.keep/env` and the full path of the `keep` program printed by the installer (see Step 8):
 - **Claude Desktop**: `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) or `~/.config/Claude/claude_desktop_config.json` (Linux) under `mcpServers.keep`.
 - **Cursor**: `~/.cursor/mcp.json` under `mcpServers.keep`.
 - **Windsurf**: `~/.codeium/windsurf/mcp_config.json` under `mcpServers.keep`.
@@ -122,7 +130,9 @@ Verify Keep is responding:
 curl -fsS <server-url>/v1/health
 ```
 
-It must return JSON. (For local installs, also check `<server-url>/v1/health/ready`.)
+It must return JSON. For local installs, also run `keep doctor` (use the full path from the installer's output if `keep` is not found). It checks Keep and each connected app, and says how to fix anything that is wrong.
+
+If the installer says that saved data is missing, do not add `--fresh` on your own: it starts with an empty Keep. Ask the user first whether they have a copy.
 
 ## 5. Discover and import existing harness memories
 
@@ -185,11 +195,11 @@ Use this concise snippet:
        - `~/.keep/inspect.sh --full` — full content of every memory file
        - `~/.keep/inspect.sh --entity "<name>"` — traverse the knowledge graph around an entity
    - **What to do next**: restart each connected AI app so it loads Keep, then ask it *"What do you remember about me from Keep?"* to verify.
-   - **Managing Keep later**: tell them they can ask their AI agent anytime to pause (`~/.keep/stop.sh`), restart (`~/.keep/start.sh`), or uninstall Keep (by pasting `Follow https://keep.tulipfarm.ai/uninstall.md` into their agent, or running `curl -fsSL https://keep.tulipfarm.ai/uninstall.sh | sh`).
+   - **Managing Keep later**: tell them they can ask their AI agent anytime to check Keep (`keep doctor`), save a copy of their memories (`keep backup <file>`), pause it (`~/.keep/stop.sh`), restart it (`~/.keep/start.sh`), upgrade it (run the installer again), or uninstall it (by pasting `Follow https://keep.tulipfarm.ai/uninstall.md` into their agent, or running `curl -fsSL https://keep.tulipfarm.ai/uninstall.sh | sh`).
 
 ## 8. Manual MCP configuration reference
 
-For any app configured manually, use the token from `~/.keep/env` and the `keep` path from `which keep`:
+For any app configured manually, use the token from `~/.keep/env`, and the full path of the `keep` program (`~/.local/bin/keep` or `~/.cargo/bin/keep`) as the command:
 
 - Command: `keep --user <name> mcp --server <server-url>`
 - Environment: `KEEP_API_TOKEN=<token>`, `KEEP_AGENT=<agent-name>` (plus `KEEP_SERVER_CA=<path>` if using a private CA)

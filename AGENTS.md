@@ -34,7 +34,7 @@ sdks/               TypeScript & Python client SDKs
 fixtures/           Synthetic datasets & manifests for offline tests
 manifests/          Templates for real-data benchmark runs
 docs/               memory.md, knowledge.md, server.md, benchmarks/, adr/
-scripts/            check-comments.py, release.sh, remote-profile-test.sh, compose-smoke.sh
+scripts/            check-comments.py, release.sh, remote-profile-test.sh, compose-smoke.sh, install-test.sh
 ```
 
 ## Commands
@@ -60,4 +60,4 @@ KEEP_TEST_QDRANT_URL='http://127.0.0.1:16333' \
 cargo test -p keep-postgres -p keep-qdrant -p keep-ledger -p keep-knowledge -p keep-bench -p keep-server
 ```
 
-For TLS/remote DB testing use `scripts/remote-profile-test.sh` (ports 25433/26333); for full Docker Compose smoke testing use `scripts/compose-smoke.sh`. Release from the repo root via `pnpm release` (server/image), `pnpm release:sdk:rust`, `pnpm release:sdk:ts`, `pnpm release:sdk:python`, or `pnpm release:sdks` (all support `--dry-run` on SDKs) — never tag or edit `CHANGELOG.md` by hand.
+For TLS/remote DB testing use `scripts/remote-profile-test.sh` (ports 25433/26333); for full Docker Compose smoke testing use `scripts/compose-smoke.sh`; for `site/public/install.sh` and `uninstall.sh` use `scripts/install-test.sh target/debug/keep` (temporary home, no service). Pass `--service` or `--bundled-postgres` only on a machine without its own Keep. Release from the repo root via `pnpm release` (server/image), `pnpm release:sdk:rust`, `pnpm release:sdk:ts`, `pnpm release:sdk:python`, or `pnpm release:sdks` (all support `--dry-run` on SDKs) — never tag or edit `CHANGELOG.md` by hand.

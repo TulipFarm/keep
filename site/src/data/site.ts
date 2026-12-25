@@ -19,7 +19,7 @@ export const install = {
   heading: "Install in one step",
   lead: "Paste one sentence into an AI coding assistant, or run the install script. Works on macOS and Linux.",
   agent: { title: "Ask your agent", cmd: setupPrompt, note: "Paste into Claude Code, Codex, Copilot CLI, or OpenCode. It installs Keep and connects your apps." },
-  script: { title: "Or run the script", cmd: "curl -fsSL https://keep.tulipfarm.ai/install.sh | sh", note: "Picks free ports, installs a background service (launchd / systemd), and adds ~/.keep/inspect.sh." },
+  script: { title: "Or run the script", cmd: "curl -fsSL https://keep.tulipfarm.ai/install.sh | sh", note: "Downloads one program and keeps memory in one file. No Docker or Rust on Apple silicon Macs and recent Linux." },
   links: [["Read install.md", "/install.md"], ["View install.sh", "/install.sh"], ["Read uninstall.md", "/uninstall.md"], ["View uninstall.sh", "/uninstall.sh"]] as [string, string][],
   copy: "Copy",
   copied: "Copied",
@@ -193,7 +193,7 @@ export const faq: [string, string][] = [
   ],
   [
     "Can I run Keep myself?",
-    "Yes. Paste the install.md prompt into your coding agent, or run install.sh yourself. Both set up Keep locally or connect to a remote server, pick free ports automatically, and install a background service (launchd / systemd). Remove it anytime with uninstall.md or uninstall.sh.",
+    "Yes. Paste the install.md prompt into your coding agent, or run install.sh yourself. Both set up Keep locally or connect to a remote server, pick a free port automatically, and install a background service (launchd / systemd). On an Apple silicon Mac or a recent Linux you need neither Docker nor Rust. Remove it anytime with uninstall.md or uninstall.sh.",
   ],
   ["Is Keep open source?", "Yes. Keep is MIT-licensed and the code is public on GitHub."],
   [

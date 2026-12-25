@@ -2,7 +2,8 @@ name: Release
 
 # Started from a laptop with scripts/release.sh. Checks that main passed CI, picks the version from the commits,
 # writes CHANGELOG.md and the Cargo version in a release commit, publishes ghcr.io/<owner>/keep from that commit
-# (image.yml), then fast-forwards main to it, tags vX.Y.Z and creates the GitHub release.
+# (image.yml), then fast-forwards main to it, tags vX.Y.Z and creates the GitHub release with the programs that
+# install.sh downloads. The Linux programs are taken out of the image, so both ship the same build.
 
 on:
   workflow_dispatch:
@@ -129,8 +130,73 @@ jobs:
       ref: ${{ needs.prepare.outputs.sha }}
       version: ${{ needs.prepare.outputs.tag }}
 
-  publish:
+  macos:
+    name: keep for macOS
+    needs: prepare
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo build --release --locked -p keep-server --features local-embeddings
+      - run: tar -czf keep-aarch64-apple-darwin.tar.gz -C target/release keep
+      - name: Install it on this machine
+        run: scripts/install-test.sh --service keep-aarch64-apple-darwin.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: keep-aarch64-apple-darwin
+          path: keep-aarch64-apple-darwin.tar.gz
+          if-no-files-found: error
+
+  linux:
+    name: keep for ${{ matrix.platform }}
     needs: [prepare, image]
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            archive: keep-x86_64-unknown-linux-gnu
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            archive: keep-aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Take the program out of the image
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          ARCHIVE: ${{ matrix.archive }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          id=$(docker create --platform "$PLATFORM" "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/keep@${DIGEST}")
+          docker cp "$id:/usr/local/bin/keep" keep
+          docker rm "$id" >/dev/null
+          tar -czf "$ARCHIVE.tar.gz" keep
+      - name: Install it on a clean Ubuntu
+        run: scripts/install-test.sh --container ubuntu:24.04 "${{ matrix.archive }}.tar.gz"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.archive }}
+          path: ${{ matrix.archive }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, image, macos, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -142,6 +208,17 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: git-cliff@2.14.2
+      - uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/programs
+          pattern: keep-*
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd "$RUNNER_TEMP/programs"
+          test "$(find . -name 'keep-*.tar.gz' | wc -l)" = 3
+          sha256sum keep-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
       - name: Push main and the tag
         env:
           BASE: ${{ needs.prepare.outputs.base }}
@@ -166,6 +243,14 @@ jobs:
           sed -i '1{/^## /d}' "$notes"
           cat >> "$notes" <<NOTES
 
+          ### Install or upgrade
+
+          \`\`\`sh
+          curl -fsSL https://keep.tulipfarm.ai/install.sh | sh
+          \`\`\`
+
+          Runs on Macs with Apple silicon, and on Linux with glibc 2.38 or newer, such as Ubuntu 24.04. Other systems build from source.
+
           ### Container image
 
           \`\`\`sh
@@ -174,7 +259,8 @@ jobs:
 
           Platforms \`linux/amd64\` and \`linux/arm64\`, with the on-device embedding model. Digest: \`${DIGEST}\`
           NOTES
-          gh release create "$TAG" --verify-tag --title "Keep ${TAG}" --notes-file "$notes"
+          gh release create "$TAG" --verify-tag --title "Keep ${TAG}" --notes-file "$notes" \
+            "$RUNNER_TEMP"/programs/keep-*.tar.gz "$RUNNER_TEMP/programs/SHA256SUMS"
           {
             echo "Released [${TAG}](https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG})"
             echo
