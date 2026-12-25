@@ -1393,16 +1393,17 @@ impl Ledger for PgLedger {
         let lease_until = now + chrono::Duration::seconds(LEASE_SECONDS);
         let mut jobs: Vec<Job> = c
             .query(
-                "UPDATE knowledge_jobs SET state = 'running', attempts = attempts + 1,
-                        lease = nextval('knowledge_job_lease_seq'), next_attempt_at = $3
-                 WHERE id IN (
+                "WITH next AS MATERIALIZED (
                    SELECT id FROM knowledge_jobs
                    WHERE lane = $5 AND corpus = $1
                      AND state IN ('pending', 'retry_scheduled', 'running')
                      AND next_attempt_at <= $2
                    ORDER BY id LIMIT $4
                    FOR UPDATE SKIP LOCKED)
-                 RETURNING *",
+                 UPDATE knowledge_jobs j SET state = 'running', attempts = j.attempts + 1,
+                        lease = nextval('knowledge_job_lease_seq'), next_attempt_at = $3
+                 FROM next WHERE j.id = next.id
+                 RETURNING j.*",
                 &[&corpus, &now, &lease_until, &(limit as i64), &lane.as_str()],
             )
             .await
@@ -1425,9 +1426,7 @@ impl Ledger for PgLedger {
         let lease_until = now + chrono::Duration::seconds(LEASE_SECONDS);
         let mut jobs: Vec<Job> = c
             .query(
-                "UPDATE knowledge_jobs SET state = 'running', attempts = attempts + 1,
-                        lease = nextval('knowledge_job_lease_seq'), next_attempt_at = $4
-                 WHERE id IN (
+                "WITH next AS MATERIALIZED (
                    SELECT j.id FROM knowledge_jobs j
                    WHERE j.corpus = $1 AND j.state IN ('pending', 'retry_scheduled', 'running')
                      AND j.next_attempt_at <= $3
@@ -1439,7 +1438,10 @@ impl Ledger for PgLedger {
                        SELECT fact_id FROM knowledge_evidence WHERE corpus = $1 AND source_id = $2)
                    ORDER BY j.id LIMIT $5
                    FOR UPDATE OF j SKIP LOCKED)
-                 RETURNING *",
+                 UPDATE knowledge_jobs j SET state = 'running', attempts = j.attempts + 1,
+                        lease = nextval('knowledge_job_lease_seq'), next_attempt_at = $4
+                 FROM next WHERE j.id = next.id
+                 RETURNING j.*",
                 &[&corpus, &source_id, &now, &lease_until, &(limit as i64)],
             )
             .await
@@ -2107,9 +2109,11 @@ impl Ledger for PgLedger {
         let c = self.client().await?;
         let n = c
             .execute(
-                "DELETE FROM knowledge_operations WHERE (corpus, id) IN (
+                "WITH old AS MATERIALIZED (
                    SELECT corpus, id FROM knowledge_operations WHERE updated_at < $1
-                   ORDER BY updated_at LIMIT $2 FOR UPDATE SKIP LOCKED)",
+                   ORDER BY updated_at LIMIT $2 FOR UPDATE SKIP LOCKED)
+                 DELETE FROM knowledge_operations o USING old
+                 WHERE o.corpus = old.corpus AND o.id = old.id",
                 &[&before, &(limit as i64)],
             )
             .await
