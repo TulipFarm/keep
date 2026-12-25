@@ -364,6 +364,7 @@ input schema is in `tools/list`, or `GET /v1/tools` over HTTP.
 | `knowledge_forget_sources` | `POST /v1/knowledge/forget_sources` | Erase 1 to 1,000 `source_ids` in one pass. Returns `forgotten`, a receipt per erased source, and `missing`, the ids the scope does not hold. |
 | `knowledge_status` | `POST /v1/knowledge/status` | Background job counts and enrichment state for the scope only |
 | `knowledge_summarize` | `POST /v1/knowledge/summarize` | A few sentences summarizing one readable `source_id`, some `text`, or `episodes` (at most 200 turns, 200,000 characters), written by the configured model; see [Model-backed extraction](#model-backed-extraction-and-summaries). Needs `read`. |
+| `scope_delete` | `POST /v1/scope/delete` | Erase all Memory and Knowledge of a project, of the personal scope, or of a user with every project. Needs the `admin` permission; see [Erasing a whole scope](#erasing-a-whole-scope). |
 | `knowledge_rebuild_projection` | `POST /v1/knowledge/rebuild_projection` | Re-embed the scope user's whole corpus into the vector index from the records. Needs the `admin` permission. |
 
 `GET /v1/health` (also `/v1/health/live`) reports the version, storage
@@ -376,6 +377,38 @@ results. Neither endpoint needs a token or includes error text.
 `keep healthcheck [--url URL]` exits non-zero unless the ready endpoint
 returns 200; container healthchecks use it. `GET /v1/tools` lists every
 tool with its route and input schema; it needs any valid token.
+
+### Erasing a whole scope
+
+`scope_delete` erases everything Keep holds for one scope, including Memory
+history and trash. This cannot be undone.
+
+```json
+{
+  "scope": { "user": "alex", "project": "billing-api" },
+  "confirm": "user:alex/project:billing-api"
+}
+```
+
+- With a project, only that project is erased. With an empty project, only
+  the user's personal scope is erased. Add `"all_projects": true` to an empty
+  project to erase the user's personal scope and all their projects.
+- `confirm` must repeat the scope: `user:<user>/project:<project>`, or
+  `user:<user>` for the personal scope and for `all_projects`.
+- The call needs `admin`. `all_projects` also needs a token with
+  `projects = ["*"]` and `personal = true`.
+- The response counts what was erased under `memory` (`trees`, `files`,
+  `revisions`) and `knowledge` (`sources`, `episodes`, `chunks`, `facts`,
+  `vectorsDeleted`, `vectorsDeferred`). `trees` counts scopes that held files.
+  Deferred vectors are removed by the background worker once the vector
+  index is back.
+- If the call fails or times out, send it again. It erases what is left, and
+  returns zeros when nothing is.
+- Jobs and curation already running cannot bring erased content back. A
+  write that arrives after the erase is stored as usual, so stop the scope's
+  writers first.
+- An empty record with the scope's name, used idempotency keys and an
+  erasure log without content remain.
 
 ### Sources for a host application
 
@@ -576,7 +609,7 @@ permissions = ["read"]
 ```
 
 - Read-only tools need `read`, the rest `write`, and
-  `knowledge_rebuild_projection` needs `admin`.
+  `knowledge_rebuild_projection` and `scope_delete` need `admin`.
 - A call naming a user, project or tool outside the token's grant fails with
   `permission_denied` before it reaches storage.
 - A scope field left out is filled from the token when its grant allows

@@ -1061,6 +1061,51 @@ impl MemoryService {
         })
     }
 
+    pub async fn tree_ids(&self, prefix: &str) -> Result<Vec<String>> {
+        self.ledger.begin().await?.tree_ids(prefix).await
+    }
+
+    pub async fn forget_tree(&self, tree_id: &str) -> Result<MaintenanceOutcome> {
+        let mut tx = self.ledger.begin().await?;
+        let mut out = MaintenanceOutcome::default();
+        let Some(mut tree) = tx.tree(tree_id).await? else {
+            return Ok(out);
+        };
+        let now = self.now();
+        tree.erasure_generation += 1;
+        tree.tree_revision += 1;
+        for file in tx.files(tree_id, true).await? {
+            let purged_revisions: Vec<String> = tx
+                .revisions(&file.memory_id)
+                .await?
+                .into_iter()
+                .map(|r| r.revision_id)
+                .collect();
+            out.files_purged += 1;
+            out.revisions_purged += purged_revisions.len();
+            self.journal
+                .append(ErasureRecord {
+                    seq: 0,
+                    tree_id: tree_id.to_owned(),
+                    memory_id: Some(file.memory_id.clone()),
+                    selector: "file".to_owned(),
+                    generation: tree.erasure_generation,
+                    purged_revisions,
+                    recorded_at: now,
+                })
+                .await?;
+            tx.purge_file(&file.memory_id).await?;
+            for mut r in tx.receipts_for_file(&file.memory_id).await? {
+                r.digest = None;
+                r.outcome = None;
+                tx.put_receipt(&r).await?;
+            }
+        }
+        tx.put_tree(&tree).await?;
+        tx.commit().await?;
+        Ok(out)
+    }
+
     pub async fn replay_erasure_journal(&self, tree_id: &str) -> Result<MaintenanceOutcome> {
         let records = self.journal.records(tree_id).await?;
         let mut tx = self.ledger.begin().await?;

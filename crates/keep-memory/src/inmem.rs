@@ -74,6 +74,16 @@ impl LedgerTx for InMemoryTx {
         Ok(())
     }
 
+    async fn tree_ids(&mut self, prefix: &str) -> Result<Vec<String>> {
+        Ok(self
+            .work
+            .trees
+            .keys()
+            .filter(|id| id.starts_with(prefix))
+            .cloned()
+            .collect())
+    }
+
     async fn files(&mut self, tree_id: &str, include_trashed: bool) -> Result<Vec<FileRecord>> {
         let mut out: Vec<FileRecord> = self
             .work

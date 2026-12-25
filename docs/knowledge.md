@@ -313,6 +313,11 @@ Earlier releases could leave such facts behind with no evidence, so the first
 start after upgrading erases any it finds in Postgres and queues the removal
 of their vectors.
 
+`forget_partition` erases every source of one partition, or of the whole
+corpus, in batches of 500 through `forget_sources`, then drops jobs whose
+target is gone. It keeps the erasure journal, and calling it again after a
+failure erases what is left. The server's `scope_delete` uses it.
+
 `delete_corpus` removes a whole corpus.
 
 ## Storage profiles

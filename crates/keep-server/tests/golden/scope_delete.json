@@ -1,0 +1,133 @@
+{
+  "again": {
+    "allProjects": false,
+    "knowledge": {
+      "chunks": 0,
+      "episodes": 0,
+      "facts": 0,
+      "sources": 0,
+      "vectorsDeferred": 0,
+      "vectorsDeleted": 0
+    },
+    "memory": {
+      "files": 0,
+      "revisions": 0,
+      "trees": 0
+    },
+    "scope": "user:alex/project:api"
+  },
+  "all_projects": {
+    "allProjects": true,
+    "knowledge": {
+      "chunks": 3,
+      "episodes": 3,
+      "facts": 1,
+      "sources": 3,
+      "vectorsDeferred": 0,
+      "vectorsDeleted": 4
+    },
+    "memory": {
+      "files": 2,
+      "revisions": 3,
+      "trees": 1
+    },
+    "scope": "user:alex"
+  },
+  "before": {
+    "files": {
+      "/topics/notes.md": "- ZephyrALEXAPI note\n"
+    },
+    "hits": [
+      "Fact: Priya works at ZephyrALEX (since unknown; active)",
+      "Fact: Priya works at ZephyrALEXAPI (since unknown; active)",
+      "[undated] : Priya works at ZephyrALEX. Document 0.",
+      "[undated] : Priya works at ZephyrALEX. Document 1.",
+      "[undated] : Priya works at ZephyrALEX. Document 2.",
+      "[undated] : Priya works at ZephyrALEXAPI. Document 0.",
+      "[undated] : Priya works at ZephyrALEXAPI. Document 1.",
+      "[undated] : Priya works at ZephyrALEXAPI. Document 2."
+    ],
+    "jobs": {
+      "enrichment": {
+        "jobs": {
+          "failed": 0,
+          "pending": 0,
+          "retryScheduled": 0,
+          "running": 0,
+          "succeeded": 9
+        },
+        "state": "complete"
+      },
+      "scope": "user:alex/project:api"
+    },
+    "listed": 2,
+    "sources": 6
+  },
+  "project": {
+    "after": {
+      "files": {},
+      "hits": [
+        "Fact: Priya works at ZephyrALEX (since unknown; active)",
+        "[undated] : Priya works at ZephyrALEX. Document 0.",
+        "[undated] : Priya works at ZephyrALEX. Document 1.",
+        "[undated] : Priya works at ZephyrALEX. Document 2."
+      ],
+      "jobs": {
+        "enrichment": {
+          "jobs": {
+            "failed": 0,
+            "pending": 0,
+            "retryScheduled": 0,
+            "running": 0,
+            "succeeded": 0
+          },
+          "state": "complete"
+        },
+        "scope": "user:alex/project:api"
+      },
+      "listed": 0,
+      "sources": 3
+    },
+    "deleted": {
+      "allProjects": false,
+      "knowledge": {
+        "chunks": 3,
+        "episodes": 3,
+        "facts": 1,
+        "sources": 3,
+        "vectorsDeferred": 0,
+        "vectorsDeleted": 4
+      },
+      "memory": {
+        "files": 2,
+        "revisions": 3,
+        "trees": 1
+      },
+      "scope": "user:alex/project:api"
+    }
+  },
+  "reused": {
+    "files": {
+      "/topics/notes.md": "- a new start\n"
+    },
+    "hits": [
+      "Fact: Priya works at Zephyr (since unknown; active)",
+      "[undated] : Priya works at Zephyr again."
+    ],
+    "jobs": {
+      "enrichment": {
+        "jobs": {
+          "failed": 0,
+          "pending": 0,
+          "retryScheduled": 0,
+          "running": 0,
+          "succeeded": 3
+        },
+        "state": "complete"
+      },
+      "scope": "user:alex/project:api"
+    },
+    "listed": 1,
+    "sources": 1
+  }
+}

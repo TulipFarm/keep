@@ -438,6 +438,7 @@ impl KeepService {
             "knowledge_summarize" => self.knowledge_summarize(parse(args)?).await,
             "knowledge_forget_source" => self.knowledge_forget_source(parse(args)?).await,
             "knowledge_forget_sources" => self.knowledge_forget_sources(parse(args)?).await,
+            "scope_delete" => self.scope_delete(parse(args)?).await,
             _ => Err(unknown_tool(tool)),
         }
     }
@@ -952,6 +953,26 @@ impl KeepService {
     }
 
     async fn reconcile_learned_facts(&self, scope: &Scope) -> Result<usize, ApiError> {
+        const MAX_ERASE_RESTARTS: usize = 8;
+        let tree = self.tree(scope).await?;
+        for _ in 0..MAX_ERASE_RESTARTS {
+            let generation = self.memory.tree(&tree).await?.erasure_generation;
+            if let Some(n) = self.curate_facts(scope, &tree, generation).await? {
+                return Ok(n);
+            }
+        }
+        Err(ApiError::new(
+            ErrorCode::Conflict,
+            "memory was erased repeatedly while facts were curated",
+        ))
+    }
+
+    async fn curate_facts(
+        &self,
+        scope: &Scope,
+        tree: &str,
+        generation: u64,
+    ) -> Result<Option<usize>, ApiError> {
         const LEARNED_PATH: &str = "/you/learned.md";
         const LEARNED_MAX_BYTES: usize = 7_500;
         const MAX_CAS_RETRIES: usize = 4;
@@ -1044,11 +1065,15 @@ impl KeepService {
             out
         };
 
-        let tree = self.tree(scope).await?;
         let mut ctx = self.ctx(scope, None);
         ctx.actor.harness = Some("keep-auto-curate".into());
         for attempt in 0..MAX_CAS_RETRIES {
-            let res = match self.memory.view_by_path(&tree, LEARNED_PATH).await {
+            let learned = self.memory.view_by_path(tree, LEARNED_PATH).await;
+            let now = self.memory.tree(tree).await?;
+            if now.erasure_generation != generation {
+                return Ok(None);
+            }
+            let res = match learned {
                 Ok(view) => {
                     let existing_text = view.text();
                     let mut manual = String::new();
@@ -1063,7 +1088,7 @@ impl KeepService {
                     }
                     let updated = render_learned(&manual, &active_lines);
                     if updated == existing_text {
-                        return Ok(0);
+                        return Ok(Some(0));
                     }
                     let added = active_lines
                         .iter()
@@ -1073,7 +1098,7 @@ impl KeepService {
                     self.memory
                         .edit(
                             &ctx,
-                            &tree,
+                            tree,
                             &view.file.memory_id,
                             &head,
                             &Edit::Write { text: updated },
@@ -1083,21 +1108,19 @@ impl KeepService {
                 }
                 Err(MemoryError::NotFound { .. }) => {
                     if active_lines.is_empty() {
-                        return Ok(0);
+                        return Ok(Some(0));
                     }
                     let text = render_learned("", &active_lines);
                     let count = active_lines.len();
-                    let create = CreateFile::new(LEARNED_PATH, text)
+                    let mut create = CreateFile::new(LEARNED_PATH, text)
                         .describe("Durable facts auto-curated from Knowledge ingests (reviewable)");
-                    self.memory
-                        .create(&ctx, &tree, &create)
-                        .await
-                        .map(|_| count)
+                    create.expected_tree_revision = Some(now.tree_revision);
+                    self.memory.create(&ctx, tree, &create).await.map(|_| count)
                 }
                 Err(e) => Err(e),
             };
             match res {
-                Ok(count) => return Ok(count),
+                Ok(count) => return Ok(Some(count)),
                 Err(
                     MemoryError::VersionConflict { .. }
                     | MemoryError::TreeConflict { .. }
@@ -1108,7 +1131,7 @@ impl KeepService {
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok(0)
+        Ok(Some(0))
     }
 
     pub async fn knowledge_status(&self, req: KnowledgeStatusReq) -> Result<Value, ApiError> {
@@ -1422,6 +1445,50 @@ impl KeepService {
         let mut out = to_value(&n);
         out["scope"] = json!(scope.label());
         Ok(out)
+    }
+
+    pub async fn scope_delete(&self, req: ScopeDeleteReq) -> Result<Value, ApiError> {
+        let scope = self.scope(req.scope.as_ref())?;
+        if req.all_projects && scope.project.is_some() {
+            return Err(ApiError::invalid(
+                "all_projects needs an empty scope.project",
+            ));
+        }
+        let label = scope.label();
+        if req.confirm != label {
+            return Err(ApiError::invalid(format!(
+                "confirm must be exactly `{label}`"
+            )));
+        }
+        let partition = (!req.all_projects).then(|| scope.partition());
+        let knowledge = self
+            .knowledge
+            .forget_partition(&scope.corpus(), partition.as_deref())
+            .await?;
+        let mut trees = vec![scope.memory_tree()];
+        if req.all_projects {
+            trees.extend(self.memory.tree_ids(&scope.project_trees()).await?);
+        }
+        let (mut erased, mut files, mut revisions) = (0, 0, 0);
+        for tree in &trees {
+            let out = self.memory.forget_tree(tree).await?;
+            erased += usize::from(out.files_purged > 0);
+            files += out.files_purged;
+            revisions += out.revisions_purged;
+        }
+        Ok(json!({
+            "scope": label,
+            "allProjects": req.all_projects,
+            "memory": { "trees": erased, "files": files, "revisions": revisions },
+            "knowledge": {
+                "sources": knowledge.sources,
+                "episodes": knowledge.episodes,
+                "chunks": knowledge.chunks,
+                "facts": knowledge.facts_deleted,
+                "vectorsDeleted": knowledge.vectors_deleted,
+                "vectorsDeferred": knowledge.vectors_deferred,
+            },
+        }))
     }
 
     pub async fn knowledge_rebuild_projection(

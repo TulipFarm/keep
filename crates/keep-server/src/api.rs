@@ -481,6 +481,25 @@ pub struct KnowledgeRebuildProjectionReq {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct ScopeDeleteReq {
+    #[schemars(
+        description = "The scope to erase. With `project`, only that project. Without it, only the user's personal scope unless `all_projects` is true."
+    )]
+    #[serde(default)]
+    pub scope: Option<ScopeArg>,
+    #[schemars(
+        description = "Erase the user's personal scope and every project of that user. `scope.project` must be empty."
+    )]
+    #[serde(default)]
+    pub all_projects: bool,
+    #[schemars(
+        description = "The scope written out, as a check: `user:<user>/project:<project>`, or `user:<user>` for the personal scope and for `all_projects`."
+    )]
+    pub confirm: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct MemoryExportReq {
     #[serde(default)]
     pub scope: Option<ScopeArg>,
@@ -732,6 +751,15 @@ pub const TOOLS: &[ToolSpec] = &[
         "Background enrichment for this scope: `complete`, `pending` (extraction or \
          indexing still queued) or `failed` (some gave up; the text stays searchable), \
          with job counts. Counts only, no content."
+    ),
+    tool!(
+        "scope_delete",
+        ScopeDeleteReq,
+        false,
+        true,
+        "Permanently erase all Memory and Knowledge of one project, of the user's personal \
+         scope, or of the user with every project (`all_projects`). `confirm` must repeat \
+         the scope. Returns counts. This cannot be undone."
     ),
     tool!(
         "knowledge_rebuild_projection",

@@ -55,6 +55,10 @@ impl Scope {
         }
     }
 
+    pub fn project_trees(&self) -> String {
+        format!("user/{}/project/", self.user)
+    }
+
     pub fn memory_scope(&self) -> String {
         match &self.project {
             Some(p) => format!("user:{}/project:{p}", self.user),

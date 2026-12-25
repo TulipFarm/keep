@@ -121,6 +121,8 @@ async fn suite(label: &str, env: &Env) {
     forget(env).await;
     eprintln!("[{label}] forget many");
     forget_many(env).await;
+    eprintln!("[{label}] forget partition");
+    forget_partition(env).await;
     eprintln!("[{label}] evidence budget");
     evidence_budget(env).await;
     eprintln!("[{label}] traverse");
@@ -1239,6 +1241,85 @@ async fn forget_many(env: &Env) {
                 .len();
         }
         assert_eq!(found, points.len(), "{c}");
+        k.delete_corpus(c).await.unwrap();
+    }
+}
+
+async fn forget_partition(env: &Env) {
+    let k = &env.k;
+    env.clock.set(day(2024, 5, 1));
+    let c = "forget-partition";
+    let neighbour = "forget-partition2";
+    forget_many_corpus(k, c).await;
+    forget_many_corpus(k, neighbour).await;
+    let ledger = k.ledger();
+    let failed = NewJob {
+        kind: JobKind::Project,
+        target: "gone".into(),
+    };
+    let unproject = NewJob {
+        kind: JobKind::Unproject,
+        target: format!("{}\u{1f}gone", namespace(c, "team")),
+    };
+    ledger
+        .enqueue(c, &[failed, unproject], day(2024, 5, 1))
+        .await
+        .unwrap();
+    let kept_before = ledger.source(c, "ops").await.unwrap();
+    let neighbours_before = ledger.jobs(neighbour).await.unwrap().len();
+    assert_eq!(
+        ledger.partition_sources(c, Some("team"), 3).await.unwrap(),
+        ["a", "b", "c"]
+    );
+    assert_eq!(
+        ledger.partition_sources(c, None, 10).await.unwrap().len(),
+        5
+    );
+
+    let out = k.forget_partition(c, Some("team")).await.unwrap();
+    assert_eq!((out.sources, out.episodes), (4, 6));
+    assert!(out.facts_deleted > 0);
+    assert_eq!(out.vectors_deferred, 0);
+    assert_eq!(
+        ledger.partition_sources(c, None, 10).await.unwrap(),
+        ["ops"]
+    );
+    assert_eq!(ledger.source(c, "ops").await.unwrap(), kept_before);
+    let jobs = ledger.jobs(c).await.unwrap();
+    assert!(jobs.iter().any(|j| j.kind == JobKind::Unproject));
+    let points = ledger.point_ids(c).await.unwrap();
+    let episodes: Vec<String> = ledger
+        .source_episodes(c, "ops")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    for job in jobs.iter().filter(|j| j.kind != JobKind::Unproject) {
+        assert!(
+            points.contains(&job.target) || episodes.contains(&job.target),
+            "{job:?}"
+        );
+    }
+
+    let again = k.forget_partition(c, Some("team")).await.unwrap();
+    assert_eq!((again.sources, again.chunks), (0, 0));
+    let rest = k.forget_partition(c, None).await.unwrap();
+    assert_eq!(rest.sources, 1);
+    assert!(ledger.point_ids(c).await.unwrap().is_empty());
+    assert_eq!(
+        ledger
+            .partition_sources(neighbour, None, 10)
+            .await
+            .unwrap()
+            .len(),
+        5
+    );
+    assert_eq!(
+        ledger.jobs(neighbour).await.unwrap().len(),
+        neighbours_before
+    );
+    for c in [c, neighbour] {
         k.delete_corpus(c).await.unwrap();
     }
 }

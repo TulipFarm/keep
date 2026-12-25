@@ -9,7 +9,7 @@ use crate::api::ToolSpec;
 use crate::error::{ApiError, ErrorCode};
 use crate::scope::{Scope, ScopeArg};
 
-pub const ADMIN_TOOLS: &[&str] = &["knowledge_rebuild_projection"];
+pub const ADMIN_TOOLS: &[&str] = &["knowledge_rebuild_projection", "scope_delete"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -174,6 +174,15 @@ impl Principal {
                 "this token may not use scope {}",
                 scope.label()
             )));
+        }
+        let every_project = !matches!(
+            obj.get("all_projects"),
+            None | Some(Value::Null | Value::Bool(false))
+        );
+        if every_project && !(grant.projects == Ids::Any && grant.personal) {
+            return Err(denied(
+                "all_projects needs a token for every project and the personal scope".into(),
+            ));
         }
         obj.insert(
             "scope".into(),

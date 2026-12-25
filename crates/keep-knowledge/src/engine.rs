@@ -310,12 +310,25 @@ pub const BACKGROUND_JOB_BATCH: usize = 16;
 
 pub const PROJECT_GROUP: usize = 8;
 
+pub const FORGET_SOURCE_BATCH: usize = 500;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForgetReport {
     pub episodes: i64,
     pub chunks: i64,
     pub facts_deleted: i64,
     pub facts_kept: i64,
+    pub vectors_deleted: usize,
+
+    pub vectors_deferred: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartitionReport {
+    pub sources: usize,
+    pub episodes: i64,
+    pub chunks: i64,
+    pub facts_deleted: i64,
     pub vectors_deleted: usize,
 
     pub vectors_deferred: usize,
@@ -2752,6 +2765,33 @@ impl Knowledge {
                 (id, report)
             })
             .collect())
+    }
+
+    pub async fn forget_partition(
+        &self,
+        corpus: &str,
+        partition: Option<&str>,
+    ) -> Result<PartitionReport> {
+        let mut out = PartitionReport::default();
+        loop {
+            let ids = self
+                .ledger
+                .partition_sources(corpus, partition, FORGET_SOURCE_BATCH)
+                .await?;
+            if ids.is_empty() {
+                break;
+            }
+            for (_, r) in self.forget_sources(corpus, partition, &ids).await? {
+                out.sources += 1;
+                out.episodes += r.episodes;
+                out.chunks += r.chunks;
+                out.facts_deleted += r.facts_deleted;
+                out.vectors_deleted += r.vectors_deleted;
+                out.vectors_deferred += r.vectors_deferred;
+            }
+        }
+        self.ledger.drop_orphan_jobs(corpus).await?;
+        Ok(out)
     }
 
     pub async fn delete_corpus(&self, corpus: &str) -> Result<()> {

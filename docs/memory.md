@@ -117,6 +117,10 @@ no content: only which files and entries were affected, when, and by whom.
 After restoring a database backup, replaying the journal applies those
 erasures again.
 
+To erase every file of a scope at once, together with its Knowledge, use
+`scope_delete`; see
+[Erasing a whole scope](server.md#erasing-a-whole-scope).
+
 ## Limits
 
 Limits keep Memory small enough to read in full and fast to assemble:
