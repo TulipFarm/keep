@@ -22,7 +22,7 @@ use crate::tls::TlsListener;
 
 pub const DEFAULT_MAX_BODY_BYTES: usize = 1 << 20;
 
-const SEARCH_MAX_BODY_BYTES: usize = 4 << 20;
+const LARGE_MAX_BODY_BYTES: usize = 4 << 20;
 
 struct AppState {
     service: Arc<KeepService>,
@@ -34,17 +34,17 @@ pub fn router(service: Arc<KeepService>, auth: impl Into<Auth>, max_body_bytes: 
         service,
         auth: auth.into(),
     });
+    let large = DefaultBodyLimit::max(max_body_bytes.max(LARGE_MAX_BODY_BYTES));
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/health/live", get(health))
         .route("/v1/health/ready", get(ready))
         .route("/v1/tools", get(tools))
         .route("/v1/{area}/{op}", post(call))
+        .route("/v1/knowledge/search", post(search).layer(large))
         .route(
-            "/v1/knowledge/search",
-            post(search).layer(DefaultBodyLimit::max(
-                max_body_bytes.max(SEARCH_MAX_BODY_BYTES),
-            )),
+            "/v1/knowledge/ingest_batch",
+            post(ingest_batch).layer(large),
         )
         .fallback(fallback)
         .layer(DefaultBodyLimit::max(max_body_bytes))
@@ -230,6 +230,14 @@ async fn search(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<axum::Json<Value>, ErrorResponse> {
     run(state, "knowledge", "search", headers, body).await
+}
+
+async fn ingest_batch(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<axum::Json<Value>, ErrorResponse> {
+    run(state, "knowledge", "ingest_batch", headers, body).await
 }
 
 async fn run(

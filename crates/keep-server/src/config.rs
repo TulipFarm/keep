@@ -279,6 +279,16 @@ pub struct ServiceArgs {
     )]
     pub failed_job_retention_days: u32,
     #[arg(
+        help = "Days a bulk import's per-document results are kept after its last change. 0 keeps them forever."
+    )]
+    #[arg(
+        long,
+        env = "KEEP_OPERATION_RETENTION_DAYS",
+        default_value_t = 30,
+        global = true
+    )]
+    pub operation_retention_days: u32,
+    #[arg(
         help = "Model sessions embedding at once with `--embedder local`. Sessions times threads is the most cores embedding uses. Defaults to fit half the available cores."
     )]
     #[arg(long, env = "KEEP_ONNX_SESSIONS", global = true, value_parser = clap::value_parser!(u32).range(1..))]
@@ -365,6 +375,7 @@ impl ServiceArgs {
         JobRetention {
             succeeded: days(self.succeeded_job_retention_days),
             failed: days(self.failed_job_retention_days),
+            operations: days(self.operation_retention_days),
         }
     }
 
@@ -570,6 +581,7 @@ mod tests {
             JobRetention {
                 succeeded: None,
                 failed: Some(chrono::Duration::days(2)),
+                operations: Some(chrono::Duration::days(30)),
             }
         );
     }

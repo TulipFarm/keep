@@ -215,6 +215,7 @@ impl From<KnowledgeError> for ApiError {
         let (code, reason) = match &e {
             K::NotFound => (ErrorCode::NotFound, "NOT_FOUND"),
             K::Conflict(_) => (ErrorCode::Conflict, "CONFLICT"),
+            K::OperationClosed => (ErrorCode::Conflict, "OPERATION_CLOSED"),
             K::BudgetExhausted => (ErrorCode::BudgetExceeded, "BUDGET_EXHAUSTED"),
             K::Invalid(_) => (ErrorCode::Invalid, "INVALID"),
             K::Storage(_) => (ErrorCode::Unavailable, "STORAGE"),

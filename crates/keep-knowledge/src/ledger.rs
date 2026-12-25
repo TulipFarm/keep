@@ -7,6 +7,7 @@ use crate::model::{
     Chunk, Entity, Episode, ErasureEntry, Evidence, Fact, FactVersion, Job, JobCounts, JobQueue,
     JobState, Lane, NewJob, Source, Time,
 };
+use crate::operation::{DocumentResult, OperationPage, OperationRef, PageRequest, Recorded};
 
 #[derive(Debug, thiserror::Error)]
 pub enum KnowledgeError {
@@ -14,6 +15,8 @@ pub enum KnowledgeError {
     NotFound,
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("this operation is closed; start a new one for more documents")]
+    OperationClosed,
     #[error("evidence allowance exhausted")]
     BudgetExhausted,
     #[error("invalid request: {0}")]
@@ -36,6 +39,7 @@ pub struct IngestBatch {
     pub now: Time,
     pub replace: bool,
     pub lane: Lane,
+    pub operation: Option<OperationRef>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +55,8 @@ pub struct IngestReport {
     pub episodes_removed: usize,
     #[serde(skip)]
     pub purged: Option<PurgeReport>,
+    #[serde(skip)]
+    pub document: Option<DocumentResult>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -352,6 +358,38 @@ pub trait Ledger: Send + Sync {
         source_ids: &[String],
         now: Time,
     ) -> Result<Vec<(String, PurgeReport)>>;
+
+    async fn open_operation(
+        &self,
+        corpus: &str,
+        partition: &str,
+        id: &str,
+        create: bool,
+        now: Time,
+    ) -> Result<Option<bool>>;
+    async fn recorded_documents(
+        &self,
+        corpus: &str,
+        operation: &str,
+        source_ids: &[String],
+    ) -> Result<Vec<Recorded>>;
+    async fn record_document(
+        &self,
+        corpus: &str,
+        operation: &OperationRef,
+        result: &DocumentResult,
+    ) -> Result<()>;
+    async fn close_operation(&self, corpus: &str, id: &str, now: Time) -> Result<()>;
+    async fn operation_page(
+        &self,
+        corpus: &str,
+        partition: &str,
+        id: &str,
+        page: PageRequest,
+    ) -> Result<Option<OperationPage>>;
+    async fn drop_operations(&self, corpus: &str, partition: Option<&str>) -> Result<()>;
+    async fn prune_operations(&self, before: Time, limit: usize) -> Result<usize>;
+
     async fn erasure_journal(&self) -> Result<Vec<ErasureEntry>>;
     async fn delete_corpus(&self, corpus: &str) -> Result<Vec<String>>;
 }
