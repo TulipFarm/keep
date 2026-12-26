@@ -69,9 +69,9 @@ pub struct InitArgs {
 
 #[derive(Debug, Args)]
 pub struct FetchModelArgs {
-    #[arg(help = "The model cache to fill.")]
+    #[arg(help = "The model cache to fill. Defaults to the one the server uses.")]
     #[arg(long, env = "KEEP_MODEL_CACHE")]
-    pub dir: PathBuf,
+    pub dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

@@ -31,6 +31,15 @@ jobs:
       - name: Clippy with the local embedding model
         run: cargo clippy -p keep-server --all-targets --locked --features local-embeddings -- -D warnings
       - run: cargo test --workspace --locked
+      - name: Install, upgrade and uninstall
+        run: |
+          cargo build --locked -p keep-server
+          if [ "$RUNNER_OS" = Linux ]; then
+            scripts/install-test.sh --container ubuntu:24.04 target/debug/keep
+            scripts/install-test.sh --service --bundled-postgres target/debug/keep
+          else
+            scripts/install-test.sh --service target/debug/keep
+          fi
       - name: Offline dry run on fixtures
         run: |
           cargo run --locked -p keep-bench -- validate-manifest fixtures/manifests/longmemeval-mock.toml

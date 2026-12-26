@@ -150,7 +150,11 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::FetchModel(args) => {
-            let dir = keep_server::embedder::fetch_local(&args.dir).await?;
+            let cache = match args.dir {
+                Some(dir) => dir,
+                None => cli.service.model_cache()?,
+            };
+            let dir = keep_server::embedder::fetch_local(&cache).await?;
             eprintln!("keep: the local embedding model is in {}", dir.display());
             Ok(())
         }

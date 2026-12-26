@@ -11,7 +11,7 @@ Do the steps below in order.
 
 Run quiet read-only checks first so you only ask about things that actually exist:
 
-- **Keep installation**: check `~/.keep`, `~/Library/LaunchAgents/ai.tulipfarm.keep.plist` (macOS), `~/.config/systemd/user/keep.service` (Linux), `command -v keep` / `~/.cargo/bin/keep`, and `docker ps -a --filter name=keep-db` (if Docker is installed).
+- **Keep installation**: check `~/.keep`, `~/Library/LaunchAgents/ai.tulipfarm.keep.plist` (macOS), `~/.config/systemd/user/keep.service` (Linux), `~/.local/bin/keep`, `~/.cargo/bin/keep`, and `docker ps -a --filter name=keep-db` (if Docker is installed).
 - **Connected apps**: check for a `"keep"` entry in:
   - Claude Code (`claude mcp list` or `~/.claude.json`)
   - Claude Desktop (`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, `~/.config/Claude/claude_desktop_config.json` on Linux)
@@ -58,7 +58,7 @@ Run the official uninstall script silently behind the scenes:
   curl -fsSL https://keep.tulipfarm.ai/uninstall.sh | sh -s -- --yes --purge
   ```
 
-`uninstall.sh` stops and removes the background service (`launchd` / `systemd`), disconnects Claude Code, Codex, Copilot CLI, and OpenCode, stops the local database container (keeping volumes unless `--purge`), and removes `~/.keep` and `~/.cargo/bin/keep`.
+`uninstall.sh` stops and removes the background service (`launchd` / `systemd`), disconnects Claude Code, Codex, Copilot CLI, and OpenCode, stops the local database container, and removes the `keep` program and its settings in `~/.keep`. Without `--purge` the saved memories stay: in `~/.keep/keep.db`, or in the Docker database volume. Installing Keep again finds them.
 
 ## 5. Disconnect desktop apps & clean up instruction notes
 

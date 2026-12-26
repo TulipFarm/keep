@@ -17,6 +17,33 @@ and returns the same errors as local mode.
 
 ## Install and run
 
+The [installer](https://keep.tulipfarm.ai/install.sh) downloads a ready-made
+program and runs Keep in the background:
+
+```sh
+curl -fsSL https://keep.tulipfarm.ai/install.sh | sh
+```
+
+Run it again to upgrade. It keeps your saved memory, storage, port, token and
+any other line in `~/.keep/env`. Useful flags, after `| sh -s --`:
+
+| Flag | Effect |
+| --- | --- |
+| `--version 0.4.0` | Install this release instead of the latest |
+| `--source` | Build from source, which needs Rust and git |
+| `--db sqlite\|vector\|qdrant\|external\|memory` | Where to keep memory; `sqlite` for a new install |
+| `--switch-storage` | Allow `--db` to change an existing install. Memory is not moved |
+| `--fresh` | Start empty when the saved data is missing |
+| `--no-service` | Don't start Keep when you log in |
+| `--dry-run` | Show what would be done |
+
+The program must match the SHA-256 in the release's `SHA256SUMS`, and must run
+on your computer, before it replaces the old one. There are programs for macOS
+14 or newer on Apple silicon, and for Linux on x64 and arm64 with glibc 2.38
+or newer. On other systems the installer builds from source.
+
+From a checkout:
+
 ```sh
 cargo install --path crates/keep-server     # installs the `keep` binary
 keep --project billing-api mcp              # MCP over stdio, in-memory storage
@@ -324,7 +351,8 @@ the vector side:
   and is then the default. The model files, pinned by revision and SHA-256,
   are downloaded once on first start to `KEEP_MODEL_CACHE` (default
   `<data-dir>/models`); after that no network access is needed.
-  `keep fetch-model --dir DIR` downloads and verifies them ahead of time;
+  `keep fetch-model` downloads and verifies them ahead of time, into
+  another folder with `--dir DIR`. The installer runs it;
   the container image runs it at build time, so the image never downloads
   the model. Asking for `local` in a build without the feature fails at
   start-up.
