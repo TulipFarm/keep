@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -224,6 +226,20 @@ impl MemoryReadRequest {
 pub struct MemoryEntry {
     pub entry_id: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub expired: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
 #[non_exhaustive]
@@ -541,6 +557,261 @@ pub struct MemoryExport {
     pub manifest: Value,
 }
 
+#[non_exhaustive]
+#[derive(Debug, Clone, Serialize)]
+pub struct MemoryEntryAddRequest {
+    #[serde(skip)]
+    pub target: MemoryTarget,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_newest: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+
+impl MemoryEntryAddRequest {
+    pub fn new(target: MemoryTarget, text: impl Into<String>) -> Self {
+        Self {
+            target,
+            text: text.into(),
+            kind: None,
+            fields: BTreeMap::new(),
+            sources: Vec::new(),
+            expires_at: None,
+            keep_newest: None,
+            description: None,
+            idempotency_key: None,
+        }
+    }
+
+    pub fn field(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.fields.insert(name.into(), value.into());
+        self
+    }
+
+    pub fn source(mut self, source: impl Into<String>) -> Self {
+        self.sources.push(source.into());
+        self
+    }
+
+    pub fn kind(mut self, kind: impl Into<String>) -> Self {
+        self.kind = Some(kind.into());
+        self
+    }
+
+    pub fn expires_at(mut self, expires_at: impl Into<String>) -> Self {
+        self.expires_at = Some(expires_at.into());
+        self
+    }
+
+    pub fn keep_newest(mut self, keep_newest: usize) -> Self {
+        self.keep_newest = Some(keep_newest);
+        self
+    }
+
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    pub fn idempotency_key(mut self, idempotency_key: impl Into<String>) -> Self {
+        self.idempotency_key = Some(idempotency_key.into());
+        self
+    }
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Serialize)]
+pub struct MemoryEntryListRequest {
+    #[serde(skip)]
+    pub target: MemoryTarget,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    pub include_expired: bool,
+}
+
+impl MemoryEntryListRequest {
+    pub fn new(target: MemoryTarget) -> Self {
+        Self {
+            target,
+            kind: None,
+            include_expired: false,
+        }
+    }
+
+    pub fn kind(mut self, kind: impl Into<String>) -> Self {
+        self.kind = Some(kind.into());
+        self
+    }
+
+    pub fn include_expired(mut self, include_expired: bool) -> Self {
+        self.include_expired = include_expired;
+        self
+    }
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Serialize)]
+pub struct MemoryEntryUpdateRequest {
+    #[serde(skip)]
+    pub target: MemoryTarget,
+    pub entry_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fields: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_revision_id: Option<String>,
+}
+
+impl MemoryEntryUpdateRequest {
+    pub fn new(target: MemoryTarget, entry_id: impl Into<String>) -> Self {
+        Self {
+            target,
+            entry_id: entry_id.into(),
+            text: None,
+            kind: None,
+            fields: None,
+            sources: None,
+            expires_at: None,
+            expected_revision_id: None,
+        }
+    }
+
+    pub fn fields(
+        mut self,
+        fields: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+    ) -> Self {
+        self.fields = Some(
+            fields
+                .into_iter()
+                .map(|(name, value)| (name.into(), value.into()))
+                .collect(),
+        );
+        self
+    }
+
+    pub fn sources(mut self, sources: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.sources = Some(sources.into_iter().map(Into::into).collect());
+        self
+    }
+
+    pub fn clear_kind(self) -> Self {
+        self.kind("")
+    }
+
+    pub fn clear_expiry(self) -> Self {
+        self.expires_at("")
+    }
+
+    pub fn text(mut self, text: impl Into<String>) -> Self {
+        self.text = Some(text.into());
+        self
+    }
+
+    pub fn kind(mut self, kind: impl Into<String>) -> Self {
+        self.kind = Some(kind.into());
+        self
+    }
+
+    pub fn expires_at(mut self, expires_at: impl Into<String>) -> Self {
+        self.expires_at = Some(expires_at.into());
+        self
+    }
+
+    pub fn expected_revision_id(mut self, expected_revision_id: impl Into<String>) -> Self {
+        self.expected_revision_id = Some(expected_revision_id.into());
+        self
+    }
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Serialize)]
+pub struct MemoryEntryRemoveRequest {
+    #[serde(skip)]
+    pub target: MemoryTarget,
+    pub entry_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_revision_id: Option<String>,
+}
+
+impl MemoryEntryRemoveRequest {
+    pub fn new(
+        target: MemoryTarget,
+        entry_ids: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        Self {
+            target,
+            entry_ids: entry_ids.into_iter().map(Into::into).collect(),
+            expected_revision_id: None,
+        }
+    }
+
+    pub fn expected_revision_id(mut self, expected_revision_id: impl Into<String>) -> Self {
+        self.expected_revision_id = Some(expected_revision_id.into());
+        self
+    }
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryWriteOutcome {
+    pub memory_id: String,
+    pub head: Head,
+    pub seq: i64,
+    pub changed: bool,
+    pub replayed: bool,
+    pub revision_id: String,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub entry: Option<MemoryEntry>,
+    #[serde(default)]
+    pub created: bool,
+    #[serde(default)]
+    pub merged: bool,
+    #[serde(default)]
+    pub dropped_sources: usize,
+    #[serde(default)]
+    pub trimmed: Vec<String>,
+    #[serde(default)]
+    pub expired: Vec<String>,
+    #[serde(default)]
+    pub removed: Vec<String>,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryEntries {
+    pub scope: String,
+    pub memory_id: String,
+    pub path: String,
+    pub revision_id: String,
+    pub entries: Vec<MemoryEntry>,
+    #[serde(default)]
+    pub expired: usize,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct MemoryClient<'a> {
     client: &'a KeepClient,
@@ -743,6 +1014,45 @@ impl<'a> MemoryClient<'a> {
             .post_json("/v1/memory/forget", Value::Object(body))
             .await?;
         Ok(resp.receipt)
+    }
+
+    fn entry_body(&self, target: &MemoryTarget, req: &impl Serialize) -> Value {
+        let mut body = json!(req);
+        if let Some(fields) = body.as_object_mut() {
+            fields.extend(self.base_body());
+            target.apply(fields);
+        }
+        body
+    }
+
+    pub async fn add_entry(&self, req: MemoryEntryAddRequest) -> Result<EntryWriteOutcome> {
+        self.client
+            .post_json("/v1/memory/entry_add", self.entry_body(&req.target, &req))
+            .await
+    }
+
+    pub async fn list_entries(&self, req: MemoryEntryListRequest) -> Result<MemoryEntries> {
+        self.client
+            .post_json("/v1/memory/entry_list", self.entry_body(&req.target, &req))
+            .await
+    }
+
+    pub async fn update_entry(&self, req: MemoryEntryUpdateRequest) -> Result<EntryWriteOutcome> {
+        self.client
+            .post_json(
+                "/v1/memory/entry_update",
+                self.entry_body(&req.target, &req),
+            )
+            .await
+    }
+
+    pub async fn remove_entries(&self, req: MemoryEntryRemoveRequest) -> Result<EntryWriteOutcome> {
+        self.client
+            .post_json(
+                "/v1/memory/entry_remove",
+                self.entry_body(&req.target, &req),
+            )
+            .await
     }
 
     pub async fn export(&self, req: MemoryExportRequest) -> Result<MemoryExport> {

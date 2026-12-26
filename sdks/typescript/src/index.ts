@@ -7,5 +7,10 @@ export type {
   KnownErrorCode,
   UnavailableReason,
 } from "./errors.ts";
-export { FORGET_SOURCES_LIMIT, SOURCE_ALLOWLIST_LIMIT } from "./types.ts";
+export {
+  FORGET_SOURCES_LIMIT,
+  INGEST_BATCH_LIMIT,
+  SEARCH_SOURCE_LIMIT,
+  SOURCE_ALLOWLIST_LIMIT,
+} from "./types.ts";
 export type * from "./types.ts";

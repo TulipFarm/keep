@@ -2,11 +2,16 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use keep_rs::{
-    Episode, ErrorCode, InstructionFilesPolicy, KeepClient, KeepConfig, KnowledgeCiteRequest,
-    KnowledgeFetchRequest, KnowledgeIndexRequest, KnowledgeIngestRequest, KnowledgeSearchRequest,
-    MemoryContextRequest, MemoryDeleteRequest, MemoryEdit, MemoryExportRequest,
-    MemoryForgetRequest, MemoryListRequest, MemoryReadRequest, MemoryTarget, MemoryUndoRequest,
-    MemoryUpdateMetadataRequest, MemoryWriteRequest, Scope,
+    BatchDocument, ContextSection, ContextStatus, DocumentState, Episode, ErrorCode,
+    IngestPriority, InstructionFilesPolicy, KeepClient, KeepConfig, KnowledgeCiteRequest,
+    KnowledgeContextRequest, KnowledgeFetchRequest, KnowledgeIndexRequest,
+    KnowledgeIngestBatchRequest, KnowledgeIngestRequest, KnowledgeOperationRequest,
+    KnowledgeSearchRequest, MemoryContextRequest, MemoryDeleteRequest, MemoryEdit,
+    MemoryEntryAddRequest, MemoryEntryListRequest, MemoryEntryRemoveRequest,
+    MemoryEntryUpdateRequest, MemoryExportRequest, MemoryForgetRequest, MemoryListRequest,
+    MemoryReadRequest, MemoryTarget, MemoryUndoRequest, MemoryUpdateMetadataRequest,
+    MemoryWriteRequest, OperationState, SEARCH_SOURCE_LIMIT, Scope, ScopeDeleteRequest,
+    SectionState,
 };
 use keep_server::http::{DEFAULT_MAX_BODY_BYTES, router};
 use keep_server::scope::Scope as ServerScope;
@@ -15,6 +20,7 @@ use keep_server::service::{KeepService, ServiceOptions};
 async fn spawn_server(token: Option<String>) -> (String, tokio::task::JoinHandle<()>) {
     let opts = ServiceOptions::new(ServerScope::new("default-user", None).unwrap());
     let service = Arc::new(KeepService::in_memory(opts));
+    service.spawn_worker(std::time::Duration::from_millis(50));
     let app = router(service, token, DEFAULT_MAX_BODY_BYTES);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -290,6 +296,317 @@ async fn knowledge_full_lifecycle() {
         .unwrap();
     assert_eq!(forgotten_batch.forgotten.len(), 1);
     assert_eq!(forgotten_batch.missing, vec!["does-not-exist".to_string()]);
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn bulk_import_is_followed_to_the_end() {
+    let (endpoint, handle) = spawn_server(None).await;
+    let client = KeepClient::new(KeepConfig::new(&endpoint).unwrap()).unwrap();
+    let scoped = client.scope(Scope::project("priya", "harbour"));
+    let kb = scoped.knowledge();
+
+    let first = kb
+        .ingest_batch(
+            KnowledgeIngestBatchRequest::new(vec![
+                BatchDocument::text("berths", "Berth 4 is closed for dredging until May.")
+                    .title("Berths")
+                    .collection("ops"),
+                BatchDocument::episodes(
+                    "radio",
+                    vec![Episode::new("The pilot boat leaves at six.").speaker("Tomas")],
+                ),
+                BatchDocument::new("empty"),
+            ])
+            .idempotency_key("harbour-import"),
+        )
+        .await
+        .unwrap();
+    assert!(!first.closed);
+    let states: Vec<_> = first.documents.iter().map(|d| d.state).collect();
+    assert_eq!(
+        states,
+        [
+            DocumentState::Stored,
+            DocumentState::Stored,
+            DocumentState::Failed
+        ]
+    );
+    let error = first.documents[2].error.as_ref().unwrap();
+    assert_eq!(error.code, "invalid");
+    assert!(!error.message.is_empty());
+
+    let open = kb
+        .operation(KnowledgeOperationRequest::new(&first.operation_id))
+        .await
+        .unwrap();
+    assert_eq!(open.state, OperationState::Open);
+
+    let last = kb
+        .ingest_batch(
+            KnowledgeIngestBatchRequest::new(vec![])
+                .operation_id(&first.operation_id)
+                .last(true),
+        )
+        .await
+        .unwrap();
+    assert!(last.closed);
+    assert_eq!(last.operation_id, first.operation_id);
+
+    let mut done = kb
+        .operation(KnowledgeOperationRequest::new(&first.operation_id))
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if done.state == OperationState::Complete {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        done = kb
+            .operation(KnowledgeOperationRequest::new(&first.operation_id))
+            .await
+            .unwrap();
+    }
+    assert_eq!(done.state, OperationState::Complete);
+    assert_eq!(
+        (done.counts.total, done.counts.indexed, done.counts.failed),
+        (3, 2, 1)
+    );
+
+    let page = kb
+        .operation(
+            KnowledgeOperationRequest::new(&first.operation_id)
+                .state(DocumentState::Indexed)
+                .limit(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.documents[0].source_id, "berths");
+    let rest = kb
+        .operation(
+            KnowledgeOperationRequest::new(&first.operation_id)
+                .state(DocumentState::Indexed)
+                .after(page.next_after.unwrap()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rest.documents[0].source_id, "radio");
+    assert_eq!(rest.next_after, None);
+
+    let bulk = kb
+        .ingest(
+            KnowledgeIngestRequest::document("Fuel deliveries arrive on Tuesdays.")
+                .source_id("fuel")
+                .priority(IngestPriority::Bulk),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bulk.enrichment["state"], "pending");
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn context_answers_with_sources_or_says_there_is_nothing() {
+    let (endpoint, handle) = spawn_server(None).await;
+    let client = KeepClient::new(KeepConfig::new(&endpoint).unwrap()).unwrap();
+    let scoped = client.scope(Scope::project("priya", "harbour"));
+    let kb = scoped.knowledge();
+    kb.ingest(
+        KnowledgeIngestRequest::document("Berth 4 is closed for dredging until May.")
+            .source_id("berths")
+            .title("Berths")
+            .collection("ops"),
+    )
+    .await
+    .unwrap();
+
+    let mut source_ids: Vec<String> = (1..SEARCH_SOURCE_LIMIT).map(|n| format!("s{n}")).collect();
+    source_ids.push("berths".into());
+    let found = kb
+        .context(
+            KnowledgeContextRequest::new("Why is berth 4 closed?")
+                .budget_tokens(500)
+                .source_ids(source_ids)
+                .collections(vec!["ops".into()])
+                .include(vec![ContextSection::Excerpts]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(found.status, ContextStatus::Ok);
+    assert!(found.text.contains("closed for dredging"));
+    assert!(found.tokens > 0 && found.tokens <= 500);
+    assert_eq!(found.sources[0].source_id, "berths");
+    assert_eq!(found.sources[0].section, ContextSection::Excerpts);
+    assert_eq!(
+        found.sections[&ContextSection::Excerpts].state,
+        SectionState::Included
+    );
+    assert_eq!(
+        found.sections[&ContextSection::Facts].state,
+        SectionState::NotRequested
+    );
+    assert!(found.allowance.unwrap().used > 0);
+
+    let nothing = kb
+        .context(KnowledgeContextRequest::new("Why is berth 4 closed?").source_ids(vec![]))
+        .await
+        .unwrap();
+    assert_eq!(nothing.status, ContextStatus::NothingRelevant);
+    assert!(nothing.sources.is_empty());
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn typed_entries_keep_their_kind_fields_and_sources() {
+    let (endpoint, handle) = spawn_server(None).await;
+    let client = KeepClient::new(KeepConfig::new(&endpoint).unwrap()).unwrap();
+    let scoped = client.scope(Scope::project("priya", "harbour"));
+    let mem = scoped.memory();
+    let file = || MemoryTarget::path("/topics/rules.md");
+
+    let added = mem
+        .add_entry(
+            MemoryEntryAddRequest::new(file(), "Never schedule a tug after ten at night.")
+                .kind("rule")
+                .field("run", "r1")
+                .source("chat-1")
+                .description("Harbour rules")
+                .idempotency_key("rule-1"),
+        )
+        .await
+        .unwrap();
+    assert!(added.created && added.changed);
+    let entry = added.entry.unwrap();
+    assert_eq!(entry.kind.as_deref(), Some("rule"));
+    assert_eq!(entry.fields["run"], "r1");
+    assert_eq!(entry.sources, ["chat-1"]);
+
+    let again = mem
+        .add_entry(
+            MemoryEntryAddRequest::new(file(), "Never schedule a tug after ten at night!")
+                .kind("rule")
+                .source("chat-2"),
+        )
+        .await
+        .unwrap();
+    assert!(again.merged && !again.created);
+    assert_eq!(again.entry.unwrap().entry_id, entry.entry_id);
+
+    let updated = mem
+        .update_entry(
+            MemoryEntryUpdateRequest::new(file(), &entry.entry_id)
+                .text("Never schedule a tug after nine at night.")
+                .kind("policy")
+                .fields([("run", "r2")])
+                .sources(["chat-3"])
+                .expires_at("2099-01-01"),
+        )
+        .await
+        .unwrap();
+    let changed = updated.entry.unwrap();
+    assert_eq!(changed.text, "Never schedule a tug after nine at night.");
+    assert_eq!(changed.kind.as_deref(), Some("policy"));
+    assert_eq!(changed.fields["run"], "r2");
+    assert_eq!(changed.sources, ["chat-3"]);
+    assert!(changed.expires_at.unwrap().starts_with("2099-01-01"));
+
+    let listed = mem
+        .list_entries(MemoryEntryListRequest::new(file()).kind("policy"))
+        .await
+        .unwrap();
+    assert_eq!(listed.entries.len(), 1);
+    assert_eq!(listed.entries[0].entry_id, entry.entry_id);
+    assert_eq!(listed.revision_id, updated.revision_id);
+
+    let read = mem
+        .read(MemoryReadRequest::path("/topics/rules.md").include_entries(true))
+        .await
+        .unwrap();
+    assert!(
+        read.entries
+            .iter()
+            .any(|e| e.kind.as_deref() == Some("policy"))
+    );
+
+    let stale = mem
+        .remove_entries(
+            MemoryEntryRemoveRequest::new(file(), [&entry.entry_id])
+                .expected_revision_id("rev_gone"),
+        )
+        .await
+        .unwrap_err();
+    assert!(stale.is_conflict() || stale.is_not_found());
+
+    let removed = mem
+        .remove_entries(MemoryEntryRemoveRequest::new(file(), [&entry.entry_id]))
+        .await
+        .unwrap();
+    assert_eq!(removed.removed, [entry.entry_id]);
+    let left = mem
+        .list_entries(MemoryEntryListRequest::new(file()).include_expired(true))
+        .await
+        .unwrap();
+    assert!(left.entries.is_empty());
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn deleting_a_scope_leaves_the_others() {
+    let (endpoint, handle) = spawn_server(None).await;
+    let client = KeepClient::new(KeepConfig::new(&endpoint).unwrap()).unwrap();
+    for project in ["harbour", "lighthouse"] {
+        let scoped = client.scope(Scope::project("priya", project));
+        scoped
+            .memory()
+            .write(MemoryWriteRequest::text("/topics/a.md", "# A\n"))
+            .await
+            .unwrap();
+        scoped
+            .knowledge()
+            .ingest(KnowledgeIngestRequest::document("The lamp turns at dusk.").source_id(project))
+            .await
+            .unwrap();
+    }
+
+    let refused = client
+        .delete_scope(ScopeDeleteRequest::new(
+            Scope::project("priya", "harbour"),
+            "harbour",
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::Invalid));
+
+    let gone = client
+        .delete_scope(ScopeDeleteRequest::new(
+            Scope::project("priya", "harbour"),
+            "user:priya/project:harbour",
+        ))
+        .await
+        .unwrap();
+    assert!(!gone.all_projects);
+    assert_eq!((gone.memory.files, gone.knowledge.sources), (1, 1));
+
+    let left = client
+        .scope(Scope::project("priya", "lighthouse"))
+        .memory()
+        .list(MemoryListRequest::new())
+        .await
+        .unwrap();
+    assert_eq!(left.files.len(), 1);
+
+    let all = client
+        .delete_scope(
+            ScopeDeleteRequest::new(Scope::personal("priya"), "user:priya").all_projects(true),
+        )
+        .await
+        .unwrap();
+    assert!(all.all_projects);
+    assert_eq!((all.memory.files, all.knowledge.sources), (1, 1));
 
     handle.abort();
 }

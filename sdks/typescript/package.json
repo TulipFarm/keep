@@ -1,6 +1,6 @@
 {
   "name": "@tulipfarm/keep-sdk",
-  "version": "0.1.0",
+  "version": "0.4.0",
   "description": "TypeScript HTTP client SDK for Keep (Memory + Knowledge)",
   "publishConfig": {
     "access": "public"

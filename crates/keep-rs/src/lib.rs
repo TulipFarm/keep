@@ -13,21 +13,29 @@ use serde_json::Value;
 
 pub use error::{ConfigError, ErrorCode, Head, KeepError, Result, UnavailableReason};
 pub use knowledge::{
-    Allowance, Citation, Episode, FORGET_SOURCES_LIMIT, ForgetSourceReceipt, ForgottenSource,
-    IngestReport, ItemRef, KnowledgeCitations, KnowledgeCiteRequest, KnowledgeClient,
-    KnowledgeFetchRequest, KnowledgeForgetSourceResult, KnowledgeForgetSourcesResult,
-    KnowledgeIndexRequest, KnowledgeIngestRequest, KnowledgeIngestResult, KnowledgeRebuildResult,
-    KnowledgeSearchRequest, KnowledgeSearchResult, KnowledgeStatus, KnowledgeSummarizeRequest,
-    KnowledgeSummary, KnowledgeTraverseRequest, SOURCE_ALLOWLIST_LIMIT, SearchHit, TokenUsage,
+    Allowance, BatchDocument, Citation, ContextSection, ContextSource, ContextStatus,
+    DocumentError, DocumentResult, DocumentState, Episode, FORGET_SOURCES_LIMIT,
+    ForgetSourceReceipt, ForgottenSource, INGEST_BATCH_LIMIT, IngestPriority, IngestReport,
+    ItemRef, KnowledgeCitations, KnowledgeCiteRequest, KnowledgeClient, KnowledgeContext,
+    KnowledgeContextRequest, KnowledgeFetchRequest, KnowledgeForgetSourceResult,
+    KnowledgeForgetSourcesResult, KnowledgeIndexRequest, KnowledgeIngestBatchRequest,
+    KnowledgeIngestBatchResult, KnowledgeIngestRequest, KnowledgeIngestResult, KnowledgeOperation,
+    KnowledgeOperationRequest, KnowledgeRebuildResult, KnowledgeSearchRequest,
+    KnowledgeSearchResult, KnowledgeStatus, KnowledgeSummarizeRequest, KnowledgeSummary,
+    KnowledgeTraverseRequest, OperationCounts, OperationState, Relevance, RelevanceBasis,
+    SEARCH_SOURCE_LIMIT, SOURCE_ALLOWLIST_LIMIT, SearchHit, SectionReport, SectionState,
+    TokenUsage,
 };
 pub use memory::{
-    ExportedFile, ForgetReceipt, InstructionFilesPolicy, ListedFile, MemoryClient, MemoryContext,
-    MemoryContextRequest, MemoryDeleteRequest, MemoryEdit, MemoryEntry, MemoryExport,
-    MemoryExportRequest, MemoryFile, MemoryForgetRequest, MemoryHistory, MemoryList,
-    MemoryListRequest, MemoryReadRequest, MemoryRevision, MemoryTarget, MemoryUndoRequest,
+    EntryWriteOutcome, ExportedFile, ForgetReceipt, InstructionFilesPolicy, ListedFile,
+    MemoryClient, MemoryContext, MemoryContextRequest, MemoryDeleteRequest, MemoryEdit,
+    MemoryEntries, MemoryEntry, MemoryEntryAddRequest, MemoryEntryListRequest,
+    MemoryEntryRemoveRequest, MemoryEntryUpdateRequest, MemoryExport, MemoryExportRequest,
+    MemoryFile, MemoryForgetRequest, MemoryHistory, MemoryList, MemoryListRequest,
+    MemoryReadRequest, MemoryRevision, MemoryTarget, MemoryUndoRequest,
     MemoryUpdateMetadataRequest, MemoryWriteRequest, MetadataOutcome, WriteOutcome,
 };
-pub use scope::Scope;
+pub use scope::{DeletedKnowledge, DeletedMemory, Scope, ScopeDeleteRequest, ScopeDeleteResult};
 
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -235,6 +243,11 @@ impl KeepClient {
     pub async fn tools(&self) -> Result<Vec<ToolDescriptor>> {
         let resp: ToolsResponse = self.get_json("/v1/tools", true).await?;
         Ok(resp.tools)
+    }
+
+    pub async fn delete_scope(&self, req: ScopeDeleteRequest) -> Result<ScopeDeleteResult> {
+        self.post_json("/v1/scope/delete", serde_json::json!(req))
+            .await
     }
 
     fn url_for(&self, path: &str) -> Url {

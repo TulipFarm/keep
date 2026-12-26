@@ -34,7 +34,7 @@ sdks/               TypeScript & Python client SDKs
 fixtures/           Synthetic datasets & manifests for offline tests
 manifests/          Templates for real-data benchmark runs
 docs/               memory.md, knowledge.md, server.md, benchmarks/, adr/
-scripts/            check-comments.py, release.sh, remote-profile-test.sh, compose-smoke.sh, install-test.sh
+scripts/            check-comments.py, release.sh, remote-profile-test.sh, compose-smoke.sh, install-test.sh, sdk-e2e.sh
 ```
 
 ## Commands
@@ -50,6 +50,10 @@ cargo run -p keep-server -- --project demo mcp          # MCP stdio, in-memory
 cargo run -p keep-server -- --project demo serve        # HTTP on 127.0.0.1:7357
 cargo run -p keep-server -- --storage sqlite --sqlite-path /tmp/demo.db serve  # kept in one file
 ```
+
+The TypeScript and Python SDKs run against a real server with
+`scripts/sdk-e2e.sh target/debug/keep`; its output and the server log go to
+`target/sdk-e2e/`. A new or changed tool needs all three SDKs updated.
 
 **Opt-in Postgres/Qdrant integration tests** (skip when env vars are unset):
 

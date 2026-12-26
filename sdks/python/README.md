@@ -104,6 +104,7 @@ All methods below are synchronous on `KeepClient` and `async` on `AsyncKeepClien
 | `live()` | `dict[str, Any]` | `GET /v1/health/live`. |
 | `ready()` | `dict[str, Any]` | `GET /v1/health/ready`. |
 | `tools()` | `list[dict[str, Any]]` | `GET /v1/tools`. Lists server tools and schemas. |
+| `delete_scope(**kwargs)` | `dict[str, Any]` | Permanently erase one user and project (`scope`), or every project of a user (`all_projects=True`). `confirm` must repeat the scope, such as `user:alex/project:demo` or `user:alex`. Needs an administrator token when the server uses tokens. |
 | `get_json(path)` | `Any` | Low-level `GET` request. |
 | `post_json(path, body)` | `Any` | Low-level `POST` request (`None` values are omitted and `default_scope` is injected when `scope` is absent). |
 | `close()` / `aclose()` | `None` | Close the underlying `httpx` client. |
@@ -126,6 +127,10 @@ All methods accept keyword arguments matching the Keep HTTP API fields (`None` v
 | `delete(**kwargs)` | `path` or `memory_id`, `expected_revision_id`, `scope` | Move a file to trash. |
 | `restore(**kwargs)` | `path` or `memory_id`, `scope` | Restore a trashed file. |
 | `forget(**kwargs)` | `path` or `memory_id`, `entry_id`, `text`, `scope` | Permanently erase a file, entry, or exact text across revisions and trash. |
+| `add_entry(**kwargs)` | `path` or `memory_id`, `text`, `kind`, `fields`, `sources`, `expires_at`, `keep_newest`, `description`, `idempotency_key`, `scope` | Add one entry to a file. An entry that says the same thing is merged instead of repeated. |
+| `list_entries(**kwargs)` | `path` or `memory_id`, `kind`, `include_expired`, `scope` | List a file's entries, newest first. |
+| `update_entry(**kwargs)` | `path` or `memory_id`, `entry_id`, `text`, `kind`, `fields`, `sources`, `expires_at`, `expected_revision_id`, `scope` | Change one entry. An empty `kind` or `expires_at` removes it. |
+| `remove_entries(**kwargs)` | `path` or `memory_id`, `entry_ids`, `expected_revision_id`, `scope` | Remove up to 128 entries. |
 | `export(**kwargs)` | `instruction_files` (`"refuse"`, `"skip"`, `"allow_marked"`), `scope` | Export live memory files with SHA-256 hashes. |
 
 ```python
@@ -155,7 +160,10 @@ All methods accept keyword arguments matching the Keep HTTP API fields and retur
 
 | Method | Common keyword arguments | Description |
 | --- | --- | --- |
-| `ingest(**kwargs)` | `source_id`, `title`, `collection`, `kind`, `text`, `occurred_at`, `episodes`, `metadata`, `replace`, `scope` | Ingest a document or conversation episodes. |
+| `ingest(**kwargs)` | `source_id`, `title`, `collection`, `kind`, `text`, `occurred_at`, `episodes`, `metadata`, `replace`, `priority` (`"interactive"` or `"bulk"`), `scope` | Ingest a document or conversation episodes. |
+| `ingest_batch(**kwargs)` | `documents`, `idempotency_key` or `operation_id`, `final`, `scope` | Import up to 1,000 documents. Send more with the same `operation_id`, and `final=True` on the last call. |
+| `operation(**kwargs)` | `operation_id`, `state`, `after`, `limit`, `scope` | Follow an import: its state, counts and documents. |
+| `context(**kwargs)` | `query`, `budget_tokens`, `as_of`, `valid_at`, `source_ids`, `collections`, `include`, `scope` | Build ready-to-use text for a prompt with its sources, or `status` `"nothing_relevant"`. |
 | `search(**kwargs)` | `query`, `limit`, `budget_tokens`, `as_of`, `valid_at`, `source_ids`, `collections`, `scope` | Hybrid search with optional bi-temporal and source filters. |
 | `fetch(**kwargs)` | `id`, `budget_tokens`, `as_of`, `valid_at`, `source_ids`, `collections`, `scope` | Fetch full evidence for a `chunk_...` or `fact_...` id. |
 | `cite(**kwargs)` | `id`, `source_ids`, `collections`, `scope` | Resolve stable citations for a hit or evidence id. |
@@ -166,6 +174,10 @@ All methods accept keyword arguments matching the Keep HTTP API fields and retur
 | `forget_source(**kwargs)` | `source_id`, `scope` | Permanently erase one ingested source and derived data. |
 | `forget_sources(**kwargs)` | `source_ids`, `scope` | Permanently erase up to 1,000 sources in one call. |
 | `rebuild_projection(**kwargs)` | `scope` | Re-project chunks and facts in the scope into the vector index. |
+
+Exported constants: `FORGET_SOURCES_LIMIT` (`1000`), `INGEST_BATCH_LIMIT` (`1000`), `SEARCH_SOURCE_LIMIT` (`20000`, the most `source_ids` for `search` and `context`), `SOURCE_ALLOWLIST_LIMIT` (`1000`, for the other calls).
+
+`delete_scope`, the entry methods, `ingest_batch`, `operation`, `context`, `priority` and the `SEARCH_SOURCE_LIMIT` need Keep 0.4.0 or later.
 
 ```python
 scoped.knowledge.ingest(
@@ -190,6 +202,29 @@ search = scoped.knowledge.search(
 if search["hits"]:
     citations = scoped.knowledge.cite(id=search["hits"][0]["item"]["id"])
     print(citations["citations"])
+```
+
+Import many documents and wait until they can be searched:
+
+```python
+import time
+
+started = scoped.knowledge.ingest_batch(
+    idempotency_key="handbook-2026-04",
+    documents=[
+        {"source_id": "handbook-travel", "text": "Book trains two weeks ahead."},
+        {"source_id": "handbook-leave", "text": "Ask for leave a month ahead."},
+    ],
+    final=True,
+)
+while (
+    scoped.knowledge.operation(operation_id=started["operationId"])["state"] != "complete"
+):
+    time.sleep(1)
+
+context = scoped.knowledge.context(query="How early do I book a train?")
+if context["status"] == "ok":
+    print(context["text"], context["sources"])
 ```
 
 ## Error handling

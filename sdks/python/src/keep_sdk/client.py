@@ -14,6 +14,11 @@ except ImportError:
     httpx = None  # type: ignore[assignment]
 
 
+FORGET_SOURCES_LIMIT = 1000
+SOURCE_ALLOWLIST_LIMIT = 1000
+SEARCH_SOURCE_LIMIT = 20_000
+INGEST_BATCH_LIMIT = 1000
+
 Scope = dict[str, Any]
 SyncTransport = Callable[[str, str, dict[str, str], bytes | None, float], tuple[int, str]]
 
@@ -135,6 +140,18 @@ class MemoryClient:
     def forget(self, **kwargs: Any) -> dict[str, Any]:
         return self._client.post_json("/v1/memory/forget", kwargs)
 
+    def add_entry(self, **kwargs: Any) -> dict[str, Any]:
+        return self._client.post_json("/v1/memory/entry_add", kwargs)
+
+    def list_entries(self, **kwargs: Any) -> dict[str, Any]:
+        return self._client.post_json("/v1/memory/entry_list", kwargs)
+
+    def update_entry(self, **kwargs: Any) -> dict[str, Any]:
+        return self._client.post_json("/v1/memory/entry_update", kwargs)
+
+    def remove_entries(self, **kwargs: Any) -> dict[str, Any]:
+        return self._client.post_json("/v1/memory/entry_remove", kwargs)
+
     def export(self, **kwargs: Any) -> dict[str, Any]:
         return self._client.post_json("/v1/memory/export", kwargs)
 
@@ -145,6 +162,15 @@ class KnowledgeClient:
 
     def ingest(self, **kwargs: Any) -> dict[str, Any]:
         return self._client.post_json("/v1/knowledge/ingest", kwargs)
+
+    def ingest_batch(self, **kwargs: Any) -> dict[str, Any]:
+        return self._client.post_json("/v1/knowledge/ingest_batch", kwargs)
+
+    def operation(self, **kwargs: Any) -> dict[str, Any]:
+        return self._client.post_json("/v1/knowledge/operation", kwargs)
+
+    def context(self, **kwargs: Any) -> dict[str, Any]:
+        return self._client.post_json("/v1/knowledge/context", kwargs)
 
     def search(self, **kwargs: Any) -> dict[str, Any]:
         return self._client.post_json("/v1/knowledge/search", kwargs)
@@ -214,6 +240,9 @@ class KeepClient:
             default_scope=scope,
             transport=self._transport,
         )
+
+    def delete_scope(self, **kwargs: Any) -> dict[str, Any]:
+        return self.post_json("/v1/scope/delete", kwargs)
 
     def health(self) -> dict[str, Any]:
         return self.get_json("/v1/health")
@@ -295,6 +324,18 @@ class AsyncMemoryClient:
     async def forget(self, **kwargs: Any) -> dict[str, Any]:
         return await self._client.post_json("/v1/memory/forget", kwargs)
 
+    async def add_entry(self, **kwargs: Any) -> dict[str, Any]:
+        return await self._client.post_json("/v1/memory/entry_add", kwargs)
+
+    async def list_entries(self, **kwargs: Any) -> dict[str, Any]:
+        return await self._client.post_json("/v1/memory/entry_list", kwargs)
+
+    async def update_entry(self, **kwargs: Any) -> dict[str, Any]:
+        return await self._client.post_json("/v1/memory/entry_update", kwargs)
+
+    async def remove_entries(self, **kwargs: Any) -> dict[str, Any]:
+        return await self._client.post_json("/v1/memory/entry_remove", kwargs)
+
     async def export(self, **kwargs: Any) -> dict[str, Any]:
         return await self._client.post_json("/v1/memory/export", kwargs)
 
@@ -305,6 +346,15 @@ class AsyncKnowledgeClient:
 
     async def ingest(self, **kwargs: Any) -> dict[str, Any]:
         return await self._client.post_json("/v1/knowledge/ingest", kwargs)
+
+    async def ingest_batch(self, **kwargs: Any) -> dict[str, Any]:
+        return await self._client.post_json("/v1/knowledge/ingest_batch", kwargs)
+
+    async def operation(self, **kwargs: Any) -> dict[str, Any]:
+        return await self._client.post_json("/v1/knowledge/operation", kwargs)
+
+    async def context(self, **kwargs: Any) -> dict[str, Any]:
+        return await self._client.post_json("/v1/knowledge/context", kwargs)
 
     async def search(self, **kwargs: Any) -> dict[str, Any]:
         return await self._client.post_json("/v1/knowledge/search", kwargs)
@@ -372,6 +422,9 @@ class AsyncKeepClient:
             timeout=self._timeout,
             default_scope=scope,
         )
+
+    async def delete_scope(self, **kwargs: Any) -> dict[str, Any]:
+        return await self.post_json("/v1/scope/delete", kwargs)
 
     async def health(self) -> dict[str, Any]:
         return await self.get_json("/v1/health")

@@ -46,6 +46,27 @@ jobs:
           cargo run --locked -p keep-bench -- dry-run fixtures/manifests/longmemeval-mock.toml
           cargo run --locked -p keep-bench -- dry-run fixtures/manifests/locomo-mock.toml
 
+  sdks:
+    name: SDKs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: pnpm --dir sdks/typescript install --frozen-lockfile
+      - run: pnpm sdk:ts:build
+      - run: pnpm sdk:ts:test
+      - run: pnpm sdk:python:test
+      - run: cargo build --locked -p keep-server
+      - name: TypeScript and Python against a real server
+        run: scripts/sdk-e2e.sh target/debug/keep
+
   databases:
     name: storage adapters
     runs-on: ubuntu-latest
