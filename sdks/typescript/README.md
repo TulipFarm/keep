@@ -84,6 +84,7 @@ Use `keep.forScope({ user, project })` to derive a scoped client sharing the sam
 | `live` | `() => Promise<HealthInfo>` | `GET /v1/health/live` (unauthenticated). |
 | `ready` | `() => Promise<HealthInfo>` | `GET /v1/health/ready` (unauthenticated). |
 | `tools` | `() => Promise<ToolDescriptor[]>` | `GET /v1/tools` (authenticated). Lists available server tools and input schemas. |
+| `deleteScope` | `(req: ScopeDeleteRequest) => Promise<ScopeDeleteResult>` | Permanently erase one user and project, or every project of a user with `all_projects`. `confirm` must repeat the scope, such as `user:alex/project:demo` or `user:alex`. Needs an administrator token when the server uses tokens. |
 | `getJson` | `<T>(path: string, withAuth?: boolean) => Promise<T>` | Low-level authenticated or unauthenticated `GET` request. |
 | `postJson` | `<T>(path: string, body: Record<string, unknown>) => Promise<T>` | Low-level authenticated `POST` request with `defaultScope` injection. |
 
@@ -103,6 +104,10 @@ Properties: `keep.endpoint`, `keep.memory` (`MemoryClient`), `keep.knowledge` (`
 | `delete` | `MemoryDeleteRequest` | `Promise<WriteOutcome>` | Move a file to trash using `expected_revision_id`. |
 | `restore` | `MemoryRestoreRequest` | `Promise<WriteOutcome>` | Restore a trashed file by `path` or `memory_id`. |
 | `forget` | `MemoryForgetRequest` | `Promise<MemoryForgetResult>` | Permanently erase a file, `entry_id`, or exact `text` across revisions and trash. |
+| `addEntry` | `MemoryEntryAddRequest` | `Promise<MemoryEntryAddResult>` | Add one entry to a file, with optional `kind`, `fields`, `sources`, `expires_at`, `keep_newest`, `description` and `idempotency_key`. An entry that says the same thing is merged instead of repeated. |
+| `listEntries` | `MemoryEntryListRequest` | `Promise<MemoryEntryList>` | List a file's entries, newest first (`kind`, `include_expired`). |
+| `updateEntry` | `MemoryEntryUpdateRequest` | `Promise<MemoryEntryUpdateResult>` | Change one entry by `entry_id`. An empty `kind` or `expires_at` removes it. |
+| `removeEntries` | `MemoryEntryRemoveRequest` | `Promise<MemoryEntryRemoveResult>` | Remove up to 128 entries by `entry_ids`. |
 | `export` | `MemoryExportRequest` (optional) | `Promise<MemoryExport>` | Export live memory files with SHA-256 hashes (`instruction_files`: `"refuse" \| "skip" \| "allow_marked"`). |
 
 ```ts
@@ -129,11 +134,31 @@ const ctx = await scoped.memory.context({
 });
 ```
 
+Save one preference or fact as an entry, so later calls can find, change or remove just that one:
+
+```ts
+const { entry } = await scoped.memory.addEntry({
+  path: "/topics/deploy.md",
+  text: "Deploy on weekday mornings only.",
+  kind: "rule",
+  sources: ["standup-2026-04-01"],
+});
+
+await scoped.memory.updateEntry({
+  path: "/topics/deploy.md",
+  entry_id: entry.entryId,
+  text: "Deploy on Tuesday and Thursday mornings only.",
+});
+```
+
 ### `KnowledgeClient` (`keep.knowledge`)
 
 | Method | Request | Response | Description |
 | --- | --- | --- | --- |
-| `ingest` | `KnowledgeIngestRequest` | `Promise<KnowledgeIngestResult>` | Ingest document `text` or conversation `episodes` with `source_id`, `title`, `collection`, `kind`, `occurred_at`, `metadata`, `replace`. |
+| `ingest` | `KnowledgeIngestRequest` | `Promise<KnowledgeIngestResult>` | Ingest document `text` or conversation `episodes` with `source_id`, `title`, `collection`, `kind`, `occurred_at`, `metadata`, `replace`, `priority` (`"interactive"` or `"bulk"`). |
+| `ingestBatch` | `KnowledgeIngestBatchRequest` | `Promise<KnowledgeIngestBatchResult>` | Import up to `INGEST_BATCH_LIMIT` (`1000`) documents. Send more with the same `operation_id`, and `final: true` on the last call. |
+| `operation` | `KnowledgeOperationRequest` | `Promise<KnowledgeOperation>` | Follow an import: its state, counts and documents (`state`, `after`, `limit`). |
+| `context` | `KnowledgeContextRequest` | `Promise<KnowledgeContext>` | Build ready-to-use text for a prompt with its sources, or `status: "nothing_relevant"` (`budget_tokens`, `as_of`, `valid_at`, `source_ids`, `collections`, `include`). |
 | `search` | `KnowledgeSearchRequest` | `Promise<KnowledgeSearchResult>` | Hybrid search with `query`, `limit`, `budget_tokens`, `as_of`, `valid_at`, `source_ids`, `collections`. |
 | `fetch` | `KnowledgeFetchRequest` | `Promise<Record<string, unknown>>` | Fetch full evidence for a `chunk_...` or `fact_...` `id`. |
 | `cite` | `KnowledgeCiteRequest` | `Promise<KnowledgeCitations>` | Resolve stable citations for an `id` (`chunk_...`, `fact_...`, or `ev_...`). |
@@ -145,7 +170,9 @@ const ctx = await scoped.memory.context({
 | `forgetSources` | `KnowledgeForgetSourcesRequest` | `Promise<KnowledgeForgetSourcesResult>` | Permanently erase up to `FORGET_SOURCES_LIMIT` (`1000`) sources in one call. |
 | `rebuildProjection` | `KnowledgeRebuildProjectionRequest` (optional) | `Promise<KnowledgeRebuildResult>` | Re-project all chunks and facts in the scope into the vector index. |
 
-Exported constants: `FORGET_SOURCES_LIMIT` (`1000`), `SOURCE_ALLOWLIST_LIMIT` (`1000`).
+Exported constants: `FORGET_SOURCES_LIMIT` (`1000`), `INGEST_BATCH_LIMIT` (`1000`), `SEARCH_SOURCE_LIMIT` (`20000`, the most `source_ids` for `search` and `context`), `SOURCE_ALLOWLIST_LIMIT` (`1000`, for the other calls).
+
+`deleteScope`, the entry methods, `ingestBatch`, `operation`, `context`, `priority` and the `SEARCH_SOURCE_LIMIT` need Keep 0.4.0 or later.
 
 ```ts
 await scoped.knowledge.ingest({
@@ -166,6 +193,30 @@ const search = await scoped.knowledge.search({
 if (search.hits[0]) {
   const citations = await scoped.knowledge.cite({ id: search.hits[0].item.id });
   console.log(citations.citations);
+}
+```
+
+Import many documents and wait until they can be searched:
+
+```ts
+const { operationId } = await scoped.knowledge.ingestBatch({
+  idempotency_key: "handbook-2026-04",
+  documents: [
+    { source_id: "handbook-travel", text: "Book trains two weeks ahead." },
+    { source_id: "handbook-leave", text: "Ask for leave a month ahead." },
+  ],
+  final: true,
+});
+
+let operation = await scoped.knowledge.operation({ operation_id: operationId });
+while (operation.state !== "complete") {
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  operation = await scoped.knowledge.operation({ operation_id: operationId });
+}
+
+const context = await scoped.knowledge.context({ query: "How early do I book a train?" });
+if (context.status === "ok") {
+  console.log(context.text, context.sources);
 }
 ```
 

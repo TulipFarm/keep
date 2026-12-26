@@ -9,6 +9,16 @@ use crate::scope::Scope;
 
 pub const FORGET_SOURCES_LIMIT: usize = 1000;
 pub const SOURCE_ALLOWLIST_LIMIT: usize = 1000;
+pub const SEARCH_SOURCE_LIMIT: usize = 20_000;
+pub const INGEST_BATCH_LIMIT: usize = 1000;
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IngestPriority {
+    Interactive,
+    Bulk,
+}
 
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +70,7 @@ pub struct KnowledgeIngestRequest {
     pub episodes: Option<Vec<Episode>>,
     pub metadata: Option<BTreeMap<String, String>>,
     pub replace: bool,
+    pub priority: Option<IngestPriority>,
 }
 
 impl KnowledgeIngestRequest {
@@ -109,6 +120,11 @@ impl KnowledgeIngestRequest {
 
     pub fn replace(mut self, replace: bool) -> Self {
         self.replace = replace;
+        self
+    }
+
+    pub fn priority(mut self, priority: IngestPriority) -> Self {
+        self.priority = Some(priority);
         self
     }
 }
@@ -524,6 +540,8 @@ pub struct KnowledgeSummary {
     pub summary: String,
     pub model: String,
     pub usage: TokenUsage,
+    #[serde(default)]
+    pub reused: bool,
 }
 
 #[non_exhaustive]
@@ -573,6 +591,381 @@ pub struct KnowledgeRebuildResult {
     pub jobs: Value,
 }
 
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct BatchDocument {
+    pub source_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collection: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occurred_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub episodes: Option<Vec<Episode>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub replace: bool,
+}
+
+impl BatchDocument {
+    pub fn new(source_id: impl Into<String>) -> Self {
+        Self {
+            source_id: source_id.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn text(source_id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            text: Some(text.into()),
+            ..Self::new(source_id)
+        }
+    }
+
+    pub fn episodes(source_id: impl Into<String>, episodes: Vec<Episode>) -> Self {
+        Self {
+            episodes: Some(episodes),
+            ..Self::new(source_id)
+        }
+    }
+
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    pub fn collection(mut self, collection: impl Into<String>) -> Self {
+        self.collection = Some(collection.into());
+        self
+    }
+
+    pub fn kind(mut self, kind: impl Into<String>) -> Self {
+        self.kind = Some(kind.into());
+        self
+    }
+
+    pub fn occurred_at(mut self, occurred_at: impl Into<String>) -> Self {
+        self.occurred_at = Some(occurred_at.into());
+        self
+    }
+
+    pub fn metadata(mut self, metadata: BTreeMap<String, String>) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
+
+    pub fn replace(mut self, replace: bool) -> Self {
+        self.replace = replace;
+        self
+    }
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct KnowledgeIngestBatchRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    pub documents: Vec<BatchDocument>,
+    #[serde(rename = "final", skip_serializing_if = "std::ops::Not::not")]
+    pub last: bool,
+}
+
+impl KnowledgeIngestBatchRequest {
+    pub fn new(documents: Vec<BatchDocument>) -> Self {
+        Self {
+            documents,
+            ..Self::default()
+        }
+    }
+
+    pub fn operation_id(mut self, operation_id: impl Into<String>) -> Self {
+        self.operation_id = Some(operation_id.into());
+        self
+    }
+
+    pub fn idempotency_key(mut self, idempotency_key: impl Into<String>) -> Self {
+        self.idempotency_key = Some(idempotency_key.into());
+        self
+    }
+
+    pub fn last(mut self, last: bool) -> Self {
+        self.last = last;
+        self
+    }
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocumentState {
+    Stored,
+    Indexed,
+    Unchanged,
+    Failed,
+    #[serde(other)]
+    Unknown,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentError {
+    pub code: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentResult {
+    pub source_id: String,
+    pub state: DocumentState,
+    #[serde(default)]
+    pub error: Option<DocumentError>,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeIngestBatchResult {
+    pub scope: String,
+    pub operation_id: String,
+    pub closed: bool,
+    pub documents: Vec<DocumentResult>,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct KnowledgeOperationRequest {
+    pub operation_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<DocumentState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+impl KnowledgeOperationRequest {
+    pub fn new(operation_id: impl Into<String>) -> Self {
+        Self {
+            operation_id: operation_id.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn state(mut self, state: DocumentState) -> Self {
+        self.state = Some(state);
+        self
+    }
+
+    pub fn after(mut self, after: i64) -> Self {
+        self.after = Some(after);
+        self
+    }
+
+    pub fn limit(mut self, limit: usize) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationState {
+    Open,
+    Indexing,
+    Complete,
+    #[serde(other)]
+    Unknown,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationCounts {
+    pub total: i64,
+    pub stored: i64,
+    pub indexed: i64,
+    pub unchanged: i64,
+    pub failed: i64,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeOperation {
+    pub scope: String,
+    pub operation_id: String,
+    pub state: OperationState,
+    pub counts: OperationCounts,
+    pub documents: Vec<DocumentResult>,
+    #[serde(default)]
+    pub next_after: Option<i64>,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextSection {
+    Profile,
+    Facts,
+    Summaries,
+    Excerpts,
+    #[serde(other)]
+    Unknown,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct KnowledgeContextRequest {
+    pub query: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_ids: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collections: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include: Option<Vec<ContextSection>>,
+}
+
+impl KnowledgeContextRequest {
+    pub fn new(query: impl Into<String>) -> Self {
+        Self {
+            query: query.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn budget_tokens(mut self, budget_tokens: usize) -> Self {
+        self.budget_tokens = Some(budget_tokens);
+        self
+    }
+
+    pub fn as_of(mut self, as_of: impl Into<String>) -> Self {
+        self.as_of = Some(as_of.into());
+        self
+    }
+
+    pub fn valid_at(mut self, valid_at: impl Into<String>) -> Self {
+        self.valid_at = Some(valid_at.into());
+        self
+    }
+
+    pub fn source_ids(mut self, source_ids: Vec<String>) -> Self {
+        self.source_ids = Some(source_ids);
+        self
+    }
+
+    pub fn collections(mut self, collections: Vec<String>) -> Self {
+        self.collections = Some(collections);
+        self
+    }
+
+    pub fn include(mut self, include: Vec<ContextSection>) -> Self {
+        self.include = Some(include);
+        self
+    }
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextStatus {
+    Ok,
+    NothingRelevant,
+    #[serde(other)]
+    Unknown,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SectionState {
+    Included,
+    Empty,
+    OverBudget,
+    Unavailable,
+    NotRequested,
+    #[serde(other)]
+    Unknown,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SectionReport {
+    pub state: SectionState,
+    pub items: usize,
+    pub omitted: usize,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextSource {
+    pub section: ContextSection,
+    pub id: String,
+    pub source_id: String,
+    pub source_title: String,
+    #[serde(default)]
+    pub episode_id: Option<String>,
+    #[serde(default)]
+    pub occurred_at: Option<String>,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelevanceBasis {
+    Reranker,
+    Similarity,
+    None,
+    #[serde(other)]
+    Unknown,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Relevance {
+    pub basis: RelevanceBasis,
+    #[serde(default)]
+    pub score: Option<f64>,
+    #[serde(default)]
+    pub cutoff: Option<f64>,
+}
+
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgeContext {
+    pub scope: String,
+    pub status: ContextStatus,
+    pub text: String,
+    pub tokens: usize,
+    pub sections: BTreeMap<ContextSection, SectionReport>,
+    pub sources: Vec<ContextSource>,
+    pub relevance: Relevance,
+    #[serde(default)]
+    pub degraded: Vec<String>,
+    #[serde(default)]
+    pub allowance: Option<Allowance>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct KnowledgeClient<'a> {
     client: &'a KeepClient,
@@ -590,6 +983,14 @@ impl<'a> KnowledgeClient<'a> {
             && !scope.is_empty()
         {
             body.insert("scope".into(), json!(scope));
+        }
+        body
+    }
+
+    fn body_of(&self, req: &impl Serialize) -> Value {
+        let mut body = json!(req);
+        if let Some(fields) = body.as_object_mut() {
+            fields.extend(self.base_body());
         }
         body
     }
@@ -623,8 +1024,32 @@ impl<'a> KnowledgeClient<'a> {
         if req.replace {
             body.insert("replace".into(), json!(true));
         }
+        if let Some(priority) = req.priority {
+            body.insert("priority".into(), json!(priority));
+        }
         self.client
             .post_json("/v1/knowledge/ingest", Value::Object(body))
+            .await
+    }
+
+    pub async fn ingest_batch(
+        &self,
+        req: KnowledgeIngestBatchRequest,
+    ) -> Result<KnowledgeIngestBatchResult> {
+        self.client
+            .post_json("/v1/knowledge/ingest_batch", self.body_of(&req))
+            .await
+    }
+
+    pub async fn operation(&self, req: KnowledgeOperationRequest) -> Result<KnowledgeOperation> {
+        self.client
+            .post_json("/v1/knowledge/operation", self.body_of(&req))
+            .await
+    }
+
+    pub async fn context(&self, req: KnowledgeContextRequest) -> Result<KnowledgeContext> {
+        self.client
+            .post_json("/v1/knowledge/context", self.body_of(&req))
             .await
     }
 

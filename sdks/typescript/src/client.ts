@@ -3,14 +3,20 @@ import type {
   HealthInfo,
   KnowledgeCitations,
   KnowledgeCiteRequest,
+  KnowledgeContext,
+  KnowledgeContextRequest,
   KnowledgeFetchRequest,
   KnowledgeForgetSourceRequest,
   KnowledgeForgetSourceResult,
   KnowledgeForgetSourcesRequest,
   KnowledgeForgetSourcesResult,
   KnowledgeIndexRequest,
+  KnowledgeIngestBatchRequest,
+  KnowledgeIngestBatchResult,
   KnowledgeIngestRequest,
   KnowledgeIngestResult,
+  KnowledgeOperation,
+  KnowledgeOperationRequest,
   KnowledgeRebuildProjectionRequest,
   KnowledgeRebuildResult,
   KnowledgeSearchRequest,
@@ -23,6 +29,14 @@ import type {
   MemoryContext,
   MemoryContextRequest,
   MemoryDeleteRequest,
+  MemoryEntryAddRequest,
+  MemoryEntryAddResult,
+  MemoryEntryList,
+  MemoryEntryListRequest,
+  MemoryEntryRemoveRequest,
+  MemoryEntryRemoveResult,
+  MemoryEntryUpdateRequest,
+  MemoryEntryUpdateResult,
   MemoryExport,
   MemoryExportRequest,
   MemoryFile,
@@ -39,6 +53,8 @@ import type {
   MemoryWriteRequest,
   MetadataOutcome,
   Scope,
+  ScopeDeleteRequest,
+  ScopeDeleteResult,
   ToolDescriptor,
   WriteOutcome,
 } from "./types.ts";
@@ -126,6 +142,10 @@ export class KeepClient {
   async tools(): Promise<ToolDescriptor[]> {
     const res = await this.getJson<{ tools: ToolDescriptor[] }>("/v1/tools", true);
     return res.tools;
+  }
+
+  deleteScope(req: ScopeDeleteRequest): Promise<ScopeDeleteResult> {
+    return this.postJson("/v1/scope/delete", { ...req });
   }
 
   private headers(hasBody: boolean, withAuth: boolean): Record<string, string> {
@@ -282,6 +302,22 @@ export class MemoryClient {
     return this.client.postJson("/v1/memory/forget", { ...req });
   }
 
+  addEntry(req: MemoryEntryAddRequest): Promise<MemoryEntryAddResult> {
+    return this.client.postJson("/v1/memory/entry_add", { ...req });
+  }
+
+  listEntries(req: MemoryEntryListRequest): Promise<MemoryEntryList> {
+    return this.client.postJson("/v1/memory/entry_list", { ...req });
+  }
+
+  updateEntry(req: MemoryEntryUpdateRequest): Promise<MemoryEntryUpdateResult> {
+    return this.client.postJson("/v1/memory/entry_update", { ...req });
+  }
+
+  removeEntries(req: MemoryEntryRemoveRequest): Promise<MemoryEntryRemoveResult> {
+    return this.client.postJson("/v1/memory/entry_remove", { ...req });
+  }
+
   export(req: MemoryExportRequest = {}): Promise<MemoryExport> {
     return this.client.postJson("/v1/memory/export", { ...req });
   }
@@ -296,6 +332,18 @@ export class KnowledgeClient {
 
   ingest(req: KnowledgeIngestRequest): Promise<KnowledgeIngestResult> {
     return this.client.postJson("/v1/knowledge/ingest", { ...req });
+  }
+
+  ingestBatch(req: KnowledgeIngestBatchRequest): Promise<KnowledgeIngestBatchResult> {
+    return this.client.postJson("/v1/knowledge/ingest_batch", { ...req });
+  }
+
+  operation(req: KnowledgeOperationRequest): Promise<KnowledgeOperation> {
+    return this.client.postJson("/v1/knowledge/operation", { ...req });
+  }
+
+  context(req: KnowledgeContextRequest): Promise<KnowledgeContext> {
+    return this.client.postJson("/v1/knowledge/context", { ...req });
   }
 
   search(req: KnowledgeSearchRequest): Promise<KnowledgeSearchResult> {

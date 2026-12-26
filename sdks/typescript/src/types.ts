@@ -1,5 +1,7 @@
 export const FORGET_SOURCES_LIMIT = 1000;
 export const SOURCE_ALLOWLIST_LIMIT = 1000;
+export const SEARCH_SOURCE_LIMIT = 20_000;
+export const INGEST_BATCH_LIMIT = 1000;
 
 export interface Scope {
   user?: string;
@@ -89,6 +91,13 @@ export interface MemoryReadRequest {
 export interface MemoryEntry {
   entryId: string;
   text: string;
+  kind?: string;
+  fields?: Record<string, string>;
+  sources?: string[];
+  expiresAt?: string;
+  expired?: boolean;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface MemoryFile {
@@ -214,6 +223,75 @@ export interface MemoryForgetResult {
   receipt: ForgetReceipt;
 }
 
+export interface MemoryEntryAddRequest {
+  scope?: Scope;
+  path?: string;
+  memory_id?: string;
+  text: string;
+  kind?: string;
+  fields?: Readonly<Record<string, string>>;
+  sources?: readonly string[];
+  expires_at?: string;
+  keep_newest?: number;
+  description?: string;
+  idempotency_key?: string;
+}
+
+export interface MemoryEntryAddResult extends WriteOutcome {
+  entry: MemoryEntry;
+  created: boolean;
+  merged: boolean;
+  droppedSources: number;
+  trimmed: string[];
+  expired: string[];
+}
+
+export interface MemoryEntryListRequest {
+  scope?: Scope;
+  path?: string;
+  memory_id?: string;
+  kind?: string;
+  include_expired?: boolean;
+}
+
+export interface MemoryEntryList {
+  scope: string;
+  memoryId: string;
+  path: string;
+  revisionId: string;
+  entries: MemoryEntry[];
+  expired: number;
+}
+
+export interface MemoryEntryUpdateRequest {
+  scope?: Scope;
+  path?: string;
+  memory_id?: string;
+  entry_id: string;
+  text?: string;
+  kind?: string;
+  fields?: Readonly<Record<string, string>>;
+  sources?: readonly string[];
+  expires_at?: string;
+  expected_revision_id?: string;
+}
+
+export interface MemoryEntryUpdateResult extends WriteOutcome {
+  entry: MemoryEntry;
+}
+
+export interface MemoryEntryRemoveRequest {
+  scope?: Scope;
+  path?: string;
+  memory_id?: string;
+  entry_ids: readonly string[];
+  expected_revision_id?: string;
+}
+
+export interface MemoryEntryRemoveResult extends WriteOutcome {
+  removed: string[];
+}
+
 export interface MemoryExportRequest {
   scope?: Scope;
   instruction_files?: "refuse" | "skip" | "allow_marked";
@@ -253,6 +331,7 @@ export interface KnowledgeIngestRequest {
   episodes?: readonly Episode[];
   metadata?: Readonly<Record<string, string>>;
   replace?: boolean;
+  priority?: "interactive" | "bulk";
 }
 
 export interface IngestReport {
@@ -273,6 +352,108 @@ export interface KnowledgeIngestResult {
   report: IngestReport;
   jobs?: unknown;
   enrichment?: unknown;
+}
+
+export interface BatchDocument
+  extends Omit<KnowledgeIngestRequest, "scope" | "source_id" | "priority"> {
+  source_id: string;
+}
+
+export interface KnowledgeIngestBatchRequest {
+  scope?: Scope;
+  operation_id?: string;
+  idempotency_key?: string;
+  documents: readonly BatchDocument[];
+  final?: boolean;
+}
+
+export type DocumentState = "stored" | "indexed" | "unchanged" | "failed";
+
+export interface DocumentResult {
+  sourceId: string;
+  state: DocumentState | (string & {});
+  error?: { code: string; reason?: string; message: string };
+}
+
+export interface KnowledgeIngestBatchResult {
+  scope: string;
+  operationId: string;
+  closed: boolean;
+  documents: DocumentResult[];
+}
+
+export interface KnowledgeOperationRequest {
+  scope?: Scope;
+  operation_id: string;
+  state?: DocumentState;
+  after?: number;
+  limit?: number;
+}
+
+export interface KnowledgeOperation {
+  scope: string;
+  operationId: string;
+  state: "open" | "indexing" | "complete" | (string & {});
+  counts: {
+    total: number;
+    stored: number;
+    indexed: number;
+    unchanged: number;
+    failed: number;
+  };
+  documents: DocumentResult[];
+  nextAfter?: number | null;
+}
+
+export type ContextSection = "profile" | "facts" | "summaries" | "excerpts";
+
+export interface KnowledgeContextRequest {
+  scope?: Scope;
+  query: string;
+  budget_tokens?: number;
+  as_of?: string;
+  valid_at?: string;
+  source_ids?: readonly string[];
+  collections?: readonly string[];
+  include?: readonly ContextSection[];
+}
+
+export interface SectionReport {
+  state:
+    | "included"
+    | "empty"
+    | "over_budget"
+    | "unavailable"
+    | "not_requested"
+    | (string & {});
+  items: number;
+  omitted: number;
+  reason?: string;
+}
+
+export interface ContextSource {
+  section: ContextSection;
+  id: string;
+  source_id: string;
+  source_title: string;
+  episode_id?: string;
+  occurred_at?: string;
+}
+
+export interface KnowledgeContext {
+  scope: string;
+  status: "ok" | "nothing_relevant" | (string & {});
+  text: string;
+  tokens: number;
+  sections: Partial<Record<ContextSection, SectionReport>>;
+  sources: ContextSource[];
+  relevance: {
+    basis: "reranker" | "similarity" | "none" | (string & {});
+    score: number | null;
+    cutoff: number | null;
+  };
+  degraded: string[];
+  allowance?: Allowance | null;
 }
 
 export interface KnowledgeSearchRequest {
@@ -404,6 +585,7 @@ export interface KnowledgeSummary {
   summary: string;
   model: string;
   usage: TokenUsage;
+  reused?: boolean;
 }
 
 export interface KnowledgeForgetSourceRequest {
@@ -447,4 +629,24 @@ export interface KnowledgeRebuildResult {
   scope: string;
   queued: number;
   jobs?: unknown;
+}
+
+export interface ScopeDeleteRequest {
+  scope?: Scope;
+  all_projects?: boolean;
+  confirm: string;
+}
+
+export interface ScopeDeleteResult {
+  scope: string;
+  allProjects: boolean;
+  memory: { trees: number; files: number; revisions: number };
+  knowledge: {
+    sources: number;
+    episodes: number;
+    chunks: number;
+    facts: number;
+    vectorsDeleted: number;
+    vectorsDeferred: number;
+  };
 }

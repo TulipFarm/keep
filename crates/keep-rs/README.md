@@ -111,6 +111,7 @@ Construct a `Scope` and pass it to `client.scope(...)`:
 | `scope` | `(&self, scope: Scope) -> ScopedClient<'_>` | Borrow a scoped view (`scoped.scope()`, `scoped.memory()`, `scoped.knowledge()`). |
 | `memory` | `(&self) -> MemoryClient<'_>` | Access unscoped Memory operations. |
 | `knowledge` | `(&self) -> KnowledgeClient<'_>` | Access unscoped Knowledge operations. |
+| `delete_scope` | `(&self, req: ScopeDeleteRequest) -> Result<ScopeDeleteResult>` | Permanently erase one user and project, or every project of a user with `.all_projects(true)`. The confirmation must repeat the scope, such as `user:alex/project:demo` or `user:alex`. Needs an administrator token when the server uses tokens. |
 | `health` | `(&self) -> Result<HealthInfo>` | `GET /v1/health` (unauthenticated). |
 | `ready` | `(&self) -> Result<HealthInfo>` | `GET /v1/health/ready` (unauthenticated). |
 | `tools` | `(&self) -> Result<Vec<ToolDescriptor>>` | `GET /v1/tools` (authenticated). |
@@ -131,6 +132,10 @@ Construct a `Scope` and pass it to `client.scope(...)`:
 | `delete` | `(&self, req: MemoryDeleteRequest) -> Result<WriteOutcome>` | Move a file to trash using `expected_revision_id`. |
 | `restore` | `(&self, target: MemoryTarget) -> Result<WriteOutcome>` | Restore a trashed file. |
 | `forget` | `(&self, req: MemoryForgetRequest) -> Result<ForgetReceipt>` | Permanently erase a file (`::file`), entry (`::entry`), or exact text (`::text`, optionally scoped with `.in_file`). |
+| `add_entry` | `(&self, req: MemoryEntryAddRequest) -> Result<EntryWriteOutcome>` | Add one entry to a file, with optional `kind`, `field`, `source`, `expires_at`, `keep_newest`, `description`, `idempotency_key`. An entry that says the same thing is merged instead of repeated. |
+| `list_entries` | `(&self, req: MemoryEntryListRequest) -> Result<MemoryEntries>` | List a file's entries, newest first (`kind`, `include_expired`). |
+| `update_entry` | `(&self, req: MemoryEntryUpdateRequest) -> Result<EntryWriteOutcome>` | Change one entry by id. `clear_kind` and `clear_expiry` remove those values. |
+| `remove_entries` | `(&self, req: MemoryEntryRemoveRequest) -> Result<EntryWriteOutcome>` | Remove up to 128 entries by id. |
 | `export` | `(&self, req: MemoryExportRequest) -> Result<MemoryExport>` | Export live memory files with `InstructionFilesPolicy` (`Refuse`, `Skip`, `AllowMarked`). |
 
 ```rust
@@ -174,7 +179,10 @@ let ctx = scoped
 
 | Method | Signature | Description |
 | --- | --- | --- |
-| `ingest` | `(&self, req: KnowledgeIngestRequest) -> Result<KnowledgeIngestResult>` | Ingest `::document(text)` or `::episodes(vec)` with `source_id`, `title`, `collection`, `kind`, `occurred_at`, `metadata`, `replace`. |
+| `ingest` | `(&self, req: KnowledgeIngestRequest) -> Result<KnowledgeIngestResult>` | Ingest `::document(text)` or `::episodes(vec)` with `source_id`, `title`, `collection`, `kind`, `occurred_at`, `metadata`, `replace`, `priority` (`IngestPriority::Interactive` or `Bulk`). |
+| `ingest_batch` | `(&self, req: KnowledgeIngestBatchRequest) -> Result<KnowledgeIngestBatchResult>` | Import up to `INGEST_BATCH_LIMIT` (`1000`) documents. Send more with the same `operation_id`, and `.last(true)` on the last call. |
+| `operation` | `(&self, req: KnowledgeOperationRequest) -> Result<KnowledgeOperation>` | Follow an import: its state, counts and documents (`state`, `after`, `limit`). |
+| `context` | `(&self, req: KnowledgeContextRequest) -> Result<KnowledgeContext>` | Build ready-to-use text for a prompt with its sources, or `ContextStatus::NothingRelevant` (`budget_tokens`, `as_of`, `valid_at`, `source_ids`, `collections`, `include`). |
 | `search` | `(&self, req: KnowledgeSearchRequest) -> Result<KnowledgeSearchResult>` | Hybrid search with `limit`, `budget_tokens`, `as_of`, `valid_at`, `source_ids`, `collections`. |
 | `fetch` | `(&self, req: KnowledgeFetchRequest) -> Result<serde_json::Value>` | Fetch full evidence for a `chunk_...` or `fact_...` id. |
 | `cite` | `(&self, req: KnowledgeCiteRequest) -> Result<KnowledgeCitations>` | Resolve citations for a hit or evidence id. |
@@ -186,7 +194,9 @@ let ctx = scoped
 | `forget_sources` | `(&self, source_ids: Vec<String>) -> Result<KnowledgeForgetSourcesResult>` | Permanently erase up to `FORGET_SOURCES_LIMIT` (`1000`) sources in one call. |
 | `rebuild_projection` | `(&self) -> Result<KnowledgeRebuildResult>` | Re-project all chunks and facts in the scope into the vector index. |
 
-Exported constants: `DEFAULT_CONNECT_TIMEOUT` (`10s`), `DEFAULT_TIMEOUT` (`60s`), `FORGET_SOURCES_LIMIT` (`1000`), `SOURCE_ALLOWLIST_LIMIT` (`1000`).
+Exported constants: `DEFAULT_CONNECT_TIMEOUT` (`10s`), `DEFAULT_TIMEOUT` (`60s`), `FORGET_SOURCES_LIMIT` (`1000`), `INGEST_BATCH_LIMIT` (`1000`), `SEARCH_SOURCE_LIMIT` (`20000`, the most `source_ids` for `search` and `context`), `SOURCE_ALLOWLIST_LIMIT` (`1000`, for the other calls).
+
+`delete_scope`, the entry methods, `ingest_batch`, `operation`, `context`, `priority` and the `SEARCH_SOURCE_LIMIT` need Keep 0.4.0 or later.
 
 ```rust
 use keep_rs::{Episode, KnowledgeCiteRequest, KnowledgeIngestRequest, KnowledgeSearchRequest};
@@ -220,6 +230,46 @@ if let Some(hit) = search.hits.first() {
         .cite(KnowledgeCiteRequest::new(&hit.item.id))
         .await?;
     println!("{} citation(s)", citations.citations.len());
+}
+```
+
+Import many documents and wait until they can be searched:
+
+```rust
+use keep_rs::{
+    BatchDocument, ContextStatus, KnowledgeContextRequest, KnowledgeIngestBatchRequest,
+    KnowledgeOperationRequest, OperationState,
+};
+
+let started = scoped
+    .knowledge()
+    .ingest_batch(
+        KnowledgeIngestBatchRequest::new(vec![
+            BatchDocument::text("handbook-travel", "Book trains two weeks ahead."),
+            BatchDocument::text("handbook-leave", "Ask for leave a month ahead."),
+        ])
+        .idempotency_key("handbook-2026-04")
+        .last(true),
+    )
+    .await?;
+
+loop {
+    let operation = scoped
+        .knowledge()
+        .operation(KnowledgeOperationRequest::new(&started.operation_id))
+        .await?;
+    if operation.state == OperationState::Complete {
+        break;
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+}
+
+let context = scoped
+    .knowledge()
+    .context(KnowledgeContextRequest::new("How early do I book a train?"))
+    .await?;
+if context.status == ContextStatus::Ok {
+    println!("{}", context.text);
 }
 ```
 
