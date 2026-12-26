@@ -3,6 +3,41 @@
 All notable changes to Keep. Versions follow [Semantic Versioning](https://semver.org), and each release is
 published as `ghcr.io/tulipfarm/keep:<version>`.
 
+## [0.4.0](https://github.com/TulipFarm/keep/releases/tag/v0.4.0) - 2026-12-26
+
+### Features
+
+- Erase a whole scope with scope_delete ([#43](https://github.com/TulipFarm/keep/pull/43))
+- Add content-free metrics and OpenTelemetry export ([#41](https://github.com/TulipFarm/keep/pull/41))
+- **server:** Accept up to 20,000 source ids in knowledge_search ([#45](https://github.com/TulipFarm/keep/pull/45))
+- **mcp:** Start a stopped local Keep, and add keep_init ([#46](https://github.com/TulipFarm/keep/pull/46))
+- Run interactive work before bulk imports ([#47](https://github.com/TulipFarm/keep/pull/47))
+- Import documents in bulk as one operation ([#48](https://github.com/TulipFarm/keep/pull/48))
+- Keep a source's summary and reuse it until the source changes ([#49](https://github.com/TulipFarm/keep/pull/49))
+- Build cited context for a question ([#52](https://github.com/TulipFarm/keep/pull/52))
+- Save one memory at a time, with a kind, sources and an expiry ([#53](https://github.com/TulipFarm/keep/pull/53))
+- Keep everything in one SQLite file ([#54](https://github.com/TulipFarm/keep/pull/54))
+- Add keep doctor and keep backup ([#55](https://github.com/TulipFarm/keep/pull/55))
+- Install Keep without Docker or Rust ([#56](https://github.com/TulipFarm/keep/pull/56))
+- **sdk:** Cover the 0.4.0 tools in Rust, TypeScript and Python ([#57](https://github.com/TulipFarm/keep/pull/57))
+
+### Bug fixes
+
+- **knowledge:** Index an item once when several jobs name it ([#39](https://github.com/TulipFarm/keep/pull/39))
+- **postgres:** Return every requested vector match ([#40](https://github.com/TulipFarm/keep/pull/40))
+- **knowledge:** Erase facts whose source is forgotten mid-extraction ([#42](https://github.com/TulipFarm/keep/pull/42))
+- **deploy:** Stop a timed-out health check from restarting Postgres ([#44](https://github.com/TulipFarm/keep/pull/44))
+- Keep the batch limit when claiming jobs ([#51](https://github.com/TulipFarm/keep/pull/51))
+
+### Performance
+
+- Find entities by name through the indexes ([#50](https://github.com/TulipFarm/keep/pull/50))
+
+### Other changes
+
+- License Keep and its SDKs under MIT ([#37](https://github.com/TulipFarm/keep/pull/37))
+- Reword sample text ([#38](https://github.com/TulipFarm/keep/pull/38))
+
 ## [0.3.2](https://github.com/TulipFarm/keep/releases/tag/v0.3.2) - 2026-12-15
 
 ### Features
