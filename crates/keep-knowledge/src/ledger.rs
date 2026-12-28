@@ -323,6 +323,7 @@ pub trait Ledger: Send + Sync {
         ns: &str,
         succeeded: bool,
     ) -> Result<JobCounts>;
+    async fn has_pending_jobs(&self, corpus: &str, partition: &str, ns: &str) -> Result<bool>;
     async fn job_queue(&self, now: Time) -> Result<JobQueue>;
     async fn prune_jobs(&self, state: JobState, before: Time, limit: usize) -> Result<usize>;
     async fn drop_orphan_jobs(&self, corpus: &str) -> Result<usize>;

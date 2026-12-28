@@ -441,8 +441,8 @@ impl KeepService {
         let count = pending.len();
         for ((corpus, partition), (scope, lane)) in pending {
             let done = matches!(
-                self.knowledge.job_counts(&corpus, &partition).await,
-                Ok(c) if c.pending == 0
+                self.knowledge.has_pending_jobs(&corpus, &partition).await,
+                Ok(false)
             );
             if done || lane == Lane::Interactive {
                 let _ = self.reconcile_learned_facts(&scope).await;

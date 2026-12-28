@@ -982,6 +982,12 @@ impl Knowledge {
             .await
     }
 
+    pub async fn has_pending_jobs(&self, corpus: &str, partition: &str) -> Result<bool> {
+        self.ledger
+            .has_pending_jobs(corpus, partition, &namespace(corpus, partition))
+            .await
+    }
+
     pub async fn job_queue(&self) -> Result<(JobQueue, Time)> {
         let now = self.clock.now();
         Ok((self.ledger.job_queue(now).await?, now))

@@ -917,6 +917,10 @@ impl Ledger for MemoryLedger {
         Ok(counts)
     }
 
+    async fn has_pending_jobs(&self, corpus: &str, partition: &str, ns: &str) -> Result<bool> {
+        Ok(self.job_counts(corpus, partition, ns, false).await?.pending > 0)
+    }
+
     async fn job_queue(&self, now: Time) -> Result<JobQueue> {
         let s = self.lock();
         let mut queue = JobQueue::default();
