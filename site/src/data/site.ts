@@ -60,6 +60,12 @@ export const does: [string, string][] = [
   ["Receipts for every answer.", "Every fact links back to the note or chat behind it."],
 ];
 
+export const fandom = {
+  heading: "See how Keep files a fandom",
+  lead: "We gave Keep 142 pages of the Harry Potter Wiki. It read them into the people, places and things they name, the facts about each, and the page each fact came from. Click any dot.",
+  hint: "Scroll to zoom · drag to move · click a dot",
+};
+
 export const where = {
   heading: "Runs where you want",
   lead: "On your laptop or your own server. No hosted service.",

@@ -1,6 +1,6 @@
 ---
 import { logos } from "../data/logos";
-import { hero, sections, repo, docs, flow, does, demo, setupPrompt, where, install, faq, inside } from "../data/site";
+import { hero, sections, repo, docs, flow, does, demo, setupPrompt, where, install, faq, inside, fandom } from "../data/site";
 import { sh, esc } from "../data/highlight";
 import TimeMachine from "./TimeMachine.astro";
 import Copy from "./Copy.astro";
@@ -9,6 +9,7 @@ import ArchitectureDiagram from "./ArchitectureDiagram.astro";
 import TemporalDiagram from "./TemporalDiagram.astro";
 import HubDiagram from "./HubDiagram.astro";
 import Faq from "./Faq.astro";
+import FandomGraph from "./FandomGraph.astro";
 
 const s = Object.fromEntries(sections.map((x) => [x.id, x]));
 const half = Math.ceil(faq.length / 2);
@@ -130,6 +131,11 @@ const half = Math.ceil(faq.length / 2);
       <a class="link" href={s["open-source"].link![1]}>{s["open-source"].link![0]}</a>
     </article>
   </div>
+</section>
+
+<section class="wrap sec" id="fandom" aria-labelledby="fandom-h">
+  <div class="sec-head"><h2 id="fandom-h">{fandom.heading}</h2><p>{fandom.lead}</p></div>
+  <FandomGraph />
 </section>
 
 <section class="band" id="install" aria-labelledby="install-h">

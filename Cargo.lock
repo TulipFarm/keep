@@ -1624,6 +1624,7 @@ dependencies = [
  "clap",
  "futures-util",
  "hex",
+ "keep-core",
  "keep-knowledge",
  "keep-ledger",
  "keep-memory",

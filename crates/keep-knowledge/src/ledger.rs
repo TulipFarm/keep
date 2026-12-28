@@ -170,6 +170,13 @@ pub struct IndexInputs {
     pub entities: Vec<EntityStat>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GraphSlice {
+    pub sources: Vec<Source>,
+    pub facts: Vec<Fact>,
+    pub entities: Vec<Entity>,
+    pub truncated: bool,
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PurgeReport {
     pub partition: String,
@@ -347,6 +354,7 @@ pub trait Ledger: Send + Sync {
         partitions: &[String],
         collections: &[String],
     ) -> Result<Vec<String>>;
+    async fn graph(&self, corpus: &str, partitions: &[String], limit: usize) -> Result<GraphSlice>;
     async fn partition_sources(
         &self,
         corpus: &str,

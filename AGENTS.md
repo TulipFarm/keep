@@ -48,6 +48,9 @@ cargo test --workspace --locked                         # offline suite
 cargo run -p keep-bench -- dry-run fixtures/manifests/longmemeval-mock.toml
 cargo run -p keep-server -- --project demo mcp          # MCP stdio, in-memory
 cargo run -p keep-server -- --project demo serve        # HTTP on 127.0.0.1:7357
+cargo run -p keep-server -- --project demo mcp --server http://127.0.0.1:7357
+cargo run -p keep-server -- --project demo serve --dev  # graph view on /dev/graph
+(cd crates/keep-server/dev-ui && pnpm install && pnpm check && pnpm build)  # commit dist/graph.js
 cargo run -p keep-server -- --storage sqlite --sqlite-path /tmp/demo.db serve  # kept in one file
 ```
 

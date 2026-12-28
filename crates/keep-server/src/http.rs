@@ -105,6 +105,7 @@ pub struct ServeConfig {
     pub max_body_bytes: usize,
     pub tls: Option<Arc<rustls::ServerConfig>>,
     pub insecure_http: bool,
+    pub dev: bool,
     pub metrics_bind: Option<SocketAddr>,
 }
 
@@ -115,12 +116,16 @@ pub async fn serve(service: Arc<KeepService>, config: ServeConfig) -> anyhow::Re
         max_body_bytes,
         tls,
         insecure_http,
+        dev,
         metrics_bind,
     } = config;
     if let Some(warning) = check_bind(&bind, !auth.is_open(), tls.is_some(), insecure_http)
         .map_err(anyhow::Error::msg)?
     {
         eprintln!("keep: warning: {warning}");
+    }
+    if dev {
+        crate::config::check_dev(&bind, auth.is_open()).map_err(anyhow::Error::msg)?;
     }
     let telemetry = service.telemetry().cloned();
     if let (Some(bind), Some(t)) = (metrics_bind, &telemetry) {
@@ -137,7 +142,15 @@ pub async fn serve(service: Arc<KeepService>, config: ServeConfig) -> anyhow::Re
             "required"
         }
     );
-    let app = router(service, auth, max_body_bytes);
+    let mut app = router(service.clone(), auth, max_body_bytes);
+    if dev {
+        app = app.merge(crate::dev::routes(service));
+        eprintln!(
+            "keep: graph view on {}://{}/dev/graph",
+            if tls.is_some() { "https" } else { "http" },
+            tcp.local_addr()?
+        );
+    }
     match tls {
         Some(config) => {
             axum::serve(TlsListener::new(tcp, config)?, app)
@@ -324,7 +337,7 @@ fn guard_open(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
     }
 }
 
-fn is_loopback_host(host: &str) -> bool {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
     let name = if let Some(rest) = host.strip_prefix('[') {
         match rest.split_once(']') {
             Some((ip, port)) if port.is_empty() || port.starts_with(':') => ip,

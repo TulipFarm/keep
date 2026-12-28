@@ -7,9 +7,9 @@ use keep_sqlite::{BACKEND, Db, Floats, Json, Micros, Migration, Query as _, Tx, 
 use keep_store::ScoredId;
 
 use crate::ledger::{
-    ApplyOutcome, ChangeSet, EntityStat, IndexInputs, IngestBatch, IngestReport, KnowledgeError,
-    Ledger, MAX_JOB_ATTEMPTS, Projection, PurgeReport, Result, Revision, SourceStat, StoredVector,
-    normalize_name, retry_delay, revision_plan,
+    ApplyOutcome, ChangeSet, EntityStat, GraphSlice, IndexInputs, IngestBatch, IngestReport,
+    KnowledgeError, Ledger, MAX_JOB_ATTEMPTS, Projection, PurgeReport, Result, Revision,
+    SourceStat, StoredVector, normalize_name, retry_delay, revision_plan,
 };
 use crate::memory_ledger::{LEASE_SECONDS, splice_versions};
 use crate::model::{
@@ -1895,6 +1895,57 @@ impl Ledger for SqliteLedger {
                     (corpus, list(partitions), list(collections)),
                     first,
                 )?)
+            })
+            .await
+    }
+
+    async fn graph(&self, corpus: &str, partitions: &[String], limit: usize) -> Result<GraphSlice> {
+        let partitions = list(partitions);
+        self.db
+            .read(|c| {
+                let sources = c.all(
+                    "SELECT * FROM knowledge_sources
+                     WHERE corpus = ?1 AND partition_label IN (SELECT value FROM json_each(?2))
+                     ORDER BY id",
+                    (corpus, &partitions),
+                    source_row,
+                )?;
+                let mut ids: Vec<String> = c.all(
+                    "SELECT f.id FROM knowledge_facts f
+                     WHERE f.corpus = ?1
+                       AND f.partition_label IN (SELECT value FROM json_each(?2))
+                       AND EXISTS (SELECT 1 FROM knowledge_fact_versions v
+                                   WHERE v.corpus = f.corpus AND v.fact_id = f.id
+                                     AND v.invalidated_at IS NULL)
+                     ORDER BY (SELECT max(recorded_at) FROM (
+                         SELECT v.recorded_at FROM knowledge_fact_versions v
+                         WHERE v.corpus = f.corpus AND v.fact_id = f.id
+                         UNION ALL
+                         SELECT e.recorded_at FROM knowledge_evidence e
+                         WHERE e.corpus = f.corpus AND e.fact_id = f.id)) DESC, f.id
+                     LIMIT ?3",
+                    (corpus, &partitions, limit as i64 + 1),
+                    first,
+                )?;
+                let truncated = ids.len() > limit;
+                ids.truncate(limit);
+                let facts = load_facts(c, corpus, &ids)?;
+                let named: BTreeSet<&str> = facts
+                    .iter()
+                    .flat_map(|f| {
+                        std::iter::once(f.subject.as_str()).chain(f.object_entity.as_deref())
+                    })
+                    .collect();
+                let mut entities = Vec::with_capacity(named.len());
+                for id in named {
+                    entities.extend(load_entity(c, corpus, id, None)?);
+                }
+                Ok(GraphSlice {
+                    sources,
+                    facts,
+                    entities,
+                    truncated,
+                })
             })
             .await
     }
