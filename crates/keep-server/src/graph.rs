@@ -1,7 +1,3 @@
-//! The graph the dev view and the site demo draw: Knowledge entities,
-//! facts, sources and collections, and the Memory tree, as one list of
-//! nodes and edges.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use keep_core::memory::Category;
@@ -10,8 +6,6 @@ use keep_knowledge::model::FactStatus;
 use keep_memory::service::FileView;
 use serde::Serialize;
 
-/// Shortest entity name a Memory file or fact value is matched against, so
-/// short names such as "Al" do not link everything.
 const MIN_MENTION_CHARS: usize = 4;
 
 #[derive(Debug, Default, Serialize)]
@@ -28,7 +22,6 @@ pub struct Node {
     pub id: String,
     pub kind: &'static str,
     pub label: String,
-    /// Entity kind, a source's collection or a file's category.
     pub group: String,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub data: BTreeMap<&'static str, serde_json::Value>,
@@ -44,7 +37,6 @@ pub struct Edge {
     pub label: String,
 }
 
-/// The Memory side of a scope: its categories and live files.
 pub struct MemoryTree<'a> {
     pub categories: &'a [Category],
     pub files: &'a [FileView],
@@ -157,7 +149,6 @@ pub fn build(scope: String, slice: &GraphSlice, memory: MemoryTree<'_>) -> Graph
     g
 }
 
-/// Every entity name and alias long enough to match, lowercased.
 fn entity_names(slice: &GraphSlice) -> Vec<(String, &str)> {
     slice
         .entities
@@ -171,9 +162,6 @@ fn entity_names(slice: &GraphSlice) -> Vec<(String, &str)> {
         .collect()
 }
 
-/// Links an entity to each other entity a fact value names, such as
-/// "companion: Harry Potter". The extractor keeps such values as text, so
-/// without this a document's entities would stand apart. One edge per pair.
 fn add_names(g: &mut Graph, values: &[(&str, &str, String)], names: &[(String, &str)]) {
     let mut seen: BTreeSet<(&str, &str)> = g
         .edges
@@ -293,7 +281,6 @@ fn add_memory(g: &mut Graph, slice: &GraphSlice, memory: MemoryTree<'_>, names: 
     }
 }
 
-/// Whether `name` occurs in `text` as whole words.
 fn mentions(text: &str, name: &str) -> bool {
     let boundary = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
     text.match_indices(name).any(|(at, m)| {

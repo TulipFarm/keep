@@ -1,6 +1,3 @@
-//! Scoring protocols and exports for external harnesses, end to end on
-//! the offline fixtures.
-
 mod common;
 
 use common::{fixture_manifest, write_manifest};
@@ -25,8 +22,6 @@ fn opts(mode: Mode, root: Option<&std::path::Path>) -> RunOptions {
     }
 }
 
-/// A fixture manifest under a protocol, with that protocol's prompt
-/// versions and a context window large enough for its prompts.
 fn with_protocol(fixture: &str, name: ProtocolName, split: &str) -> String {
     fixture_manifest(fixture)
         .replace(
@@ -71,15 +66,11 @@ async fn mem0_locomo_scores_categories_one_to_four_only() {
     assert_eq!(rec.prompts.len(), 3);
     assert!(rec.upstream_commit.len() == 40);
 
-    // The mock answers in Mem0's format and the judge returns its JSON
-    // label, so every answered question gets a verdict.
     let summary = report::summarize(&out.meta, &lm.manifest, &out.records);
     let p = summary.protocol.as_ref().expect("protocol section");
     let full = p.arms.iter().find(|a| a.arm == "oracle-evidence").unwrap();
     assert!(full.overall.n > 0);
     assert!(full.overall.accuracy.unwrap() > 0.5, "{full:?}");
-    // Only questions the arm could not answer (dangling fixture evidence)
-    // go unscored, and they count as wrong.
     let unanswered = out
         .records
         .iter()
@@ -123,7 +114,6 @@ async fn longmemeval_official_reports_types_abstention_and_task_average() {
             "{k}"
         );
     }
-    // Judge prompts are the official per-type templates.
     let judged = out
         .records
         .iter()
@@ -199,7 +189,6 @@ async fn full_split_needs_explicit_holdout_consumption() {
     assert!(ids(&all).len() > ids(&dev).len());
     assert!(ids(&dev).is_subset(&ids(&all)));
 
-    // A dry run calls no model and may size the full set.
     let est = dryrun::dry_run(&lm).await.unwrap();
     assert!(est.consumes_holdout);
 }
@@ -223,7 +212,6 @@ async fn protocol_validation_rejects_mismatches() {
     assert!(e.contains("protocol.split"), "{e}");
     assert!(errors(with_protocol(LOCOMO, ProtocolName::Mem0Locomo, "dev")).is_empty());
 
-    // The manifest must name the protocol's prompt versions.
     let lm = load_text(
         tmp.path(),
         &with_protocol(LOCOMO, ProtocolName::Mem0Locomo, "dev").replace(
@@ -272,9 +260,6 @@ async fn locomo_export_matches_the_mem0_harness_layout() {
     )
     .unwrap();
 
-    // Re-derive the harness's expected items exactly as its evaluate-only
-    // mode does: conv index in the file, qa index in that conversation's
-    // list, categories 1-4.
     let mut expected = Vec::new();
     for (ci, conv) in dataset.as_array().unwrap().iter().enumerate() {
         for (qi, qa) in conv["qa"].as_array().unwrap().iter().enumerate() {
@@ -326,7 +311,6 @@ async fn locomo_export_matches_the_mem0_harness_layout() {
         serde_json::from_str(&std::fs::read_to_string(out.join("export.json")).unwrap()).unwrap();
     assert_eq!(meta["protocol"]["name"], "mem0-locomo");
     assert_eq!(meta["commands"].as_array().unwrap().len(), 2);
-    // Exports never overwrite.
     assert!(
         export::export(
             &lm,

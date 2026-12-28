@@ -1,14 +1,6 @@
-//! Local ONNX sentence embeddings through `fastembed`, so dense retrieval and
-//! the Knowledge arms can run without a paid embedding API.
-//!
-//! Model files are fetched once from the Hugging Face Hub at a pinned commit,
-//! checked against pinned SHA-256 digests, and cached on disk. Nothing is
-//! downloaded unless an embedder is constructed, and only builds with the
-//! `local-embeddings` feature contain this module.
-
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use fastembed::{
@@ -20,9 +12,8 @@ use sha2::{Digest, Sha256};
 use crate::ProviderDescriptor;
 use crate::chat::{ProviderError, Usage};
 use crate::embed::{EmbedResponse, Embedder};
+use crate::lane::{Lane, Pool};
 
-/// The files a sentence-transformer export needs, in the order fastembed
-/// takes them.
 pub const MODEL_FILES: [&str; 5] = [
     "onnx/model.onnx",
     "tokenizer.json",
@@ -37,15 +28,10 @@ pub enum LocalPooling {
     Mean,
 }
 
-/// Where ONNX Runtime runs the model.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LocalDevice {
-    /// The CPU execution provider only. The default: it is the fastest
-    /// measured choice for small models on Apple silicon, and it computes in
-    /// full `f32`.
     #[default]
     Cpu,
-    /// ONNX Runtime's automatic choice, which registers CoreML on macOS.
     Auto,
 }
 
@@ -65,33 +51,19 @@ impl std::str::FromStr for LocalDevice {
 
 #[derive(Clone, Debug)]
 pub struct LocalEmbedConfig {
-    /// Hugging Face repository, e.g. `BAAI/bge-small-en-v1.5`.
     pub repo: String,
-    /// Full commit hash; branch names are rejected.
     pub revision: String,
-    /// `sha256:<hex>` for each entry of [`MODEL_FILES`], in order.
     pub sha256: Vec<String>,
     pub dimensions: usize,
     pub pooling: LocalPooling,
     pub max_length: usize,
     pub cache_dir: PathBuf,
     pub device: LocalDevice,
-    /// ONNX Runtime intra-op threads per session; `None` picks
-    /// [`default_parallelism`].
     pub intra_threads: Option<usize>,
-    /// Model sessions that embed texts in parallel; `None` picks
-    /// [`default_parallelism`].
     pub sessions: Option<usize>,
-    /// Let ONNX Runtime's worker threads busy-wait for more work after each
-    /// run. Slightly faster for back-to-back runs, but it burns CPU while
-    /// idle, so it is off unless asked for.
     pub allow_spinning: bool,
 }
 
-/// Sessions and threads per session when none are configured: at most
-/// half the host's available cores (at least one), up to three threads per
-/// session and one session per group of threads, so embedding never takes
-/// the whole machine from the database and other services beside it.
 pub fn default_parallelism() -> (usize, usize) {
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
     parallelism_for_cores(cores)
@@ -103,17 +75,13 @@ fn parallelism_for_cores(cores: usize) -> (usize, usize) {
     ((budget / threads).max(1), threads)
 }
 
-/// ONNX Runtime session settings that stop worker threads spinning.
 pub(crate) const NO_SPIN: [(&str, &str); 2] = [
     ("session.intra_op.allow_spinning", "0"),
     ("session.inter_op.allow_spinning", "0"),
 ];
 
-/// Hugging Face repository of the default local model.
 pub const BGE_SMALL_EN_V1_5_REPO: &str = "BAAI/bge-small-en-v1.5";
-/// The pinned commit of [`BGE_SMALL_EN_V1_5_REPO`].
 pub const BGE_SMALL_EN_V1_5_REVISION: &str = "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a";
-/// Its output size.
 pub const BGE_SMALL_EN_V1_5_DIMENSIONS: usize = 384;
 const BGE_SMALL_EN_V1_5_SHA256: [&str; 5] = [
     "828e1496d7fabb79cfa4dcd84fa38625c0d3d21da474a00f08db0f559940cf35",
@@ -124,8 +92,6 @@ const BGE_SMALL_EN_V1_5_SHA256: [&str; 5] = [
 ];
 
 impl LocalEmbedConfig {
-    /// `BAAI/bge-small-en-v1.5` (384 dimensions, CLS pooling) at a pinned
-    /// commit with pinned file digests, cached under `cache_dir`.
     pub fn bge_small_en_v1_5(cache_dir: PathBuf) -> Self {
         Self {
             repo: BGE_SMALL_EN_V1_5_REPO.into(),
@@ -145,10 +111,6 @@ impl LocalEmbedConfig {
         }
     }
 
-    /// Apply `KEEP_ONNX_DEVICE` (`cpu` or `auto`), `KEEP_ONNX_THREADS`,
-    /// `KEEP_ONNX_SESSIONS` and `KEEP_ONNX_SPIN` (`1`/`true` or
-    /// `0`/`false`) when they are set and non-empty. None of them changes
-    /// which model runs.
     pub fn with_env_overrides(mut self) -> Result<Self, ProviderError> {
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
         if let Some(d) = var("KEEP_ONNX_DEVICE") {
@@ -183,7 +145,6 @@ impl LocalEmbedConfig {
         Ok(self)
     }
 
-    /// `(sessions, threads per session)` after defaults.
     pub fn parallelism(&self) -> (usize, usize) {
         let (sessions, threads) = default_parallelism();
         (
@@ -192,7 +153,6 @@ impl LocalEmbedConfig {
         )
     }
 
-    /// Where the pinned files live: `<cache>/<repo>/<revision>/<file>`.
     pub fn model_dir(&self) -> PathBuf {
         self.cache_dir
             .join(self.repo.replace('/', "--"))
@@ -225,7 +185,6 @@ fn read_verified(path: &Path, want: &str) -> Result<Vec<u8>, ProviderError> {
     Ok(bytes)
 }
 
-/// Download any missing pinned files into the cache and verify every digest.
 pub async fn ensure_files(config: &LocalEmbedConfig) -> Result<Vec<Vec<u8>>, ProviderError> {
     ensure_pinned(
         &config.repo,
@@ -236,8 +195,6 @@ pub async fn ensure_files(config: &LocalEmbedConfig) -> Result<Vec<Vec<u8>>, Pro
     .await
 }
 
-/// Download any missing [`MODEL_FILES`] of `repo` at `revision` into `dir`
-/// and verify each against its pinned `sha256:<hex>` digest.
 pub(crate) async fn ensure_pinned(
     repo: &str,
     revision: &str,
@@ -291,20 +248,14 @@ pub(crate) async fn ensure_pinned(
     Ok(out)
 }
 
-/// Embeds each text in its own model run, so a text's vector depends only
-/// on the text and the model, never on which other texts shared the call
-/// (padding a batch to its longest text changes the floating-point
-/// reductions). Parallelism comes from several sessions instead, each
-/// taking the next text from a shared queue.
 pub struct LocalEmbedder {
-    sessions: Vec<Arc<Mutex<TextEmbedding>>>,
-    next_session: AtomicUsize,
+    sessions: Arc<Pool<TextEmbedding>>,
+    session_count: usize,
     descriptor: ProviderDescriptor,
     dimensions: usize,
 }
 
 impl LocalEmbedder {
-    /// Fetch (if needed), verify and load the pinned model.
     pub async fn load(config: LocalEmbedConfig) -> Result<Self, ProviderError> {
         let mut files = ensure_files(&config).await?;
         let tokenizer_config_file = files.pop().expect("five files");
@@ -339,18 +290,15 @@ impl LocalEmbedder {
         }
         let loaded = tokio::task::spawn_blocking(move || {
             (0..sessions)
-                .map(|_| {
-                    TextEmbedding::try_new_from_user_defined(model.clone(), options.clone())
-                        .map(|m| Arc::new(Mutex::new(m)))
-                })
+                .map(|_| TextEmbedding::try_new_from_user_defined(model.clone(), options.clone()))
                 .collect::<Result<Vec<_>, _>>()
         })
         .await
         .map_err(|e| config_err(format!("loading local embedding model panicked: {e}")))?
         .map_err(|e| config_err(format!("cannot load local embedding model: {e}")))?;
         Ok(Self {
-            sessions: loaded,
-            next_session: AtomicUsize::new(0),
+            session_count: loaded.len(),
+            sessions: Arc::new(Pool::new(loaded)),
             descriptor: ProviderDescriptor {
                 provider: "local-onnx".into(),
                 model: config.repo.clone(),
@@ -376,22 +324,20 @@ impl Embedder for LocalEmbedder {
         let _t = crate::timing::span("onnx.embed").items(texts.len());
         let texts: Arc<[String]> = texts.into();
         let next = Arc::new(AtomicUsize::new(0));
-        let workers = self.sessions.len().min(texts.len());
-        // Rotate the first session so concurrent callers spread out.
-        let first = self.next_session.fetch_add(1, Ordering::Relaxed);
+        let workers = self.session_count.min(texts.len());
+        let lane = Lane::current();
         let mut tasks = Vec::with_capacity(workers);
-        for w in 0..workers {
-            let session = self.sessions[(first + w) % self.sessions.len()].clone();
+        for _ in 0..workers {
+            let sessions = self.sessions.clone();
             let (texts, next) = (texts.clone(), next.clone());
             tasks.push(tokio::task::spawn_blocking(move || {
-                let mut m = session.lock().expect("embedding model lock");
                 let mut out = Vec::new();
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     if i >= texts.len() {
                         return Ok(out);
                     }
-                    let mut v = m.embed(&texts[i..=i], Some(1))?;
+                    let mut v = sessions.take(lane).embed(&texts[i..=i], Some(1))?;
                     out.push((i, v.pop().unwrap_or_default()));
                 }
             }));
@@ -484,8 +430,6 @@ mod tests {
         assert_eq!(parallelism_for_cores(20), (3, 3));
     }
 
-    /// Downloads about 130 MB. Run with
-    /// `KEEP_TEST_DOWNLOAD_MODELS=1 cargo test -p keep-providers --features local-embeddings`.
     #[tokio::test]
     async fn downloads_and_embeds_with_the_pinned_model() {
         let Some(cache) = std::env::var_os("KEEP_TEST_DOWNLOAD_MODELS").map(|_| {
@@ -511,8 +455,6 @@ mod tests {
         assert!((norm - 1.0).abs() < 1e-3);
     }
 
-    /// The model already in `KEEP_MODEL_CACHE`, or `None` to skip; never
-    /// downloads.
     fn cached_model() -> Option<LocalEmbedConfig> {
         let cache = PathBuf::from(std::env::var_os("KEEP_MODEL_CACHE")?);
         let c = LocalEmbedConfig::bge_small_en_v1_5(cache);
@@ -526,9 +468,7 @@ mod tests {
     fn passages() -> Vec<String> {
         (0..24)
             .map(|i| {
-                let words = [
-                    "meeting", "Tuesday", "budget", "flight", "garden", "invoice",
-                ];
+                let words = ["meeting", "Tuesday", "budget", "flight", "garden", "bill"];
                 (0..(3 + i * 7))
                     .map(|j| words[(i + j) % words.len()])
                     .collect::<Vec<_>>()
@@ -537,8 +477,6 @@ mod tests {
             .collect()
     }
 
-    /// Run with `KEEP_MODEL_CACHE=<dir holding the model> cargo test -p
-    /// keep-providers --features local-embeddings`.
     #[tokio::test]
     async fn vectors_do_not_depend_on_sessions_threads_or_call_grouping() {
         let Some(base) = cached_model() else {
@@ -566,8 +504,6 @@ mod tests {
         for r in &runs[1..] {
             assert_eq!(r, &runs[0], "sessions or threads changed vectors");
         }
-        // fastembed's own batching pads to the longest text; the vectors
-        // agree with one-text runs to float tolerance.
         let mut padded = TextEmbedding::try_new_from_user_defined(
             UserDefinedEmbeddingModel::new(
                 std::fs::read(base.model_dir().join(MODEL_FILES[0])).unwrap(),

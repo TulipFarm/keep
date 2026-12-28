@@ -1,39 +1,4 @@
 #!/usr/bin/env bash
-# Run the internal G0 go/no-go gate through the local GitHub Copilot CLI.
-#
-# These runs are NON-CANONICAL: the CLI adds a hidden system prompt and does
-# not pin the upstream model. The comparison is written with
-# --allow-non-canonical and stamped INTERNAL / NON-CANONICAL. No API key or
-# env file is needed; the signed-in `copilot` CLI makes the calls and is
-# billed in AI credits. Prints both dry-run estimates and asks for
-# confirmation before any model call. See docs/benchmarks/running-g0.md.
-#
-# The harness cannot resume a run: a manifest that is run again starts
-# over. To skip a manifest that already finished, point
-# KEEP_G0_LOCOMO_RUN or KEEP_G0_LONGMEMEVAL_RUN at its results directory.
-#
-# KEEP_G0_VERSION picks the manifests: 5 (default) runs the v5 manifests
-# with keep-mk5 and answer-v5 controls. 6 runs
-# manifests/g0/*-copilot-v6.toml, whose candidate is keep-mk6 (keep-mk4
-# answered with answer-v6, which writes working notes before its final
-# answer line) compared with dense-6k-v6, full-context-v6, keep-mk5 and
-# keep-mk4; its judge verdicts are cached and borderline answers get a
-# majority of three votes. 7 runs manifests/g0/*-copilot-v7.toml, whose
-# candidate is keep-mk7 (keep-mk6 answered with answer-v7, which adds
-# world-knowledge bridging, answers at the level of detail asked and
-# reasoned inferences) compared with dense-6k-v7, full-context-v7,
-# full-context-v6, keep-mk6, keep-mk5 and keep-mk4. 4 runs
-# manifests/g0/*-copilot-v4.toml, whose candidate is keep-mk4 (mk3 with
-# subject grounding, session summaries and answer-v4); it also compares it
-# with keep-mk3 and keep-mk2 and with dense-6k-v4 and full-context-v4, the
-# baselines answered with the same answer-v4 prompt. Its run extracts facts
-# and writes a summary for every session not yet in the cache before
-# building contexts; those calls count against the same
-# budget.max_ai_credits and the dry run prices them. 3 reruns
-# manifests/g0/*-copilot-v3.toml with keep-mk3 as the candidate (compared
-# with keep-mk2 and keep-mk1); 2 reruns manifests/g0/*-copilot-v2.toml with
-# keep-mk2 as the candidate; 1 reruns the original
-# manifests/g0/*-copilot.toml with keep-mk1 as the candidate.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -152,8 +117,6 @@ for i in "${!datasets[@]}"; do
 	out="results/internal-g0-copilot-${datasets[$i]}$suffix-$stamp"
 	echo
 	echo "== internal comparison: ${datasets[$i]} -> $out"
-	# Exit code 2 means the gate did not pass, which an internal comparison
-	# never does; the tables are what matter.
 	status=0
 	"$bench" compare --allow-non-canonical --run "${runs[$i]}" \
 		--candidate "$candidate" "${against[@]}" --out "$out" || status=$?

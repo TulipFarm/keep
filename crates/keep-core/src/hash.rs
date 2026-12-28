@@ -1,10 +1,7 @@
-//! Content hashing used to pin datasets, manifests and artifacts.
-
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
 
-/// A SHA-256 digest rendered as `sha256:<64 lowercase hex chars>`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct ContentHash(String);
@@ -14,7 +11,6 @@ impl ContentHash {
         Self(format!("sha256:{}", sha256_hex(bytes)))
     }
 
-    /// The bare hex digest without the `sha256:` prefix.
     pub fn hex(&self) -> &str {
         &self.0["sha256:".len()..]
     }
@@ -74,8 +70,6 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-/// Serialise a JSON value with object keys sorted at every depth and no
-/// insignificant whitespace, so equal values always hash equally.
 pub fn canonical_json(value: &serde_json::Value) -> String {
     let mut out = String::new();
     write_canonical(value, &mut out);

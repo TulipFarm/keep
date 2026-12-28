@@ -1,4 +1,3 @@
-// Saves positions and clusters into a graph JSON file: node dist/bake.mjs <file>
 import { readFileSync, writeFileSync } from "node:fs";
 import { bake } from "./layout";
 

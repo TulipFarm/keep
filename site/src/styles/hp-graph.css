@@ -1,21 +1,20 @@
-/* The Harry Potter graph demo, in the home page's style. */
-.hpg { position: relative; border: 2.5px solid #0a0a0a; background: #fff; box-shadow: 10px 10px 0 #0a0a0a; }
+.hpg { position: relative; overflow: hidden; background: var(--raised); border: 1px solid var(--line); border-radius: var(--radius-lg); }
 .hpg-canvas { position: relative; height: min(620px, 72vh); min-height: 380px; }
-.hpg-canvas.wait::after { content: "Loading the graph…"; position: absolute; inset: 0; display: grid; place-items: center; font: 600 .85rem var(--font-mono); color: #55554d; }
-.hpg-card { position: absolute; top: 12px; right: 12px; width: min(320px, calc(100% - 24px)); max-height: calc(100% - 24px); overflow: auto; background: #fff; border: 2.5px solid #0a0a0a; padding: 14px 16px; display: grid; gap: 8px; font-size: .9rem; z-index: 2; }
+.hpg-canvas.wait::after { content: "Loading the graph…"; position: absolute; inset: 0; display: grid; place-items: center; font: 500 .85rem var(--font-mono); color: var(--muted); }
+.hpg-card { position: absolute; top: 12px; right: 12px; width: min(320px, calc(100% - 24px)); max-height: calc(100% - 24px); overflow: auto; background: var(--raised); border: 1px solid var(--line-strong); border-radius: var(--radius); padding: 14px 16px; display: grid; gap: 8px; font-size: .9rem; z-index: 2; }
 .hpg-card[hidden] { display: none; }
-.hpg-card .k { font: 700 .68rem var(--font-mono); text-transform: uppercase; letter-spacing: .08em; background: #dcff5a; justify-self: start; padding: 1px 6px; }
-.hpg-card h3 { font: 800 1.25rem/1.15 var(--font-body); letter-spacing: -.02em; margin: 0; }
+.hpg-card .k { font: 600 .72rem var(--font-mono); text-transform: uppercase; letter-spacing: .08em; color: var(--accent-text); }
+.hpg-card h3 { font-size: 1.2rem; padding-right: 24px; }
 .hpg-card ul { list-style: none; margin: 0; padding: 0; }
-.hpg-card li { padding: 6px 0; border-top: 1.5px solid #0a0a0a22; }
-.hpg-card li span { display: block; font: 600 .68rem var(--font-mono); text-transform: uppercase; color: #55554d; }
-.hpg-card li button { font: inherit; font-weight: 700; background: none; border: 0; padding: 0; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; color: inherit; }
-.hpg-card .more, .hpg-card .from { font: .75rem var(--font-mono); color: #55554d; }
-.hpg-card .x { position: absolute; top: 6px; right: 8px; background: none; border: 0; font: 700 1.2rem var(--font-mono); cursor: pointer; }
-.hpg-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 2.5px; border: 2.5px solid #0a0a0a; background: #0a0a0a; }
-.hpg-stats div { padding: 10px 14px; display: grid; background: #fff; }
-.hpg-stats strong { font: 800 1.8rem/1 var(--font-mono); letter-spacing: -.04em; }
-.hpg-stats span { font: 600 .7rem var(--font-mono); text-transform: uppercase; color: #55554d; }
-.hpg-hint { position: absolute; left: 12px; bottom: 10px; font: 600 .72rem var(--font-mono); background: #fff; padding: 2px 6px; border: 1.5px solid #0a0a0a; z-index: 1; }
-.hpg-credit { font: .72rem/1.5 var(--font-mono); color: #55554d; }
+.hpg-card li { padding: 6px 0; border-top: 1px solid var(--line); }
+.hpg-card li span { display: block; font: 500 .72rem var(--font-mono); color: var(--muted); }
+.hpg-card li button { font: inherit; font-weight: 600; background: none; border: 0; padding: 0; text-align: left; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; color: inherit; }
+.hpg-card .more, .hpg-card .from { font: .75rem var(--font-mono); color: var(--muted); }
+.hpg-card .x { position: absolute; top: 4px; right: 4px; width: 32px; height: 32px; background: none; border: 0; font-size: 1.2rem; color: var(--muted); cursor: pointer; }
+.hpg-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; margin-bottom: 16px; }
+.hpg-stats div { display: grid; padding: 12px 14px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
+.hpg-stats strong { font-size: 1.5rem; line-height: 1.2; letter-spacing: -.02em; }
+.hpg-stats span { font: .75rem var(--font-mono); color: var(--muted); }
+.hpg-hint { position: absolute; left: 12px; bottom: 12px; padding: 4px 8px; background: var(--raised); border: 1px solid var(--line); border-radius: var(--radius-sm); font: .72rem var(--font-mono); color: var(--muted); z-index: 1; }
+.hpg-credit { margin-top: 12px; font-size: .8rem; color: var(--muted); }
 .hpg-credit a { color: inherit; }

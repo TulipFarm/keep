@@ -1,11 +1,3 @@
-//! LoCoMo loader (`locomo10.json` shape).
-//!
-//! Each sample is one two-speaker conversation with numbered sessions
-//! (`session_1`, `session_1_date_time`, ...) and a `qa` list. Category codes
-//! are kept as `cat-<n>` because published harnesses disagree on the names
-//! for codes 1-4; code 5 is the adversarial, unanswerable category whose
-//! entries carry `adversarial_answer` instead of `answer`.
-
 use std::collections::HashSet;
 
 use keep_core::ContentHash;
@@ -16,7 +8,6 @@ use super::{
     Dataset, DatasetKind, History, Query, Question, Session, Turn, answer_text, parse_timestamp,
 };
 
-/// Text used as the gold answer for unanswerable questions.
 pub const ADVERSARIAL_GOLD: &str = "Not mentioned in the conversation";
 
 pub fn parse(value: &Value) -> anyhow::Result<Dataset> {

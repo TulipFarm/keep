@@ -1,12 +1,3 @@
-//! Preregistered run manifests.
-//!
-//! A manifest fixes everything that can change a result before the run:
-//! dataset file and subset, holdout definition, model pins, prompts, seeds,
-//! storage and embedding profiles, retrieval settings, arms, budgets and the
-//! statistical protocol. Its hash is computed over the parsed, defaulted
-//! configuration and stamped on every artifact, so a number can always be
-//! traced to the exact configuration that produced it.
-
 use std::path::{Path, PathBuf};
 
 use keep_core::{ContentHash, canonical_json};
@@ -19,7 +10,6 @@ use crate::dataset::annotations::GoldTrack;
 
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// The model files a `local-onnx` embedding pins, by repository path.
 pub const LOCAL_MODEL_FILES: [&str; 5] = [
     "onnx/model.onnx",
     "tokenizer.json",
@@ -28,28 +18,20 @@ pub const LOCAL_MODEL_FILES: [&str; 5] = [
     "tokenizer_config.json",
 ];
 
-/// Values that mark a field as deliberately unfilled.
 const PLACEHOLDERS: &[&str] = &["PIN-REQUIRED", "TBD", "TODO", "latest", "main", "CHANGE-ME"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Phase {
-    /// Tuning and baseline work on development data. Holdout is sealed.
     Development,
-    /// One frozen candidate scored on the sealed holdout.
     Confirmation,
 }
 
-/// Whether a run can ever stand behind a reported result.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Track {
-    /// Eligible for comparisons and the superiority gate.
     #[default]
     Canonical,
-    /// Development-only plumbing and exploration. Every artifact is stamped
-    /// non-canonical; `compare` refuses it unless `--allow-non-canonical`
-    /// asks for an internal comparison.
     Development,
 }
 
@@ -59,7 +41,6 @@ impl Track {
     }
 }
 
-/// Stamped on runs that are development-track but use no Copilot model.
 pub const DEVELOPMENT_TRACK_BANNER: &str = "NON-CANONICAL: development-track run";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -83,12 +64,8 @@ pub struct Manifest {
     pub storage: StorageSpec,
     #[serde(default)]
     pub retrieval: RetrievalSpec,
-    /// Cross-encoder for the ranked Keep arms (K2, Mk2). Absent means they
-    /// rank by fusion alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reranker: Option<RerankerSpec>,
-    /// Session fact extraction for the K3 and Mk3 arms. Absent in manifests
-    /// that have no such arm, so their hashes do not change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extraction: Option<ExtractionSpec>,
     pub budget: BudgetSpec,
@@ -99,12 +76,8 @@ pub struct Manifest {
     pub artifacts: ArtifactSpec,
     #[serde(default)]
     pub dispatch: DispatchSpec,
-    /// Scoring protocol. Absent means Keep's own, and the manifest hashes
-    /// exactly as it did before protocols existed.
     #[serde(default, skip_serializing_if = "is_default")]
     pub protocol: crate::protocol::ProtocolSpec,
-    /// Cached and optionally majority-voted verdicts. Absent means every
-    /// answer is judged once, and the manifest hashes as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judge_consistency: Option<crate::judge::JudgeConsistencySpec>,
     pub arms: Vec<ArmSpec>,
@@ -114,10 +87,8 @@ pub struct Manifest {
 #[serde(deny_unknown_fields)]
 pub struct DatasetSpec {
     pub kind: DatasetKind,
-    /// Relative paths resolve against the manifest's directory.
     pub path: PathBuf,
     pub sha256: ContentHash,
-    /// Optional file listing question ids (one per line) to keep.
     #[serde(default)]
     pub subset: Option<PinnedFile>,
     #[serde(default)]
@@ -136,11 +107,8 @@ pub struct PinnedFile {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HoldoutSpec {
-    /// Mixed with each history id to assign it to a split.
     pub salt: String,
-    /// Share of independent histories reserved for confirmation.
     pub fraction: f64,
-    /// Hash of the sorted holdout history ids; written by `keep-bench seal`.
     #[serde(default)]
     pub commitment: Option<ContentHash>,
 }
@@ -148,34 +116,24 @@ pub struct HoldoutSpec {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfirmationSpec {
-    /// Hash identifying the frozen candidate (for example the manifest hash
-    /// of its last development run plus the engine build).
     pub frozen_candidate: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProviderKind {
-    /// Deterministic offline stand-in; never a measurement.
     Mock,
     OpenaiCompatible,
-    /// The local GitHub Copilot CLI. Development track only: it adds a
-    /// hidden system prompt and does not pin the upstream model.
     CopilotCli,
 }
 
-/// Settings for `provider = "copilot-cli"`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CopilotSpec {
-    /// `--reasoning-effort`; omit for models that reject it.
     #[serde(default)]
     pub reasoning_effort: Option<String>,
-    /// AI credits per 1,000 input tokens, used only to size reservations
-    /// against `budget.max_ai_credits`. Settled spend is what the CLI reports.
     pub credits_per_1k_input: f64,
     pub credits_per_1k_output: f64,
-    /// Expected hidden harness tokens per call (system prompt and tools).
     pub overhead_tokens: u64,
 }
 
@@ -184,10 +142,7 @@ pub struct CopilotSpec {
 pub struct ModelSpec {
     pub provider: ProviderKind,
     pub model: String,
-    /// Exact weights/deployment revision. Placeholders block dispatch.
     pub revision: String,
-    /// `approx-v1` or a pinned tokenizer id. Approximate counts are not
-    /// allowed for confirmation runs.
     pub tokenizer: String,
     pub context_limit: usize,
     pub max_output_tokens: u32,
@@ -206,33 +161,20 @@ pub struct ModelSpec {
     pub timeout_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copilot: Option<CopilotSpec>,
-    /// URL layout for `openai-compatible`: `openai` (default), `azure-v1` or
-    /// `azure-deployments`.
     #[serde(default, skip_serializing_if = "is_default")]
     pub api_style: ApiStyle,
-    /// `bearer` (default) or `api-key`.
     #[serde(default, skip_serializing_if = "is_default")]
     pub auth_header: AuthHeader,
-    /// `api-version` query parameter; required by `azure-deployments`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_version: Option<String>,
-    /// Environment variable holding the Azure deployment name. Required by
-    /// the Azure styles; the name is recorded in results.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployment_env: Option<String>,
-    /// The exact `model` every reply must report (for example
-    /// `gpt-4o-mini-2024-07-18`). A mismatch aborts the run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served_model: Option<String>,
-    /// For `openai-compatible` reasoning models: sent as `reasoning_effort`
-    /// (`none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`), with
-    /// the output allowance sent as `max_completion_tokens`. Reasoning tokens
-    /// count against `max_output_tokens`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
 }
 
-/// Reasoning-effort values the harness passes through.
 pub const REASONING_EFFORTS: [&str; 7] =
     ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -258,13 +200,11 @@ impl ModelSpec {
 pub struct Models {
     pub answer: ModelSpec,
     pub judge: ModelSpec,
-    /// Reads each session once at ingest and lists its facts (K3, Mk3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extract: Option<ModelSpec>,
 }
 
 impl Models {
-    /// Every configured model with its role name.
     pub fn all(&self) -> Vec<(&'static str, &ModelSpec)> {
         let mut v = vec![("answer", &self.answer), ("judge", &self.judge)];
         if let Some(e) = &self.extract {
@@ -274,31 +214,16 @@ impl Models {
     }
 }
 
-/// How the K3 and Mk3 arms extract and present session facts.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtractionSpec {
-    /// Must equal the extractor's built-in prompt version, so a changed
-    /// prompt cannot silently reuse a manifest.
     pub prompt_version: String,
-    /// Most tokens the dated facts block may take out of the arm's budget;
-    /// the ranked evidence fill gets the rest.
     pub facts_tokens: usize,
-    /// Expected reply length per session, used only for estimates.
     pub expected_output_tokens: u64,
-    /// Most tokens the Memory preference profile may take, for arms with
-    /// `preferences = true`. It is standing context, so at most
-    /// `retrieval.standing_tokens`, and comes out of the arm's one budget.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub profile_tokens: usize,
-    /// Most tokens the per-session summaries may take, for arms with
-    /// `summaries = true`. They come out of the same budget, after the
-    /// facts block and before the ranked fill, and never take more than
-    /// half of what the facts block leaves.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub summary_tokens: usize,
-    /// Must equal the summarizer's built-in prompt version when set; needed
-    /// with `summary_tokens`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_prompt_version: Option<String>,
 }
@@ -310,29 +235,19 @@ fn is_zero(n: &usize) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum EmbeddingProvider {
-    /// Offline feature hashing; plumbing only.
     Hash,
     OpenaiCompatible,
-    /// A local ONNX sentence-embedding model (needs the `local-embeddings`
-    /// build feature). Files are pinned by commit and SHA-256.
     LocalOnnx,
 }
 
-/// Settings for `provider = "local-onnx"`. `model` is the Hugging Face
-/// repository and `revision` its full commit hash.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalEmbeddingSpec {
-    /// `cls` or `mean`.
     pub pooling: String,
     pub max_length: usize,
-    /// `sha256:<hex>` for each model file, keyed by its repository path.
     pub sha256: std::collections::BTreeMap<String, String>,
 }
 
-/// A local cross-encoder, pinned like a local embedding model: `model` is
-/// the Hugging Face repository, `revision` its full commit hash and `sha256`
-/// a `sha256:<hex>` digest per model file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RerankerSpec {
@@ -340,7 +255,6 @@ pub struct RerankerSpec {
     pub model: String,
     pub revision: String,
     pub max_length: usize,
-    /// How many of the fused results the reranker reorders.
     pub top_n: usize,
     pub sha256: std::collections::BTreeMap<String, String>,
 }
@@ -364,9 +278,6 @@ pub struct EmbeddingSpec {
     pub api_key_env: Option<String>,
     #[serde(default)]
     pub input_usd_per_mtok: f64,
-    /// Texts per embedding request. Local ONNX embeds one text per model
-    /// run whatever the request size, so it takes a whole history per call
-    /// and ignores this; see [`EmbeddingSpec::request_batch`].
     #[serde(default = "default_batch")]
     pub batch_size: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -374,8 +285,6 @@ pub struct EmbeddingSpec {
 }
 
 impl EmbeddingSpec {
-    /// Texts to send per embedding call. Request size cannot change a local
-    /// vector, so local ONNX is unbounded; remote APIs keep `batch_size`.
     pub fn request_batch(&self) -> usize {
         match self.provider {
             EmbeddingProvider::LocalOnnx => usize::MAX,
@@ -391,11 +300,8 @@ fn default_batch() -> usize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StorageProfile {
-    /// Process memory; for tests and dry runs.
     InMemory,
-    /// Postgres ledger with pgvector vectors.
     PostgresVector,
-    /// Postgres ledger with Qdrant vectors.
     PostgresQdrant,
 }
 
@@ -435,9 +341,7 @@ pub struct RetrievalSpec {
     pub chunking: Chunking,
     pub bm25_k1: f32,
     pub bm25_b: f32,
-    /// Standing-context allowance for Keep arms.
     pub standing_tokens: usize,
-    /// Shared retained tool-evidence allowance for Keep arms.
     pub evidence_tokens: usize,
     pub max_tool_calls: usize,
 }
@@ -462,10 +366,7 @@ pub struct BudgetSpec {
     pub max_input_tokens: u64,
     pub max_output_tokens: u64,
     pub max_cost_usd: f64,
-    /// Attempts per call including the first; retries only on retryable errors.
     pub max_attempts: u32,
-    /// Run-level cap on AI credits reported by a metered harness (the
-    /// Copilot CLI). Required when any model uses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_ai_credits: Option<f64>,
 }
@@ -478,11 +379,8 @@ pub struct StatisticsSpec {
     pub bootstrap_seed: u64,
     pub confidence: f64,
     pub multiplicity: String,
-    /// Minimum mean accuracy gain in percentage points.
     pub min_gain_pp: f64,
-    /// Minimum share of scheduled answers that must complete.
     pub min_completion: f64,
-    /// Minimum share of questions that must fit full context for the gate.
     pub min_fit_fraction: f64,
 }
 
@@ -504,11 +402,8 @@ impl Default for StatisticsSpec {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PromptStorage {
-    /// Store complete prompts in per-question records.
     #[default]
     Full,
-    /// Store only prompt hashes (for datasets that forbid redistribution or
-    /// very large contexts).
     Hash,
 }
 
@@ -524,35 +419,17 @@ pub struct ArtifactSpec {
 pub struct DispatchSpec {
     #[serde(default)]
     pub allow_model_calls: bool,
-    /// Questions answered and judged at once, and sessions extracted or
-    /// summarised at once. Defaults to 4 for Copilot CLI runs and 1
-    /// otherwise; [`CONCURRENCY_ENV`] overrides it for one run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<usize>,
-    /// Client-side pacing for a quota shared by every `openai-compatible`
-    /// chat model in the run (answer, judge and extract on one deployment):
-    /// tokens per minute, counting each prompt plus its whole output
-    /// allowance, as Azure OpenAI does. Unset means no pacing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens_per_minute: Option<u64>,
-    /// Requests per minute under the same quota.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requests_per_minute: Option<u64>,
 }
 
-/// Override `dispatch.tokens_per_minute` for one run. Pacing changes how
-/// fast calls go out, not what is measured, so a deployment whose quota was
-/// raised needs no new manifest. The pacing used is recorded in `run.json`.
 pub const TOKENS_PER_MINUTE_ENV: &str = "KEEP_DISPATCH_TOKENS_PER_MINUTE";
-/// Override `dispatch.requests_per_minute` for one run.
 pub const REQUESTS_PER_MINUTE_ENV: &str = "KEEP_DISPATCH_REQUESTS_PER_MINUTE";
-/// Override `dispatch.concurrency` for one run. Like pacing, it changes how
-/// many calls are in flight, not what is measured: every call still goes
-/// through the same pacer and budget, and results land in the same order.
-/// The concurrency used is recorded in `run.json`.
 pub const CONCURRENCY_ENV: &str = "KEEP_DISPATCH_CONCURRENCY";
-/// Highest [`CONCURRENCY_ENV`] accepted; pacing, not concurrency, is what
-/// holds a run under its quota.
 pub const MAX_CONCURRENCY: usize = 1024;
 
 fn positive_env(var: impl Fn(&str) -> Option<String>, name: &str) -> anyhow::Result<Option<u64>> {
@@ -566,7 +443,6 @@ fn positive_env(var: impl Fn(&str) -> Option<String>, name: &str) -> anyhow::Res
 }
 
 impl DispatchSpec {
-    /// Tokens and requests per minute, with the environment overrides applied.
     pub fn pacing(&self) -> anyhow::Result<(Option<u64>, Option<u64>)> {
         self.pacing_with(|name| std::env::var(name).ok())
     }
@@ -592,7 +468,6 @@ pub struct Issue {
     pub message: String,
 }
 
-/// A parsed manifest together with where it came from.
 #[derive(Clone, Debug)]
 pub struct LoadedManifest {
     pub manifest: Manifest,
@@ -616,7 +491,6 @@ impl LoadedManifest {
         })
     }
 
-    /// Resolve a manifest-relative path.
     pub fn resolve(&self, p: &Path) -> PathBuf {
         if p.is_absolute() {
             p.to_owned()
@@ -625,7 +499,6 @@ impl LoadedManifest {
         }
     }
 
-    /// Read a pinned file and verify its hash.
     pub fn read_pinned(&self, pinned: &PinnedFile) -> anyhow::Result<Vec<u8>> {
         let path = self.resolve(&pinned.path);
         let bytes = std::fs::read(&path)
@@ -650,8 +523,6 @@ fn is_placeholder(value: &str) -> bool {
 }
 
 impl Manifest {
-    /// Hash of the effective configuration (defaults included, key order
-    /// irrelevant). Comments and formatting in the TOML do not change it.
     pub fn hash(&self) -> ContentHash {
         let value = serde_json::to_value(self).expect("manifest serialises");
         ContentHash::of_bytes(canonical_json(&value).as_bytes())
@@ -675,7 +546,6 @@ impl Manifest {
             || self.extract_model().map(|e| e.provider) == Some(ProviderKind::CopilotCli)
     }
 
-    /// Whether any arm reads model-extracted session facts.
     pub fn uses_extracted_facts(&self) -> bool {
         self.arms.iter().any(|a| {
             matches!(a.kind, ArmKind::Keep { path, .. }
@@ -683,7 +553,6 @@ impl Manifest {
         })
     }
 
-    /// The extraction model, when an arm needs it.
     pub fn extract_model(&self) -> Option<&ModelSpec> {
         self.models
             .extract
@@ -691,8 +560,6 @@ impl Manifest {
             .filter(|_| self.uses_extracted_facts())
     }
 
-    /// Whether any remote call is priced in USD (and so counts against the
-    /// cross-run spend ledger).
     pub fn uses_openai_compatible(&self) -> bool {
         self.models.answer.provider == ProviderKind::OpenaiCompatible
             || self.models.judge.provider == ProviderKind::OpenaiCompatible
@@ -701,7 +568,6 @@ impl Manifest {
                 && self.uses_embeddings())
     }
 
-    /// Whether any arm needs an embedder (dense baselines or Knowledge paths).
     pub fn uses_embeddings(&self) -> bool {
         self.arms.iter().any(|a| match &a.kind {
             ArmKind::Dense { .. } => true,
@@ -712,8 +578,6 @@ impl Manifest {
         })
     }
 
-    /// The banner every artifact of this run must carry, if it is not
-    /// canonical.
     pub fn non_canonical_label(&self) -> Option<&'static str> {
         if self.uses_copilot() {
             Some(keep_providers::copilot::NON_CANONICAL_BANNER)
@@ -724,8 +588,6 @@ impl Manifest {
         }
     }
 
-    /// The tokenizer named by the answer model, or the approximate counter
-    /// with a warning when this build cannot provide it.
     pub fn answer_tokenizer(
         &self,
     ) -> (
@@ -744,7 +606,6 @@ impl Manifest {
         }
     }
 
-    /// Calls in flight at once, with [`CONCURRENCY_ENV`] applied.
     pub fn dispatch_concurrency(&self) -> anyhow::Result<usize> {
         self.dispatch_concurrency_with(|name| std::env::var(name).ok())
     }
@@ -774,15 +635,10 @@ impl Manifest {
             || self.embedding.provider == EmbeddingProvider::Hash
     }
 
-    /// The most context a Keep arm may inject: the standing allowance plus
-    /// the evidence allowance. Equal-context baselines use this budget.
     pub fn keep_context_tokens(&self) -> usize {
         self.retrieval.standing_tokens + self.retrieval.evidence_tokens
     }
 
-    /// Whether a lexical or dense baseline gets the same context budget as
-    /// the combined Memory + Knowledge arms. `None` when there is no
-    /// combined arm to compare against.
     pub fn has_equal_context_baseline(&self) -> Option<bool> {
         let combined = self.arms.iter().any(|a| {
             matches!(a.kind, ArmKind::Keep { path, .. } if path.uses_memory() && path.uses_knowledge())
@@ -800,7 +656,6 @@ impl Manifest {
         self.arms.iter().find(|a| a.kind == ArmKind::FullContext)
     }
 
-    /// Structural checks that need no files.
     pub fn validate(&self) -> Vec<Issue> {
         let mut issues = Vec::new();
         let mut err = |field: &str, message: String| {
@@ -1275,7 +1130,6 @@ impl Manifest {
         issues
     }
 
-    /// Everything that must be fixed before any remote model may be called.
     pub fn dispatch_problems(&self) -> Vec<String> {
         let mut problems = Vec::new();
         let models: Vec<(&str, &ModelSpec)> = self
@@ -1325,8 +1179,6 @@ impl Manifest {
                 problems.push(format!("{name} base_url_env is not set"));
             }
             if m.api_style.is_azure() {
-                // A hosted, metered endpoint: the key, the deployment, the
-                // served-model pin and real prices are all required.
                 if m.api_key_env.as_deref().is_none_or(is_placeholder) {
                     problems.push(format!("{name} api_key_env is not set"));
                 }

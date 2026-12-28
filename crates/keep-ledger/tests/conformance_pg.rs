@@ -1,7 +1,3 @@
-//! Opt-in tests against a real Postgres.
-//! Set KEEP_TEST_POSTGRES_URL (see compose.yaml) to run them. Each test case
-//! gets its own `keep_memory_test_*` schema, dropped afterwards.
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -21,7 +17,6 @@ fn url() -> Option<String> {
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-/// Drops its schema when it goes out of scope, even after a panic.
 struct Schema {
     url: String,
     name: String,
@@ -34,7 +29,6 @@ impl Schema {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::SeqCst)
         );
-        // Tag connections so cleanup can close any left inside a transaction.
         let sep = if url.contains('?') { '&' } else { '?' };
         Self {
             url: format!("{url}{sep}application_name={name}"),
@@ -139,8 +133,6 @@ async fn migrations_are_idempotent_and_prefixed() {
     assert_eq!(applied, 2);
 }
 
-/// Two services on separate connections: the tree lock lets exactly one
-/// compare-and-swap win.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_writers_on_separate_connections_have_one_winner() {
     let Some(url) = url() else { return };
@@ -182,7 +174,6 @@ async fn concurrent_writers_on_separate_connections_have_one_winner() {
     assert_eq!(f.svc.history(TREE, &c.memory_id).await.unwrap().len(), 2);
 }
 
-/// Restore table contents from before a forget, then replay the journal.
 #[tokio::test]
 async fn journal_replay_cleans_a_restored_backup() {
     let Some(url) = url() else { return };
@@ -237,7 +228,6 @@ async fn journal_replay_cleans_a_restored_backup() {
         .get(0);
     assert!(!journal_text.contains("secret-xyz"));
 
-    // Restore the backup.
     client
         .batch_execute(
             "TRUNCATE memory_entries, memory_revisions, memory_receipts, memory_files, memory_trees",
@@ -269,7 +259,6 @@ async fn journal_replay_cleans_a_restored_backup() {
     );
 }
 
-/// Rows anywhere in the ledger that still hold the forgotten text.
 async fn leaked(client: &tokio_postgres::Client) -> i64 {
     client
         .query_one(

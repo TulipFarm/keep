@@ -11,7 +11,6 @@ export interface GraphNode {
   label: string;
   group: string;
   data?: Record<string, unknown>;
-  /** Position and cluster saved by `bake`, so a page need not lay out. */
   x?: number;
   y?: number;
   cluster?: number;
@@ -36,7 +35,6 @@ export interface Cluster {
   id: number;
   color: string;
   size: number;
-  /** The best-connected entities, as a name for the cluster. */
   top: string[];
 }
 
@@ -55,7 +53,6 @@ const EDGE_WEIGHT: Record<EdgeKind, number> = {
   in_category: 0.15,
 };
 
-/** Deterministic position from an id, so the same data always settles the same way. */
 function seed(id: string): [number, number] {
   let h = 2166136261;
   for (let i = 0; i < id.length; i++) h = Math.imul(h ^ id.charCodeAt(i), 16777619);
@@ -132,7 +129,6 @@ function mulberry(a: number): () => number {
   };
 }
 
-/** Start each cluster in its own sector, so the layout separates them instead of untangling one ball. */
 function seedByCluster(g: Graph) {
   const communities = new Map<number, number>();
   g.forEachNode((_, a) => communities.set(a.community, (communities.get(a.community) ?? 0) + 1));
@@ -161,7 +157,6 @@ export function layout(g: Graph) {
 }
 
 
-/** The same data with each node's position and cluster saved, rounded. */
 export function bake(data: GraphData): GraphData {
   const g = buildGraph(data);
   clustersOf(g);

@@ -5,7 +5,6 @@ use async_trait::async_trait;
 
 use crate::vector::{Distance, ScoredId, StoreError, VectorCapabilities, VectorIndex, VectorPoint};
 
-/// A stored vector and its tags.
 type Entry = (Vec<f32>, Vec<String>);
 
 #[derive(Default)]
@@ -14,7 +13,6 @@ struct Collection {
     namespaces: BTreeMap<String, BTreeMap<String, Entry>>,
 }
 
-/// Exact brute-force cosine search held in process memory.
 #[derive(Default)]
 pub struct InMemoryVectorIndex {
     collections: Mutex<BTreeMap<String, Collection>>,
@@ -84,6 +82,10 @@ impl VectorIndex for InMemoryVectorIndex {
             namespace_filter: true,
             exact_search: true,
         }
+    }
+
+    async fn probe(&self) -> Result<(), StoreError> {
+        Ok(())
     }
 
     async fn ensure_collection(

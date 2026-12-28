@@ -1,6 +1,3 @@
-//! Split episode text into retrievable chunks with exact character spans.
-
-/// A half-open character range `[start, end)` into the episode text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Span {
     pub start: usize,
@@ -8,13 +5,8 @@ pub struct Span {
     pub text: String,
 }
 
-/// Default upper bound on chunk length in characters.
 pub const DEFAULT_CHUNK_CHARS: usize = 1_200;
 
-/// Greedy sentence packing: sentences are appended until the next one would
-/// exceed `max_chars`; a single over-long sentence is hard-split. Offsets are
-/// in characters (not bytes) so they survive any storage encoding. Short
-/// texts produce one chunk equal to the trimmed input.
 pub fn chunk_text(text: &str, max_chars: usize) -> Vec<Span> {
     let max_chars = max_chars.max(1);
     let chars: Vec<char> = text.chars().collect();
@@ -77,7 +69,6 @@ fn trim(chars: &[char], mut s: usize, mut e: usize) -> (usize, usize) {
     (s, e)
 }
 
-/// Character offset of `needle` in `hay`, if present.
 pub fn char_find(hay: &str, needle: &str) -> Option<(usize, usize)> {
     let byte = hay.find(needle)?;
     let start = hay[..byte].chars().count();

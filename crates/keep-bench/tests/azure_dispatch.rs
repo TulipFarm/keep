@@ -1,6 +1,3 @@
-//! Azure-style dispatch end to end through the binary, against a loopback
-//! mock of the Azure OpenAI v1 endpoint. No external endpoint is contacted.
-
 mod common;
 
 use std::io::{Read, Write};
@@ -14,8 +11,6 @@ const SECRET: &str = "azure-test-key-must-never-be-written";
 const ANSWER: &str = "gpt-4o-mini-2024-07-18";
 const JUDGE: &str = "gpt-4o-2024-08-06";
 
-/// Serve chat completions forever on loopback. Each reply reports the
-/// `model` chosen by `served` from the requested deployment.
 fn mock_azure(served: fn(&str) -> &'static str) -> (String, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -89,7 +84,6 @@ fn azure_model(model: &str, served: &str, deployment_env: &str) -> String {
     )
 }
 
-/// The mock LongMemEval fixture, one seed, three arms, pointed at Azure.
 fn manifest(dir: &Path) -> std::path::PathBuf {
     let text = common::fixture_manifest("longmemeval-mock.toml");
     let head = &text[..text.find("[[arms]]").unwrap()];
@@ -154,7 +148,6 @@ fn run_json(dir: &Path) -> serde_json::Value {
     serde_json::from_slice(&std::fs::read(runs[0].join("run.json")).unwrap()).unwrap()
 }
 
-/// Every file under `dir`, recursively, must be free of the key.
 fn assert_key_absent(dir: &Path) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let p = entry.unwrap().path();
@@ -222,7 +215,6 @@ fn pinned_azure_run_records_endpoint_and_settles_spend() {
 #[test]
 fn a_wrong_served_model_aborts_the_run_after_one_call() {
     let dir = tempfile::tempdir().unwrap();
-    // The judge deployment serves a different gpt-4o version.
     let (origin, count) = mock_azure(|d| {
         if d == "judge-deploy" {
             "gpt-4o-2024-11-20"
@@ -235,7 +227,6 @@ fn a_wrong_served_model_aborts_the_run_after_one_call() {
     assert!(!out.status.success());
     assert!(stderr.contains("run aborted"), "{stderr}");
     assert!(stderr.contains("gpt-4o-2024-11-20"), "{stderr}");
-    // One answer and one judge call, then nothing more is sent.
     assert_eq!(count.load(Ordering::SeqCst), 2);
 
     let meta = run_json(dir.path());
@@ -247,11 +238,9 @@ fn a_wrong_served_model_aborts_the_run_after_one_call() {
     let records = std::fs::read_to_string(runs[0].join("records.jsonl")).unwrap();
     assert!(records.contains("run aborted before this call"));
     assert_key_absent(dir.path());
-    // The spend reservation is settled even though the run failed.
     let lines = spend_lines(dir.path());
     assert_eq!(lines.last().unwrap()["event"], "settle");
 
-    // An aborted run cannot be compared.
     let cmp = Command::new(env!("CARGO_BIN_EXE_keep-bench"))
         .args([
             "compare",
@@ -282,7 +271,6 @@ fn the_spend_cap_refuses_a_run_before_any_call() {
 
 #[test]
 fn max_run_usd_lowers_the_enforced_cap_and_the_reservation() {
-    // A smoke run below the manifest's $5 budget fits a smaller total cap.
     let dir = tempfile::tempdir().unwrap();
     let (origin, _) = mock_azure(|d| if d == "judge-deploy" { JUDGE } else { ANSWER });
     let out = run(
@@ -297,8 +285,6 @@ fn max_run_usd_lowers_the_enforced_cap_and_the_reservation() {
     );
     assert_eq!(spend_lines(dir.path())[0]["reserved_usd"], 1.0);
 
-    // The run's own budget stops calls at the lowered cap: each mock call
-    // reserves $0.000104, so $0.0003 admits two.
     let dir = tempfile::tempdir().unwrap();
     let (origin, count) = mock_azure(|d| if d == "judge-deploy" { JUDGE } else { ANSWER });
     run(dir.path(), &origin, &["--max-run-usd", "0.0003"]);
@@ -307,7 +293,6 @@ fn max_run_usd_lowers_the_enforced_cap_and_the_reservation() {
     assert_eq!(lines[0]["reserved_usd"], 0.0003);
     assert!(lines[1]["spent_usd"].as_f64().unwrap() <= 0.0003);
 
-    // It never raises the manifest's cap.
     let dir = tempfile::tempdir().unwrap();
     let (origin, _) = mock_azure(|d| if d == "judge-deploy" { JUDGE } else { ANSWER });
     run(dir.path(), &origin, &["--max-run-usd", "50"]);

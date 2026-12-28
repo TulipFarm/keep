@@ -1,17 +1,12 @@
-//! Postgres ledger. Tables are created by the migrations in `migrations/`
-//! (all prefixed `knowledge_`), applied once per schema on connect.
-//!
-//! Connections go through [`keep_postgres::connect`], which requires TLS for
-//! remote hosts. The ledger holds a single client, reopened if it closes; a
-//! pool is still to come.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use keep_store::ScoredId;
 use tokio::sync::Mutex;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, GenericClient, Row, Transaction};
 
+use crate::engine::namespace;
 use crate::ledger::{
     ApplyOutcome, ChangeSet, EntityStat, GraphSlice, IndexInputs, IngestBatch, IngestReport,
     KnowledgeError, Ledger, MAX_JOB_ATTEMPTS, Projection, PurgeReport, Result, Revision,
@@ -20,8 +15,13 @@ use crate::ledger::{
 use crate::memory_ledger::{LEASE_SECONDS, splice_versions};
 use crate::model::{
     Chunk, Entity, Episode, ErasureEntry, Evidence, Fact, FactStatus, FactVersion, Job, JobCounts,
-    JobKind, JobState, NewJob, Source, SourceKind, Time, TimeBasis, digest_hex,
+    JobKind, JobQueue, JobState, Lane, NewJob, Source, SourceKind, Time, TimeBasis, digest_hex,
 };
+use crate::operation::{
+    DocumentError, DocumentResult, DocumentState, OperationCounts, OperationPage, OperationRef,
+    PageRequest, Recorded, writable,
+};
+use crate::summary::{StoredSummary, SummaryClaim, SummarySaved, digest_of};
 
 const MIGRATIONS: &[(&str, &str)] = &[
     (
@@ -40,46 +40,135 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "knowledge_0004_stored_vectors",
         include_str!("../migrations/knowledge_0004_stored_vectors.sql"),
     ),
+    (
+        "knowledge_0005_job_indexes",
+        include_str!("../migrations/knowledge_0005_job_indexes.sql"),
+    ),
+    (ORPHAN_FACTS, ""),
+    (
+        "knowledge_0007_job_lanes",
+        include_str!("../migrations/knowledge_0007_job_lanes.sql"),
+    ),
+    (
+        "knowledge_0008_ingest_operations",
+        include_str!("../migrations/knowledge_0008_ingest_operations.sql"),
+    ),
+    (
+        "knowledge_0009_summaries",
+        include_str!("../migrations/knowledge_0009_summaries.sql"),
+    ),
 ];
 
-const DUE_CORPORA: &str = "SELECT DISTINCT corpus FROM knowledge_jobs
-     WHERE state IN ('pending', 'retry_scheduled', 'running') AND next_attempt_at <= $1
-     ORDER BY corpus LIMIT $2";
+const ORPHAN_FACTS: &str = "knowledge_0006_orphan_facts";
+
+const NEXT_DUE_CORPUS: &str = "SELECT corpus FROM knowledge_jobs
+     WHERE state IN ('pending', 'retry_scheduled', 'running')
+       AND lane = $1 AND corpus > $2 AND next_attempt_at <= $3
+     ORDER BY corpus LIMIT 1";
+
+const JOB_QUEUE: &str = "SELECT lane, state, count(*) AS n,
+       min(next_attempt_at) FILTER (WHERE next_attempt_at <= $1) AS due
+     FROM knowledge_jobs WHERE state IN ('pending', 'retry_scheduled', 'running') GROUP BY lane, state
+     UNION ALL
+     SELECT lane, 'failed', count(*), NULL FROM knowledge_jobs WHERE state = 'failed' GROUP BY lane";
+
+const PRUNE_SUCCEEDED: &str = "DELETE FROM knowledge_jobs WHERE id = ANY(ARRAY(
+       SELECT id FROM knowledge_jobs WHERE state = 'succeeded' AND next_attempt_at < $1
+       ORDER BY next_attempt_at LIMIT $2))";
+const PRUNE_FAILED: &str = "DELETE FROM knowledge_jobs WHERE id = ANY(ARRAY(
+       SELECT id FROM knowledge_jobs WHERE state = 'failed' AND next_attempt_at < $1
+       ORDER BY next_attempt_at LIMIT $2))";
+
+const FAIL_DOCUMENTS: &str = "UPDATE knowledge_operation_documents d
+     SET state = 'failed', error = $3
+     FROM (SELECT id FROM knowledge_operation_documents
+           WHERE corpus = $1 AND state = 'stored' AND source_id IN (
+             SELECT source_id FROM knowledge_episodes WHERE corpus = $1 AND id = $2
+             UNION ALL
+             SELECT source_id FROM knowledge_chunks WHERE corpus = $1 AND id = $2
+             UNION ALL
+             SELECT source_id FROM knowledge_evidence WHERE corpus = $1 AND fact_id = $2)
+           ORDER BY id FOR UPDATE) AS hit
+     WHERE d.corpus = $1 AND d.id = hit.id";
+
+const SETTLE_DOCUMENTS: &str = "WITH open AS MATERIALIZED (
+       SELECT target FROM knowledge_jobs
+       WHERE corpus = $1 AND state IN ('pending', 'retry_scheduled', 'running')),
+     busy AS MATERIALIZED (
+       SELECT e.source_id FROM open JOIN knowledge_episodes e ON e.corpus = $1 AND e.id = open.target
+       UNION
+       SELECT c.source_id FROM open JOIN knowledge_chunks c ON c.corpus = $1 AND c.id = open.target
+       UNION
+       SELECT v.source_id FROM open JOIN knowledge_evidence v ON v.corpus = $1 AND v.fact_id = open.target),
+     idle AS (
+       SELECT id FROM knowledge_operation_documents
+       WHERE corpus = $1 AND operation_id = $2 AND state = 'stored'
+         AND source_id NOT IN (SELECT source_id FROM busy)
+       ORDER BY id FOR UPDATE SKIP LOCKED)
+     UPDATE knowledge_operation_documents d SET state = 'indexed'
+     FROM idle WHERE d.corpus = $1 AND d.operation_id = $2 AND d.id = idle.id";
 
 pub struct PgLedger {
     url: String,
-    client: Mutex<Client>,
-    /// The readiness probe's own connection, opened on first use. The
-    /// shared one is held for a whole transaction, and a probe queued
-    /// behind a long one reads as a ledger that does not answer.
+    pool: keep_postgres::PgPool,
     probe: Mutex<Option<Client>>,
 }
 
-fn db(e: impl std::fmt::Display) -> KnowledgeError {
+const DEADLOCK: &str = "deadlock detected";
+const RACED: &str = "another call stored the same record first";
+const UNSTORABLE: [SqlState; 3] = [
+    SqlState::CHARACTER_NOT_IN_REPERTOIRE,
+    SqlState::UNTRANSLATABLE_CHARACTER,
+    SqlState::PROGRAM_LIMIT_EXCEEDED,
+];
+const DEADLOCK_ATTEMPTS: usize = 5;
+
+fn db(e: impl std::error::Error + 'static) -> KnowledgeError {
+    let any: &(dyn std::error::Error + 'static) = &e;
+    let code = any
+        .downcast_ref::<tokio_postgres::Error>()
+        .and_then(|e| e.code());
+    if code == Some(&SqlState::T_R_DEADLOCK_DETECTED) {
+        return KnowledgeError::Storage(DEADLOCK.into());
+    }
+    if code == Some(&SqlState::UNIQUE_VIOLATION) {
+        return KnowledgeError::Storage(RACED.into());
+    }
+    if code.is_some_and(|c| UNSTORABLE.contains(c)) {
+        return KnowledgeError::Invalid(
+            "a value cannot be stored: it has a NUL character or is too long".into(),
+        );
+    }
     KnowledgeError::Storage(e.to_string())
 }
 
+fn raced<T>(r: &Result<T>) -> bool {
+    deadlocked(r) || matches!(r, Err(KnowledgeError::Storage(m)) if m == RACED)
+}
+
+fn deadlocked<T>(r: &Result<T>) -> bool {
+    matches!(r, Err(KnowledgeError::Storage(m)) if m == DEADLOCK)
+}
+
 impl PgLedger {
-    /// Connect and apply pending migrations. The schema is whatever the
-    /// connection's `search_path` selects (e.g. `?options=-csearch_path%3Dx`).
     pub async fn connect(url: &str) -> Result<Self> {
         let mut client = open(url).await?;
         migrate(&mut client).await?;
+        let pool = keep_postgres::PgPool::with_initial(
+            url,
+            None,
+            keep_postgres::component_pool_size(),
+            client,
+        );
         Ok(Self {
             url: url.into(),
-            client: Mutex::new(client),
+            pool,
             probe: Mutex::new(None),
         })
     }
 
-    /// The client, reopened first if the server or network closed it
-    /// (for example after a long idle period).
-    async fn client(&self) -> Result<tokio::sync::MutexGuard<'_, Client>> {
-        let mut c = self.client.lock().await;
-        if c.is_closed() {
-            *c = open(&self.url).await?;
-        }
-        Ok(c)
+    async fn client(&self) -> Result<keep_postgres::PooledClient> {
+        self.pool.get().await.map_err(db)
     }
 }
 
@@ -108,7 +197,11 @@ async fn migrate(client: &mut Client) -> Result<()> {
             .map_err(db)?
             .is_some();
         if !done {
-            tx.batch_execute(sql).await.map_err(db)?;
+            if *version == ORPHAN_FACTS {
+                erase_orphan_facts(&tx).await?;
+            } else {
+                tx.batch_execute(sql).await.map_err(db)?;
+            }
             tx.execute(
                 "INSERT INTO knowledge_schema_migrations (version) VALUES ($1)",
                 &[version],
@@ -206,6 +299,7 @@ fn job_row(r: &Row) -> Job {
         next_attempt_at: r.get("next_attempt_at"),
         lease: r.get("lease"),
         last_error: r.get("last_error"),
+        lane: Lane::parse(r.get("lane")),
     }
 }
 
@@ -264,7 +358,6 @@ async fn load_facts<C: GenericClient>(c: &C, corpus: &str, ids: &[String]) -> Re
             f.evidence.push(evidence_row(&r));
         }
     }
-    // Preserve the caller's order.
     Ok(ids.iter().filter_map(|id| facts.remove(id)).collect())
 }
 
@@ -317,6 +410,100 @@ async fn bump(tx: &Transaction<'_>, corpus: &str, partition: &str) -> Result<()>
     Ok(())
 }
 
+async fn hold_operation(
+    tx: &Transaction<'_>,
+    corpus: &str,
+    operation: &OperationRef,
+) -> Result<()> {
+    let held = tx
+        .query_opt(
+            "SELECT closed FROM knowledge_operations WHERE corpus = $1 AND id = $2 FOR SHARE",
+            &[&corpus, &operation.id],
+        )
+        .await
+        .map_err(db)?;
+    writable(held.map(|r| r.get(0)))
+}
+
+fn document_row(r: &Row) -> Result<DocumentResult> {
+    let error: Option<serde_json::Value> = r.get("error");
+    let state: &str = r.get("state");
+    Ok(DocumentResult {
+        source_id: r.get("source_id"),
+        state: DocumentState::parse(state)
+            .ok_or_else(|| KnowledgeError::Storage(format!("unknown document state {state:?}")))?,
+        error: error.map(serde_json::from_value).transpose().map_err(db)?,
+    })
+}
+
+async fn recorded<C: GenericClient>(
+    c: &C,
+    corpus: &str,
+    operation: &str,
+    source_ids: &[String],
+) -> Result<Vec<Recorded>> {
+    c.query(
+        "SELECT source_id, digest, state, error FROM knowledge_operation_documents
+         WHERE corpus = $1 AND operation_id = $2 AND source_id = ANY($3)",
+        &[&corpus, &operation, &source_ids],
+    )
+    .await
+    .map_err(db)?
+    .iter()
+    .map(|r| {
+        Ok(Recorded {
+            digest: r.get("digest"),
+            result: document_row(r)?,
+        })
+    })
+    .collect()
+}
+
+async fn record(
+    tx: &Transaction<'_>,
+    corpus: &str,
+    operation: &OperationRef,
+    result: &DocumentResult,
+) -> Result<()> {
+    let error = result.error.as_ref().map(serde_json::to_value);
+    tx.execute(
+        "INSERT INTO knowledge_operation_documents
+           (corpus, operation_id, source_id, digest, state, error)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (corpus, operation_id, source_id)
+         DO UPDATE SET digest = excluded.digest, state = excluded.state, error = excluded.error",
+        &[
+            &corpus,
+            &operation.id,
+            &result.source_id,
+            &operation.digest,
+            &result.state.as_str(),
+            &error.transpose().map_err(db)?,
+        ],
+    )
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
+async fn unrecord(
+    tx: &Transaction<'_>,
+    corpus: &str,
+    partition: Option<&str>,
+    source_ids: &[String],
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM knowledge_operation_documents d USING knowledge_operations o
+         WHERE d.corpus = $1 AND d.source_id = ANY($2)
+           AND o.corpus = d.corpus AND o.id = d.operation_id
+           AND ($3::text IS NULL OR o.partition_label = $3)",
+        &[&corpus, &source_ids, &partition],
+    )
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
 async fn enqueue_tx<C: GenericClient>(
     c: &C,
     corpus: &str,
@@ -328,13 +515,21 @@ async fn enqueue_tx<C: GenericClient>(
     }
     let kinds: Vec<&str> = jobs.iter().map(|j| j.kind.as_str()).collect();
     let targets: Vec<&str> = jobs.iter().map(|j| j.target.as_str()).collect();
-    // One statement; ids follow the input order, as they did row by row.
+    let lanes: Vec<&str> = jobs.iter().map(|j| j.lane.as_str()).collect();
     c.execute(
-        "INSERT INTO knowledge_jobs (corpus, kind, target, state, attempts, max_attempts, next_attempt_at)
-         SELECT $1, j.kind, j.target, 'pending', 0, $4, $5
-         FROM unnest($2::text[], $3::text[]) WITH ORDINALITY AS j(kind, target, n)
+        "INSERT INTO knowledge_jobs (corpus, kind, target, state, attempts, max_attempts, next_attempt_at, lane)
+         SELECT $1, j.kind, j.target, 'pending', 0, $4, $5, j.lane
+         FROM unnest($2::text[], $3::text[], $6::text[])
+           WITH ORDINALITY AS j(kind, target, lane, n)
          ORDER BY j.n",
-        &[&corpus, &kinds, &targets, &MAX_JOB_ATTEMPTS, &now],
+        &[
+            &corpus,
+            &kinds,
+            &targets,
+            &MAX_JOB_ATTEMPTS,
+            &now,
+            &lanes,
+        ],
     )
     .await
     .map_err(db)?;
@@ -394,7 +589,6 @@ async fn insert_evidence<C: GenericClient>(c: &C, e: &Evidence) -> Result<()> {
     Ok(())
 }
 
-/// `a | b | c` from the query's alphanumeric tokens, safe for `to_tsquery`.
 fn tsquery(query: &str) -> String {
     let mut seen = BTreeSet::new();
     keep_store::lexical::tokenize(query)
@@ -409,18 +603,16 @@ fn tsquery(query: &str) -> String {
         .join(" | ")
 }
 
-#[async_trait]
-impl Ledger for PgLedger {
-    fn backend(&self) -> &'static str {
-        "postgres"
-    }
-
-    async fn ingest(&self, batch: IngestBatch) -> Result<IngestReport> {
+impl PgLedger {
+    async fn ingest_once(&self, batch: &IngestBatch) -> Result<IngestReport> {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
         let src = &batch.source;
         let corpus = src.corpus.as_str();
         let mut report = IngestReport::default();
+        if let Some(operation) = &batch.operation {
+            hold_operation(&tx, corpus, operation).await?;
+        }
         let old = tx
             .query_opt(
                 "SELECT * FROM knowledge_sources WHERE corpus = $1 AND id = $2 FOR UPDATE",
@@ -429,6 +621,14 @@ impl Ledger for PgLedger {
             .await
             .map_err(db)?
             .map(|r| source_row(&r));
+        if let Some(operation) = &batch.operation {
+            let ids = std::slice::from_ref(&src.id);
+            let known = recorded(&tx, corpus, &operation.id, ids).await?.pop();
+            if let Some(known) = known.filter(|r| r.answers(&operation.digest)) {
+                report.document = Some(known.result);
+                return Ok(report);
+            }
+        }
         let mut plan = Revision::default();
         if let Some(prev) = &old {
             let held: BTreeSet<(String, String)> = if batch.replace {
@@ -444,7 +644,7 @@ impl Ledger for PgLedger {
             } else {
                 BTreeSet::new()
             };
-            plan = revision_plan(prev, &batch, held)?;
+            plan = revision_plan(prev, batch, held)?;
             if plan.full {
                 report.purged = Some(purge_tx(&tx, corpus, prev, None, false, batch.now).await?);
             } else if !plan.removed.is_empty() {
@@ -591,10 +791,12 @@ impl Ledger for PgLedger {
             .map(|e| NewJob {
                 kind: JobKind::Extract,
                 target: e.id.clone(),
+                lane: batch.lane,
             })
             .chain(chs.iter().map(|c| NewJob {
                 kind: JobKind::Project,
                 target: c.id.clone(),
+                lane: batch.lane,
             }))
             .collect();
         report.jobs_enqueued = jobs.len();
@@ -602,8 +804,160 @@ impl Ledger for PgLedger {
         if report.source_created || report.replaced || report.episodes_added > 0 {
             bump(&tx, corpus, &src.partition).await?;
         }
+        if report.changed_episodes() {
+            if old.is_some() {
+                tx.execute(
+                    "DELETE FROM knowledge_summaries WHERE corpus = $1 AND source_id = $2",
+                    &[&corpus, &src.id],
+                )
+                .await
+                .map_err(db)?;
+            }
+            if let Some(due) = batch.summary_due {
+                tx.execute(
+                    "INSERT INTO knowledge_summary_queue (corpus, source_id, due_at)
+                     VALUES ($1, $2, $3)
+                     ON CONFLICT (corpus, source_id)
+                     DO UPDATE SET due_at = excluded.due_at, attempts = 0",
+                    &[&corpus, &src.id, &due],
+                )
+                .await
+                .map_err(db)?;
+            }
+        }
+        if let Some(operation) = &batch.operation {
+            let result = DocumentResult::of(&src.id, &report);
+            record(&tx, corpus, operation, &result).await?;
+            report.document = Some(result);
+        }
         tx.commit().await.map_err(db)?;
         Ok(report)
+    }
+
+    async fn fail_job_once(
+        &self,
+        job: &Job,
+        error: &str,
+        retryable: bool,
+        now: Time,
+    ) -> Result<JobState> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        let Some(r) = tx
+            .query_opt(
+                "SELECT * FROM knowledge_jobs WHERE id = $1 FOR UPDATE",
+                &[&job.id],
+            )
+            .await
+            .map_err(db)?
+        else {
+            return Ok(JobState::Failed);
+        };
+        let cur = job_row(&r);
+        if cur.state != JobState::Running || cur.lease != job.lease {
+            return Ok(cur.state);
+        }
+        let (state, next) = if retryable && cur.attempts < cur.max_attempts {
+            (JobState::RetryScheduled, now + retry_delay(cur.attempts))
+        } else {
+            (JobState::Failed, cur.next_attempt_at)
+        };
+        let msg: String = error.chars().take(500).collect();
+        tx.execute(
+            "UPDATE knowledge_jobs SET state = $2, next_attempt_at = $3, lease = NULL, last_error = $4
+             WHERE id = $1",
+            &[&job.id, &state.as_str(), &next, &msg],
+        )
+        .await
+        .map_err(db)?;
+        if state == JobState::Failed {
+            let error = serde_json::to_value(DocumentError::indexing()).map_err(db)?;
+            tx.execute(FAIL_DOCUMENTS, &[&cur.corpus, &cur.target, &error])
+                .await
+                .map_err(db)?;
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(state)
+    }
+
+    async fn purge_source_once(
+        &self,
+        corpus: &str,
+        source_id: &str,
+        now: Time,
+    ) -> Result<Option<PurgeReport>> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        let Some(src) = tx
+            .query_opt(
+                "SELECT * FROM knowledge_sources WHERE corpus = $1 AND id = $2 FOR UPDATE",
+                &[&corpus, &source_id],
+            )
+            .await
+            .map_err(db)?
+            .map(|r| source_row(&r))
+        else {
+            return Ok(None);
+        };
+        let report = purge_tx(&tx, corpus, &src, None, true, now).await?;
+        let ids = [source_id.to_owned()];
+        unrecord(&tx, corpus, Some(&src.partition), &ids).await?;
+        tx.commit().await.map_err(db)?;
+        Ok(Some(report))
+    }
+
+    async fn purge_sources_once(
+        &self,
+        corpus: &str,
+        partition: Option<&str>,
+        requested: &[String],
+        now: Time,
+    ) -> Result<Vec<(String, PurgeReport)>> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        let found: BTreeMap<String, String> = tx
+            .query(
+                "SELECT id, partition_label FROM knowledge_sources
+                 WHERE corpus = $1 AND id = ANY($2) AND ($3::text IS NULL OR partition_label = $3)
+                 ORDER BY id FOR UPDATE",
+                &[&corpus, &requested, &partition],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        let order: Vec<String> = requested
+            .iter()
+            .filter(|id| found.contains_key(*id))
+            .cloned()
+            .collect();
+        let report = if order.is_empty() {
+            vec![]
+        } else {
+            purge_sources_tx(&tx, corpus, &order, &found, now).await?
+        };
+        unrecord(&tx, corpus, partition, requested).await?;
+        tx.commit().await.map_err(db)?;
+        Ok(report)
+    }
+}
+
+#[async_trait]
+impl Ledger for PgLedger {
+    fn backend(&self) -> &'static str {
+        "postgres"
+    }
+
+    async fn ingest(&self, batch: IngestBatch) -> Result<IngestReport> {
+        let mut out = self.ingest_once(&batch).await;
+        for _ in 1..DEADLOCK_ATTEMPTS {
+            if !raced(&out) {
+                break;
+            }
+            out = self.ingest_once(&batch).await;
+        }
+        out
     }
 
     async fn source(&self, corpus: &str, id: &str) -> Result<Option<Source>> {
@@ -690,12 +1044,15 @@ impl Ledger for PgLedger {
         let c = self.client().await?;
         let id: Option<String> = c
             .query_opt(
-                "SELECT en.id FROM knowledge_entities en
-                 WHERE en.corpus = $1 AND en.partition_label = $2
-                   AND (en.norm_name = $3 OR EXISTS (
-                     SELECT 1 FROM knowledge_entity_aliases a
-                     WHERE a.corpus = en.corpus AND a.entity_id = en.id AND a.norm_alias = $3))
-                 ORDER BY en.id LIMIT 1",
+                "SELECT id FROM (
+                     SELECT id FROM knowledge_entities
+                     WHERE corpus = $1 AND partition_label = $2 AND norm_name = $3
+                     UNION
+                     SELECT en.id FROM knowledge_entity_aliases a
+                     JOIN knowledge_entities en ON en.corpus = a.corpus AND en.id = a.entity_id
+                     WHERE a.corpus = $1 AND a.norm_alias = $3 AND en.partition_label = $2
+                 ) named
+                 ORDER BY id LIMIT 1",
                 &[&corpus, &partition, &normalized],
             )
             .await
@@ -717,13 +1074,16 @@ impl Ledger for PgLedger {
         let c = self.client().await?;
         let ids: Vec<String> = c
             .query(
-                "SELECT en.id FROM knowledge_entities en
-                 WHERE en.corpus = $1 AND en.partition_label = ANY($2)
-                   AND (en.norm_name = $3 OR EXISTS (
-                     SELECT 1 FROM knowledge_entity_aliases a
-                     WHERE a.corpus = en.corpus AND a.entity_id = en.id AND a.norm_alias = $3
-                       AND ($4::text[] IS NULL OR a.source_id = ANY($4))))
-                 ORDER BY en.id",
+                "SELECT id FROM (
+                     SELECT id FROM knowledge_entities
+                     WHERE corpus = $1 AND partition_label = ANY($2) AND norm_name = $3
+                     UNION
+                     SELECT en.id FROM knowledge_entity_aliases a
+                     JOIN knowledge_entities en ON en.corpus = a.corpus AND en.id = a.entity_id
+                     WHERE a.corpus = $1 AND a.norm_alias = $3 AND en.partition_label = ANY($2)
+                       AND ($4::text[] IS NULL OR a.source_id = ANY($4))
+                 ) named
+                 ORDER BY id",
                 &[&corpus, &partitions, &normalized, &sources],
             )
             .await
@@ -738,6 +1098,34 @@ impl Ledger for PgLedger {
             }
         }
         Ok(out)
+    }
+
+    async fn entities_among(
+        &self,
+        corpus: &str,
+        partitions: &[String],
+        normalized: &[String],
+        sources: Option<&[String]>,
+    ) -> Result<Vec<String>> {
+        let c = self.client().await?;
+        Ok(c.query(
+            "SELECT id FROM (
+                 SELECT id FROM knowledge_entities
+                 WHERE corpus = $1 AND partition_label = ANY($2) AND norm_name = ANY($3)
+                 UNION
+                 SELECT en.id FROM knowledge_entity_aliases a
+                 JOIN knowledge_entities en ON en.corpus = a.corpus AND en.id = a.entity_id
+                 WHERE a.corpus = $1 AND a.norm_alias = ANY($3) AND en.partition_label = ANY($2)
+                   AND ($4::text[] IS NULL OR a.source_id = ANY($4))
+             ) named
+             ORDER BY id",
+            &[&corpus, &partitions, &normalized, &sources],
+        )
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| r.get(0))
+        .collect())
     }
 
     async fn aliases_from(
@@ -818,9 +1206,6 @@ impl Ledger for PgLedger {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
         let corpus = cs.corpus.as_str();
-        // Holding a share lock on the cited episodes makes a concurrent
-        // purge or replacement wait for this transaction, then delete what
-        // it wrote. Content hashes catch a replacement that already ran.
         let mut ids: Vec<&str> = vec![cs.episode_id.as_str()];
         ids.extend(cs.episodes.iter().map(|(id, _)| id.as_str()));
         let found: BTreeMap<String, String> = tx
@@ -841,6 +1226,18 @@ impl Ledger for PgLedger {
                 .all(|(id, hash)| found.get(id) == Some(hash))
         {
             return Ok(ApplyOutcome::EpisodeGone);
+        }
+        let relied_on: Vec<&str> = cs.relied_on_facts().into_iter().collect();
+        let held = tx
+            .query(
+                "SELECT id FROM knowledge_facts
+                 WHERE corpus = $1 AND id = ANY($2) ORDER BY id FOR KEY SHARE",
+                &[&corpus, &relied_on],
+            )
+            .await
+            .map_err(db)?;
+        if held.len() != relied_on.len() {
+            return Ok(ApplyOutcome::Conflict);
         }
         for v in &cs.versions {
             let cur: Option<i32> = tx
@@ -903,17 +1300,6 @@ impl Ledger for PgLedger {
             }
         }
         for e in &cs.evidence {
-            let exists = tx
-                .query_opt(
-                    "SELECT 1 FROM knowledge_facts WHERE corpus = $1 AND id = $2",
-                    &[&corpus, &e.fact_id],
-                )
-                .await
-                .map_err(db)?
-                .is_some();
-            if !exists {
-                return Ok(ApplyOutcome::Conflict);
-            }
             insert_evidence(&tx, e).await?;
         }
         for v in &cs.versions {
@@ -1006,7 +1392,6 @@ impl Ledger for PgLedger {
             return Ok(Vec::new());
         }
         let c = self.client().await?;
-        // Chunks win over facts for a shared id, as in `projection`.
         let mut found: BTreeMap<String, Projection> = BTreeMap::new();
         for r in c
             .query(
@@ -1051,21 +1436,29 @@ impl Ledger for PgLedger {
         enqueue_tx(&*c, corpus, jobs, now).await
     }
 
-    async fn claim_jobs(&self, corpus: &str, now: Time, limit: usize) -> Result<Vec<Job>> {
+    async fn claim_jobs(
+        &self,
+        corpus: &str,
+        lane: Lane,
+        now: Time,
+        limit: usize,
+    ) -> Result<Vec<Job>> {
         let c = self.client().await?;
         let lease_until = now + chrono::Duration::seconds(LEASE_SECONDS);
         let mut jobs: Vec<Job> = c
             .query(
-                "UPDATE knowledge_jobs SET state = 'running', attempts = attempts + 1,
-                        lease = nextval('knowledge_job_lease_seq'), next_attempt_at = $3
-                 WHERE id IN (
+                "WITH next AS MATERIALIZED (
                    SELECT id FROM knowledge_jobs
-                   WHERE corpus = $1 AND state IN ('pending', 'retry_scheduled', 'running')
+                   WHERE lane = $5 AND corpus = $1
+                     AND state IN ('pending', 'retry_scheduled', 'running')
                      AND next_attempt_at <= $2
                    ORDER BY id LIMIT $4
                    FOR UPDATE SKIP LOCKED)
-                 RETURNING *",
-                &[&corpus, &now, &lease_until, &(limit as i64)],
+                 UPDATE knowledge_jobs j SET state = 'running', attempts = j.attempts + 1,
+                        lease = nextval('knowledge_job_lease_seq'), next_attempt_at = $3
+                 FROM next WHERE j.id = next.id
+                 RETURNING j.*",
+                &[&corpus, &now, &lease_until, &(limit as i64), &lane.as_str()],
             )
             .await
             .map_err(db)?
@@ -1087,9 +1480,7 @@ impl Ledger for PgLedger {
         let lease_until = now + chrono::Duration::seconds(LEASE_SECONDS);
         let mut jobs: Vec<Job> = c
             .query(
-                "UPDATE knowledge_jobs SET state = 'running', attempts = attempts + 1,
-                        lease = nextval('knowledge_job_lease_seq'), next_attempt_at = $4
-                 WHERE id IN (
+                "WITH next AS MATERIALIZED (
                    SELECT j.id FROM knowledge_jobs j
                    WHERE j.corpus = $1 AND j.state IN ('pending', 'retry_scheduled', 'running')
                      AND j.next_attempt_at <= $3
@@ -1101,7 +1492,10 @@ impl Ledger for PgLedger {
                        SELECT fact_id FROM knowledge_evidence WHERE corpus = $1 AND source_id = $2)
                    ORDER BY j.id LIMIT $5
                    FOR UPDATE OF j SKIP LOCKED)
-                 RETURNING *",
+                 UPDATE knowledge_jobs j SET state = 'running', attempts = j.attempts + 1,
+                        lease = nextval('knowledge_job_lease_seq'), next_attempt_at = $4
+                 FROM next WHERE j.id = next.id
+                 RETURNING j.*",
                 &[&corpus, &source_id, &now, &lease_until, &(limit as i64)],
             )
             .await
@@ -1175,37 +1569,14 @@ impl Ledger for PgLedger {
         retryable: bool,
         now: Time,
     ) -> Result<JobState> {
-        let mut c = self.client().await?;
-        let tx = c.transaction().await.map_err(db)?;
-        let Some(r) = tx
-            .query_opt(
-                "SELECT * FROM knowledge_jobs WHERE id = $1 FOR UPDATE",
-                &[&job.id],
-            )
-            .await
-            .map_err(db)?
-        else {
-            return Ok(JobState::Failed);
-        };
-        let cur = job_row(&r);
-        if cur.state != JobState::Running || cur.lease != job.lease {
-            return Ok(cur.state);
+        let mut out = self.fail_job_once(job, error, retryable, now).await;
+        for _ in 1..DEADLOCK_ATTEMPTS {
+            if !deadlocked(&out) {
+                break;
+            }
+            out = self.fail_job_once(job, error, retryable, now).await;
         }
-        let (state, next) = if retryable && cur.attempts < cur.max_attempts {
-            (JobState::RetryScheduled, now + retry_delay(cur.attempts))
-        } else {
-            (JobState::Failed, cur.next_attempt_at)
-        };
-        let msg: String = error.chars().take(500).collect();
-        tx.execute(
-            "UPDATE knowledge_jobs SET state = $2, next_attempt_at = $3, lease = NULL, last_error = $4
-             WHERE id = $1",
-            &[&job.id, &state.as_str(), &next, &msg],
-        )
-        .await
-        .map_err(db)?;
-        tx.commit().await.map_err(db)?;
-        Ok(state)
+        out
     }
 
     async fn job_counts(
@@ -1257,19 +1628,86 @@ impl Ledger for PgLedger {
             Some(c) if !c.is_closed() => c,
             _ => open(&self.url).await?,
         };
-        let answered = c.query(DUE_CORPORA, &[&now, &1i64]).await;
+        let answered = c
+            .query(NEXT_DUE_CORPUS, &[&Lane::Interactive.as_str(), &"", &now])
+            .await;
         *slot = Some(c);
         answered.map(|_| ()).map_err(db)
     }
 
-    async fn due_corpora(&self, now: Time, limit: usize) -> Result<Vec<String>> {
+    async fn has_pending_jobs(&self, corpus: &str, partition: &str, ns: &str) -> Result<bool> {
         let c = self.client().await?;
-        Ok(c.query(DUE_CORPORA, &[&now, &(limit as i64)])
+        Ok(c.query_one(
+            "SELECT EXISTS (SELECT 1 FROM knowledge_jobs j
+                 WHERE j.corpus = $1 AND j.state = 'pending' AND CASE j.kind
+                   WHEN 'extract' THEN EXISTS (SELECT 1 FROM knowledge_episodes e
+                     WHERE e.corpus = j.corpus AND e.id = j.target AND e.partition_label = $2)
+                   WHEN 'project' THEN EXISTS (SELECT 1 FROM knowledge_chunks k
+                     WHERE k.corpus = j.corpus AND k.id = j.target AND k.partition_label = $2)
+                     OR EXISTS (SELECT 1 FROM knowledge_facts f
+                     WHERE f.corpus = j.corpus AND f.id = j.target AND f.partition_label = $2)
+                   WHEN 'unproject' THEN split_part(j.target, chr(31), 1) = $3
+                   ELSE false END)",
+            &[&corpus, &partition, &ns],
+        )
+        .await
+        .map_err(db)?
+        .get(0))
+    }
+
+    async fn job_queue(&self, now: Time) -> Result<JobQueue> {
+        let c = self.client().await?;
+        let mut queue = JobQueue::default();
+        for r in c.query(JOB_QUEUE, &[&now]).await.map_err(db)? {
+            queue.add(
+                Lane::parse(r.get("lane")),
+                JobState::parse(r.get("state")),
+                r.get("n"),
+                r.get("due"),
+            );
+        }
+        Ok(queue)
+    }
+
+    async fn prune_jobs(&self, state: JobState, before: Time, limit: usize) -> Result<usize> {
+        let sql = match state {
+            JobState::Succeeded => PRUNE_SUCCEEDED,
+            JobState::Failed => PRUNE_FAILED,
+            _ => return Ok(0),
+        };
+        let c = self.client().await?;
+        let n = c
+            .execute(sql, &[&before, &(limit as i64)])
             .await
-            .map_err(db)?
-            .iter()
-            .map(|r| r.get(0))
-            .collect())
+            .map_err(db)?;
+        Ok(n as usize)
+    }
+
+    async fn drop_orphan_jobs(&self, corpus: &str) -> Result<usize> {
+        let c = self.client().await?;
+        let n = c
+            .execute(
+                "DELETE FROM knowledge_jobs j WHERE j.corpus = $1 AND j.kind <> 'unproject'
+                   AND NOT EXISTS (SELECT 1 FROM knowledge_episodes e
+                                   WHERE e.corpus = j.corpus AND e.id = j.target)
+                   AND NOT EXISTS (SELECT 1 FROM knowledge_chunks c
+                                   WHERE c.corpus = j.corpus AND c.id = j.target)
+                   AND NOT EXISTS (SELECT 1 FROM knowledge_facts f
+                                   WHERE f.corpus = j.corpus AND f.id = j.target)",
+                &[&corpus],
+            )
+            .await
+            .map_err(db)?;
+        Ok(n as usize)
+    }
+
+    async fn next_due_corpus(&self, lane: Lane, after: &str, now: Time) -> Result<Option<String>> {
+        let c = self.client().await?;
+        let row = c
+            .query_opt(NEXT_DUE_CORPUS, &[&lane.as_str(), &after, &now])
+            .await
+            .map_err(db)?;
+        Ok(row.map(|r| r.get(0)))
     }
 
     async fn jobs(&self, corpus: &str) -> Result<Vec<Job>> {
@@ -1499,6 +1937,26 @@ impl Ledger for PgLedger {
         })
     }
 
+    async fn partition_sources(
+        &self,
+        corpus: &str,
+        partition: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        let c = self.client().await?;
+        Ok(c.query(
+            "SELECT id FROM knowledge_sources
+             WHERE corpus = $1 AND ($2::text IS NULL OR partition_label = $2)
+             ORDER BY id COLLATE \"C\" LIMIT $3",
+            &[&corpus, &partition, &(limit as i64)],
+        )
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| r.get(0))
+        .collect())
+    }
+
     async fn cached_index(&self, corpus: &str, partition: &str) -> Result<Option<(i64, String)>> {
         let c = self.client().await?;
         Ok(c.query_opt(
@@ -1518,7 +1976,6 @@ impl Ledger for PgLedger {
         body: &str,
     ) -> Result<bool> {
         let c = self.client().await?;
-        // Only cache if the generation is still current, atomically.
         let n = c
             .execute(
                 "INSERT INTO knowledge_index_cache (corpus, partition_label, generation, body)
@@ -1566,9 +2023,6 @@ impl Ledger for PgLedger {
         }
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
-        // Share-lock the chunks so a purge running meanwhile either waits
-        // for this insert and then deletes the rows, or has already removed
-        // the chunks and nothing is stored.
         let live: BTreeMap<String, String> = tx
             .query(
                 "SELECT id, source_id FROM knowledge_chunks WHERE corpus = $1 AND id = ANY($2)
@@ -1586,7 +2040,6 @@ impl Ledger for PgLedger {
             .iter()
             .map(|r| (r.get(0), r.get(1)))
             .collect();
-        // One statement per 256 rows rather than a round trip per vector.
         let rows: Vec<(&StoredVector, &String)> = vectors
             .iter()
             .filter_map(|v| live.get(&v.point_id).map(|s| (v, s)))
@@ -1642,22 +2095,344 @@ impl Ledger for PgLedger {
         source_id: &str,
         now: Time,
     ) -> Result<Option<PurgeReport>> {
+        let mut out = self.purge_source_once(corpus, source_id, now).await;
+        for _ in 1..DEADLOCK_ATTEMPTS {
+            if !deadlocked(&out) {
+                break;
+            }
+            out = self.purge_source_once(corpus, source_id, now).await;
+        }
+        out
+    }
+
+    async fn purge_sources(
+        &self,
+        corpus: &str,
+        partition: Option<&str>,
+        source_ids: &[String],
+        now: Time,
+    ) -> Result<Vec<(String, PurgeReport)>> {
+        let mut seen = BTreeSet::new();
+        let requested: Vec<String> = source_ids
+            .iter()
+            .filter(|id| seen.insert(id.as_str()))
+            .cloned()
+            .collect();
+        if requested.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut out = self
+            .purge_sources_once(corpus, partition, &requested, now)
+            .await;
+        for _ in 1..DEADLOCK_ATTEMPTS {
+            if !deadlocked(&out) {
+                break;
+            }
+            out = self
+                .purge_sources_once(corpus, partition, &requested, now)
+                .await;
+        }
+        out
+    }
+
+    async fn open_operation(
+        &self,
+        corpus: &str,
+        partition: &str,
+        id: &str,
+        create: bool,
+        now: Time,
+    ) -> Result<Option<bool>> {
+        let c = self.client().await?;
+        if create {
+            c.execute(
+                "INSERT INTO knowledge_operations (corpus, id, partition_label, updated_at)
+                 VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+                &[&corpus, &id, &partition, &now],
+            )
+            .await
+            .map_err(db)?;
+        }
+        let held = c
+            .query_opt(
+                "UPDATE knowledge_operations SET updated_at = $4
+                 WHERE corpus = $1 AND id = $2 AND partition_label = $3 RETURNING closed",
+                &[&corpus, &id, &partition, &now],
+            )
+            .await
+            .map_err(db)?;
+        Ok(held.map(|r| r.get(0)))
+    }
+
+    async fn recorded_documents(
+        &self,
+        corpus: &str,
+        operation: &str,
+        source_ids: &[String],
+    ) -> Result<Vec<Recorded>> {
+        let c = self.client().await?;
+        recorded(&*c, corpus, operation, source_ids).await
+    }
+
+    async fn record_document(
+        &self,
+        corpus: &str,
+        operation: &OperationRef,
+        result: &DocumentResult,
+    ) -> Result<()> {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
-        let Some(src) = tx
+        hold_operation(&tx, corpus, operation).await?;
+        record(&tx, corpus, operation, result).await?;
+        tx.commit().await.map_err(db)
+    }
+
+    async fn close_operation(&self, corpus: &str, id: &str, now: Time) -> Result<()> {
+        let c = self.client().await?;
+        let closed = c
+            .execute(
+                "UPDATE knowledge_operations SET closed = true, updated_at = $3
+                 WHERE corpus = $1 AND id = $2",
+                &[&corpus, &id, &now],
+            )
+            .await
+            .map_err(db)?;
+        if closed == 0 {
+            return Err(KnowledgeError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn operation_page(
+        &self,
+        corpus: &str,
+        partition: &str,
+        id: &str,
+        page: PageRequest,
+    ) -> Result<Option<OperationPage>> {
+        let c = self.client().await?;
+        let held = c
             .query_opt(
-                "SELECT * FROM knowledge_sources WHERE corpus = $1 AND id = $2 FOR UPDATE",
-                &[&corpus, &source_id],
+                "SELECT closed FROM knowledge_operations
+                 WHERE corpus = $1 AND id = $2 AND partition_label = $3",
+                &[&corpus, &id, &partition],
+            )
+            .await
+            .map_err(db)?;
+        let Some(closed) = held.map(|r| r.get(0)) else {
+            return Ok(None);
+        };
+        c.execute(SETTLE_DOCUMENTS, &[&corpus, &id])
+            .await
+            .map_err(db)?;
+        let mut counts = OperationCounts::default();
+        for r in c
+            .query(
+                "SELECT state, count(*) FROM knowledge_operation_documents
+                 WHERE corpus = $1 AND operation_id = $2 GROUP BY state",
+                &[&corpus, &id],
             )
             .await
             .map_err(db)?
-            .map(|r| source_row(&r))
-        else {
-            return Ok(None);
-        };
-        let report = purge_tx(&tx, corpus, &src, None, true, now).await?;
+        {
+            if let Some(state) = DocumentState::parse(r.get(0)) {
+                counts.add(state, r.get(1));
+            }
+        }
+        let rows = c
+            .query(
+                "SELECT id, source_id, state, error FROM knowledge_operation_documents
+                 WHERE corpus = $1 AND operation_id = $2 AND id > $3
+                   AND ($4::text IS NULL OR state = $4)
+                 ORDER BY id LIMIT $5",
+                &[
+                    &corpus,
+                    &id,
+                    &page.after,
+                    &page.state.map(DocumentState::as_str),
+                    &(page.limit as i64 + 1),
+                ],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| Ok((r.get("id"), document_row(r)?)))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(OperationPage::new(closed, counts, rows, page.limit)))
+    }
+
+    async fn drop_operations(&self, corpus: &str, partition: Option<&str>) -> Result<()> {
+        let c = self.client().await?;
+        c.execute(
+            "DELETE FROM knowledge_operations
+             WHERE corpus = $1 AND ($2::text IS NULL OR partition_label = $2)",
+            &[&corpus, &partition],
+        )
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn prune_operations(&self, before: Time, limit: usize) -> Result<usize> {
+        let c = self.client().await?;
+        let n = c
+            .execute(
+                "WITH old AS MATERIALIZED (
+                   SELECT corpus, id FROM knowledge_operations WHERE updated_at < $1
+                   ORDER BY updated_at LIMIT $2 FOR UPDATE SKIP LOCKED)
+                 DELETE FROM knowledge_operations o USING old
+                 WHERE o.corpus = old.corpus AND o.id = old.id",
+                &[&before, &(limit as i64)],
+            )
+            .await
+            .map_err(db)?;
+        Ok(n as usize)
+    }
+
+    async fn summary(&self, corpus: &str, source_id: &str) -> Result<Option<StoredSummary>> {
+        let c = self.client().await?;
+        let row = c
+            .query_opt(
+                "SELECT body, model, prompt_version, content_digest, created_at
+                 FROM knowledge_summaries WHERE corpus = $1 AND source_id = $2",
+                &[&corpus, &source_id],
+            )
+            .await
+            .map_err(db)?;
+        Ok(row.map(|r| StoredSummary {
+            text: r.get(0),
+            model: r.get(1),
+            prompt_version: r.get(2),
+            digest: r.get(3),
+            created_at: r.get(4),
+        }))
+    }
+
+    async fn source_digest(&self, corpus: &str, source_id: &str) -> Result<String> {
+        let c = self.client().await?;
+        let held = c
+            .query(
+                "SELECT id, content_hash FROM knowledge_episodes WHERE corpus = $1 AND source_id = $2",
+                &[&corpus, &source_id],
+            )
+            .await
+            .map_err(db)?;
+        Ok(digest_of(
+            held.iter().map(|r| (r.get(0), r.get(1))).collect(),
+        ))
+    }
+
+    async fn save_summary(
+        &self,
+        corpus: &str,
+        source_id: &str,
+        summary: &StoredSummary,
+    ) -> Result<SummarySaved> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        let source = tx
+            .query_opt(
+                "SELECT 1 FROM knowledge_sources WHERE corpus = $1 AND id = $2 FOR UPDATE",
+                &[&corpus, &source_id],
+            )
+            .await
+            .map_err(db)?;
+        if source.is_none() {
+            return Ok(SummarySaved::SourceMissing);
+        }
+        let held = tx
+            .query(
+                "SELECT id, content_hash FROM knowledge_episodes WHERE corpus = $1 AND source_id = $2",
+                &[&corpus, &source_id],
+            )
+            .await
+            .map_err(db)?;
+        if digest_of(held.iter().map(|r| (r.get(0), r.get(1))).collect()) != summary.digest {
+            return Ok(SummarySaved::Changed);
+        }
+        tx.execute(
+            "INSERT INTO knowledge_summaries
+             (corpus, source_id, body, model, prompt_version, content_digest, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (corpus, source_id) DO UPDATE SET
+               body = excluded.body, model = excluded.model,
+               prompt_version = excluded.prompt_version,
+               content_digest = excluded.content_digest, created_at = excluded.created_at",
+            &[
+                &corpus,
+                &source_id,
+                &summary.text,
+                &summary.model,
+                &summary.prompt_version,
+                &summary.digest,
+                &summary.created_at,
+            ],
+        )
+        .await
+        .map_err(db)?;
         tx.commit().await.map_err(db)?;
-        Ok(Some(report))
+        Ok(SummarySaved::Saved)
+    }
+
+    async fn claim_summary(
+        &self,
+        now: Time,
+        lease: chrono::Duration,
+    ) -> Result<Option<SummaryClaim>> {
+        let c = self.client().await?;
+        let row = c
+            .query_opt(
+                "WITH next AS MATERIALIZED (
+                   SELECT corpus, source_id FROM knowledge_summary_queue
+                   WHERE due_at <= $1 ORDER BY due_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+                 UPDATE knowledge_summary_queue q SET due_at = $2 FROM next
+                 WHERE q.corpus = next.corpus AND q.source_id = next.source_id
+                 RETURNING q.corpus, q.source_id, q.due_at, q.attempts",
+                &[&now, &(now + lease)],
+            )
+            .await
+            .map_err(db)?;
+        Ok(row.map(|r| SummaryClaim {
+            corpus: r.get(0),
+            source_id: r.get(1),
+            due_at: r.get(2),
+            attempts: r.get(3),
+        }))
+    }
+
+    async fn postpone_summary(
+        &self,
+        claim: &SummaryClaim,
+        until: Time,
+        attempts: i32,
+    ) -> Result<()> {
+        let c = self.client().await?;
+        c.execute(
+            "UPDATE knowledge_summary_queue SET due_at = $4, attempts = $5
+             WHERE corpus = $1 AND source_id = $2 AND due_at = $3",
+            &[
+                &claim.corpus,
+                &claim.source_id,
+                &claim.due_at,
+                &until,
+                &attempts,
+            ],
+        )
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn finish_summary(&self, claim: &SummaryClaim) -> Result<()> {
+        let c = self.client().await?;
+        c.execute(
+            "DELETE FROM knowledge_summary_queue
+             WHERE corpus = $1 AND source_id = $2 AND due_at = $3",
+            &[&claim.corpus, &claim.source_id, &claim.due_at],
+        )
+        .await
+        .map_err(db)?;
+        Ok(())
     }
 
     async fn erasure_journal(&self) -> Result<Vec<ErasureEntry>> {
@@ -1698,6 +2473,7 @@ impl Ledger for PgLedger {
             .await
             .map_err(db)?;
         for table in [
+            "knowledge_operations",
             "knowledge_facts",
             "knowledge_entities",
             "knowledge_sources",
@@ -1717,10 +2493,312 @@ impl Ledger for PgLedger {
     }
 }
 
-/// Delete episodes of `src` (with `None`, the whole source) and everything
-/// derived only from them, inside `tx`. With `forget` the source's stored
-/// vectors go at once; otherwise removed chunks' vectors wait out the grace
-/// period.
+async fn lock_facts(tx: &Transaction<'_>, corpus: &str, touched: &[String]) -> Result<()> {
+    tx.execute(
+        "SELECT id FROM knowledge_facts WHERE corpus = $1 AND id = ANY(ARRAY(
+           SELECT unnest($2::text[])
+           UNION
+           SELECT fact_id FROM knowledge_fact_versions WHERE corpus = $1 AND cause = ANY($2)))
+         ORDER BY id FOR UPDATE",
+        &[&corpus, &touched],
+    )
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
+async fn delete_unsupported_facts(
+    tx: &Transaction<'_>,
+    corpus: &str,
+    ids: &[String],
+) -> Result<BTreeSet<String>> {
+    Ok(tx
+        .query(
+            "DELETE FROM knowledge_facts f WHERE f.corpus = $1 AND f.id = ANY($2)
+               AND NOT EXISTS (SELECT 1 FROM knowledge_evidence e
+                               WHERE e.corpus = f.corpus AND e.fact_id = f.id)
+             RETURNING f.id",
+            &[&corpus, &ids],
+        )
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| r.get(0))
+        .collect())
+}
+
+async fn erase_orphan_facts(tx: &Transaction<'_>) -> Result<()> {
+    let mut orphans: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for r in tx
+        .query(
+            "SELECT corpus, id, partition_label FROM knowledge_facts f
+             WHERE NOT EXISTS (SELECT 1 FROM knowledge_evidence e
+                               WHERE e.corpus = f.corpus AND e.fact_id = f.id)",
+            &[],
+        )
+        .await
+        .map_err(db)?
+    {
+        orphans
+            .entry(r.get(0))
+            .or_default()
+            .insert(r.get(1), r.get(2));
+    }
+    let now: Time = tx.query_one("SELECT now()", &[]).await.map_err(db)?.get(0);
+    for (corpus, facts) in &orphans {
+        let ids: Vec<String> = facts.keys().cloned().collect();
+        lock_facts(tx, corpus, &ids).await?;
+        let dead = delete_unsupported_facts(tx, corpus, &ids).await?;
+        splice_dead(tx, corpus, &dead).await?;
+        sweep_entities(tx, corpus).await?;
+        let targets: Vec<String> = dead
+            .iter()
+            .map(|id| format!("{}\u{1f}{id}", namespace(corpus, &facts[id])))
+            .collect();
+        tx.execute(
+            "INSERT INTO knowledge_jobs
+               (corpus, kind, target, state, attempts, max_attempts, next_attempt_at)
+             SELECT $1, 'unproject', target, 'pending', 0, $3, $4 FROM unnest($2::text[]) AS target",
+            &[&corpus, &targets, &MAX_JOB_ATTEMPTS, &now],
+        )
+        .await
+        .map_err(db)?;
+        let partitions: BTreeSet<&String> = dead.iter().map(|id| &facts[id]).collect();
+        for partition in partitions {
+            bump(tx, corpus, partition).await?;
+            tx.execute(
+                "DELETE FROM knowledge_index_cache WHERE corpus = $1 AND partition_label = $2",
+                &[&corpus, partition],
+            )
+            .await
+            .map_err(db)?;
+        }
+    }
+    Ok(())
+}
+
+async fn splice_dead(tx: &Transaction<'_>, corpus: &str, dead: &BTreeSet<String>) -> Result<()> {
+    let dead_vec: Vec<String> = dead.iter().cloned().collect();
+    let affected: Vec<String> = tx
+        .query(
+            "SELECT DISTINCT fact_id FROM knowledge_fact_versions WHERE corpus = $1 AND cause = ANY($2)",
+            &[&corpus, &dead_vec],
+        )
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    for mut f in load_facts(tx, corpus, &affected).await? {
+        splice_versions(&mut f, dead);
+        tx.execute(
+            "DELETE FROM knowledge_fact_versions WHERE corpus = $1 AND fact_id = $2",
+            &[&corpus, &f.id],
+        )
+        .await
+        .map_err(db)?;
+        for v in &f.versions {
+            insert_version(tx, corpus, &f.id, v).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn sweep_entities(tx: &Transaction<'_>, corpus: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM knowledge_entities en WHERE en.corpus = $1 AND NOT EXISTS (
+           SELECT 1 FROM knowledge_facts f
+           WHERE f.corpus = en.corpus AND (f.subject = en.id OR f.object_entity = en.id))",
+        &[&corpus],
+    )
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
+async fn purge_sources_tx(
+    tx: &Transaction<'_>,
+    corpus: &str,
+    order: &[String],
+    partitions: &BTreeMap<String, String>,
+    now: Time,
+) -> Result<Vec<(String, PurgeReport)>> {
+    let mut reports: BTreeMap<&str, PurgeReport> = order
+        .iter()
+        .map(|id| {
+            (
+                id.as_str(),
+                PurgeReport {
+                    partition: partitions[id].clone(),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    let episode_source: BTreeMap<String, String> = tx
+        .query(
+            "SELECT id, source_id FROM knowledge_episodes
+             WHERE corpus = $1 AND source_id = ANY($2) ORDER BY id FOR UPDATE",
+            &[&corpus, &order],
+        )
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    let episode_ids: Vec<String> = episode_source.keys().cloned().collect();
+    for source in episode_source.values() {
+        if let Some(r) = reports.get_mut(source.as_str()) {
+            r.episodes += 1;
+        }
+    }
+    let chunks: Vec<(String, String)> = tx
+        .query(
+            "SELECT id, episode_id FROM knowledge_chunks WHERE corpus = $1 AND episode_id = ANY($2) ORDER BY id",
+            &[&corpus, &episode_ids],
+        )
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    for (id, episode) in &chunks {
+        if let Some(r) = reports.get_mut(episode_source[episode].as_str()) {
+            r.chunks += 1;
+            r.point_ids.push(id.clone());
+        }
+    }
+    let mut touched: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for r in tx
+        .query(
+            "SELECT DISTINCT fact_id, episode_id FROM knowledge_evidence WHERE corpus = $1 AND episode_id = ANY($2)",
+            &[&corpus, &episode_ids],
+        )
+        .await
+        .map_err(db)?
+    {
+        let episode: String = r.get(1);
+        touched
+            .entry(episode_source[&episode].as_str())
+            .or_default()
+            .insert(r.get(0));
+    }
+    let all_touched: Vec<String> = touched
+        .values()
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    lock_facts(tx, corpus, &all_touched).await?;
+    tx.execute(
+        "DELETE FROM knowledge_sources WHERE corpus = $1 AND id = ANY($2)",
+        &[&corpus, &order],
+    )
+    .await
+    .map_err(db)?;
+    tx.execute(
+        "DELETE FROM knowledge_evidence WHERE corpus = $1 AND source_id = ANY($2)",
+        &[&corpus, &order],
+    )
+    .await
+    .map_err(db)?;
+    tx.execute(
+        "DELETE FROM knowledge_vectors WHERE corpus = $1 AND source_id = ANY($2)",
+        &[&corpus, &order],
+    )
+    .await
+    .map_err(db)?;
+    let dead = delete_unsupported_facts(tx, corpus, &all_touched).await?;
+    let mut deleted_by: BTreeMap<&str, &str> = BTreeMap::new();
+    for id in order {
+        for fact in touched.get(id.as_str()).into_iter().flatten() {
+            if dead.contains(fact) {
+                deleted_by.insert(fact.as_str(), id.as_str());
+            }
+        }
+    }
+    for id in order {
+        let r = reports.get_mut(id.as_str()).expect("a report per source");
+        for fact in touched.get(id.as_str()).into_iter().flatten() {
+            if deleted_by.get(fact.as_str()) == Some(&id.as_str()) {
+                r.facts_deleted += 1;
+                r.point_ids.push(fact.clone());
+            } else {
+                r.facts_kept += 1;
+                r.kept_fact_ids.push(fact.clone());
+            }
+        }
+    }
+    splice_dead(tx, corpus, &dead).await?;
+    tx.execute(
+        "DELETE FROM knowledge_entity_aliases WHERE corpus = $1 AND source_id = ANY($2)",
+        &[&corpus, &order],
+    )
+    .await
+    .map_err(db)?;
+    sweep_entities(tx, corpus).await?;
+    let targets: Vec<String> = episode_ids
+        .iter()
+        .cloned()
+        .chain(chunks.into_iter().map(|(id, _)| id))
+        .collect();
+    tx.execute(
+        "DELETE FROM knowledge_jobs WHERE corpus = $1 AND target = ANY($2)
+           AND state NOT IN ('succeeded', 'failed')",
+        &[&corpus, &targets],
+    )
+    .await
+    .map_err(db)?;
+    let touched_partitions: BTreeSet<&String> = partitions.values().collect();
+    for partition in touched_partitions {
+        bump(tx, corpus, partition).await?;
+        tx.execute(
+            "DELETE FROM knowledge_index_cache WHERE corpus = $1 AND partition_label = $2",
+            &[&corpus, partition],
+        )
+        .await
+        .map_err(db)?;
+    }
+    let digests: Vec<String> = order.iter().map(|id| digest_hex(&[corpus, id])).collect();
+    let episodes: Vec<i64> = order
+        .iter()
+        .map(|id| reports[id.as_str()].episodes)
+        .collect();
+    let chunk_counts: Vec<i64> = order.iter().map(|id| reports[id.as_str()].chunks).collect();
+    let facts: Vec<i64> = order
+        .iter()
+        .map(|id| reports[id.as_str()].facts_deleted)
+        .collect();
+    tx.execute(
+        "INSERT INTO knowledge_erasure_journal
+         (corpus_digest, target_kind, target_digest, erased_at, episodes, chunks, facts)
+         SELECT $1, 'source', t.digest, $3, t.episodes, t.chunks, t.facts
+         FROM unnest($2::text[], $4::bigint[], $5::bigint[], $6::bigint[])
+              WITH ORDINALITY AS t(digest, episodes, chunks, facts, n)
+         ORDER BY t.n",
+        &[
+            &digest_hex(&[corpus]),
+            &digests,
+            &now,
+            &episodes,
+            &chunk_counts,
+            &facts,
+        ],
+    )
+    .await
+    .map_err(db)?;
+    Ok(order
+        .iter()
+        .map(|id| {
+            (
+                id.clone(),
+                reports.remove(id.as_str()).expect("a report per source"),
+            )
+        })
+        .collect())
+}
+
 async fn purge_tx(
     tx: &Transaction<'_>,
     corpus: &str,
@@ -1736,14 +2814,16 @@ async fn purge_tx(
     let episode_ids: Vec<String> = match only {
         Some(ids) => tx
             .query(
-                "SELECT id FROM knowledge_episodes WHERE corpus = $1 AND source_id = $2 AND id = ANY($3)",
+                "SELECT id FROM knowledge_episodes
+                 WHERE corpus = $1 AND source_id = $2 AND id = ANY($3) ORDER BY id FOR UPDATE",
                 &[&corpus, &src.id, &ids],
             )
             .await
             .map_err(db)?,
         None => tx
             .query(
-                "SELECT id FROM knowledge_episodes WHERE corpus = $1 AND source_id = $2",
+                "SELECT id FROM knowledge_episodes
+                 WHERE corpus = $1 AND source_id = $2 ORDER BY id FOR UPDATE",
                 &[&corpus, &src.id],
             )
             .await
@@ -1772,8 +2852,8 @@ async fn purge_tx(
         .iter()
         .map(|r| r.get(0))
         .collect();
+    lock_facts(tx, corpus, &touched).await?;
     if only.is_some() {
-        // Cascades to the episodes' chunks and evidence.
         tx.execute(
             "DELETE FROM knowledge_episodes WHERE corpus = $1 AND id = ANY($2)",
             &[&corpus, &episode_ids],
@@ -1781,7 +2861,6 @@ async fn purge_tx(
         .await
         .map_err(db)?;
     } else {
-        // Cascades to episodes, chunks and their evidence.
         tx.execute(
             "DELETE FROM knowledge_sources WHERE corpus = $1 AND id = $2",
             &[&corpus, &src.id],
@@ -1810,19 +2889,7 @@ async fn purge_tx(
         .await
         .map_err(db)?;
     }
-    let dead: BTreeSet<String> = tx
-        .query(
-            "DELETE FROM knowledge_facts f WHERE f.corpus = $1 AND f.id = ANY($2)
-               AND NOT EXISTS (SELECT 1 FROM knowledge_evidence e
-                               WHERE e.corpus = f.corpus AND e.fact_id = f.id)
-             RETURNING f.id",
-            &[&corpus, &touched],
-        )
-        .await
-        .map_err(db)?
-        .iter()
-        .map(|r| r.get(0))
-        .collect();
+    let dead = delete_unsupported_facts(tx, corpus, &touched).await?;
     report.episodes = episode_ids.len() as i64;
     report.chunks = chunk_ids.len() as i64;
     report.facts_deleted = dead.len() as i64;
@@ -1835,31 +2902,7 @@ async fn purge_tx(
     report.point_ids.extend(chunk_ids.iter().cloned());
     report.point_ids.extend(dead.iter().cloned());
 
-    let dead_vec: Vec<String> = dead.iter().cloned().collect();
-    let affected: Vec<String> = tx
-        .query(
-            "SELECT DISTINCT fact_id FROM knowledge_fact_versions WHERE corpus = $1 AND cause = ANY($2)",
-            &[&corpus, &dead_vec],
-        )
-        .await
-        .map_err(db)?
-        .iter()
-        .map(|r| r.get(0))
-        .collect();
-    for mut f in load_facts(tx, corpus, &affected).await? {
-        splice_versions(&mut f, &dead);
-        tx.execute(
-            "DELETE FROM knowledge_fact_versions WHERE corpus = $1 AND fact_id = $2",
-            &[&corpus, &f.id],
-        )
-        .await
-        .map_err(db)?;
-        for v in &f.versions {
-            insert_version(tx, corpus, &f.id, v).await?;
-        }
-    }
-    // Aliases are recorded per source, not per episode: they stay while
-    // any episode of the source does.
+    splice_dead(tx, corpus, &dead).await?;
     tx.execute(
         "DELETE FROM knowledge_entity_aliases WHERE corpus = $1 AND source_id = $2
            AND NOT EXISTS (SELECT 1 FROM knowledge_episodes
@@ -1868,14 +2911,7 @@ async fn purge_tx(
     )
     .await
     .map_err(db)?;
-    tx.execute(
-        "DELETE FROM knowledge_entities en WHERE en.corpus = $1 AND NOT EXISTS (
-           SELECT 1 FROM knowledge_facts f
-           WHERE f.corpus = en.corpus AND (f.subject = en.id OR f.object_entity = en.id))",
-        &[&corpus],
-    )
-    .await
-    .map_err(db)?;
+    sweep_entities(tx, corpus).await?;
     let targets: Vec<String> = episode_ids.iter().chain(&chunk_ids).cloned().collect();
     tx.execute(
         "DELETE FROM knowledge_jobs WHERE corpus = $1 AND target = ANY($2)

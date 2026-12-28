@@ -1,16 +1,12 @@
-//! One behavioural suite, run against every storage profile.
-//!
-//! `in-memory` always runs. The Postgres profiles run when
-//! KEEP_TEST_POSTGRES_URL (and, for Qdrant, KEEP_TEST_QDRANT_URL) are set;
-//! each run gets its own Postgres schema and Qdrant collection, and removes
-//! them afterwards.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use keep_knowledge::engine::{EpisodeInput, ExternalClaim, SourceInput, day, namespace};
 use keep_knowledge::extract::{Claim, FactExtractor, RuleExtractor};
-use keep_knowledge::model::{Episode, FactStatus, JobCounts, JobState, TimeBasis};
+use keep_knowledge::model::{
+    Episode, FactStatus, JobCounts, JobKind, JobState, Lane, NewJob, TimeBasis, digest_hex,
+};
+use keep_knowledge::summary::{StoredSummary, SummarySaved, content_digest};
 use keep_knowledge::temporal::ValidMatch;
 use keep_knowledge::{
     Access, AsOf, EvidenceAllowance, Fetched, IndexRequest, ItemRef, Knowledge, KnowledgeConfig,
@@ -75,12 +71,10 @@ type FoundFact = (
     Option<ValidMatch>,
 );
 
-/// Facts found by a search, as (object, status, valid_to, valid match).
 async fn facts_found(k: &Knowledge, corpus: &str, query: &str, as_of: AsOf) -> Vec<FoundFact> {
     facts_seen(k, corpus, &everyone(), query, as_of).await
 }
 
-/// [`facts_found`] for a reader with this access.
 async fn facts_seen(
     k: &Knowledge,
     corpus: &str,
@@ -126,6 +120,10 @@ async fn suite(label: &str, env: &Env) {
     permissions(env).await;
     eprintln!("[{label}] forget");
     forget(env).await;
+    eprintln!("[{label}] forget many");
+    forget_many(env).await;
+    eprintln!("[{label}] forget partition");
+    forget_partition(env).await;
     eprintln!("[{label}] evidence budget");
     evidence_budget(env).await;
     eprintln!("[{label}] traverse");
@@ -136,6 +134,7 @@ async fn suite(label: &str, env: &Env) {
     table_of_contents(env).await;
     eprintln!("[{label}] projection rebuild");
     projection_rebuild(env).await;
+    repeated_projection_jobs(env).await;
     eprintln!("[{label}] source allowlist");
     source_allowlist(env).await;
     eprintln!("[{label}] source revision");
@@ -150,10 +149,249 @@ async fn suite(label: &str, env: &Env) {
     source_jobs_stay_in_their_source(env).await;
     eprintln!("[{label}] source jobs stop at the deadline");
     source_jobs_stop_at_the_deadline(env).await;
+    eprintln!("[{label}] bulk jobs wait their turn");
+    bulk_jobs_wait_their_turn(env).await;
+    eprintln!("[{label}] finished jobs are pruned oldest first");
+    finished_jobs_are_pruned_oldest_first(env).await;
+    eprintln!("[{label}] summaries wait for quiet and are claimed once");
+    summaries_wait_for_quiet_and_are_claimed_once(env).await;
 }
 
-/// The default embedder, counting the texts it embeds and taking `delay`
-/// per call, as a busy local model would.
+async fn summaries_wait_for_quiet_and_are_claimed_once(env: &Env) {
+    let c = "summary_queue";
+    let quiet = chrono::Duration::minutes(10);
+    let lease = chrono::Duration::minutes(5);
+    let k = env
+        .k
+        .sharing_storage(env.clock.clone())
+        .with_summaries_after(quiet);
+    let ledger = k.ledger();
+    let start = env.k.now();
+    let at = |minutes: i64| start + chrono::Duration::minutes(minutes);
+    let say = async |id: &str, text: &str| {
+        let from = source("standup", "team", "talks", "Standup");
+        k.ingest(c, from, vec![turn(id, day(2024, 1, 1), text)])
+            .await
+            .unwrap();
+    };
+    let summary = |text: &str, digest: String| StoredSummary {
+        text: text.into(),
+        model: "stub".into(),
+        prompt_version: "v1".into(),
+        digest,
+        created_at: start,
+    };
+    let digest = async || content_digest(&ledger.source_episodes(c, "standup").await.unwrap());
+
+    say("s1", "Lena leads Zephyr.").await;
+    env.clock.set(at(6));
+    say("s2", "Priya joined.").await;
+    say("s2", "Priya joined.").await;
+    assert_eq!(ledger.claim_summary(at(15), lease).await.unwrap(), None);
+    let crashed = ledger.claim_summary(at(16), lease).await.unwrap().unwrap();
+    assert_eq!((crashed.corpus.as_str(), crashed.attempts), (c, 0));
+    assert_eq!(crashed.source_id, "standup");
+    assert_eq!(ledger.claim_summary(at(20), lease).await.unwrap(), None);
+    let held = ledger.claim_summary(at(21), lease).await.unwrap().unwrap();
+
+    ledger.finish_summary(&crashed).await.unwrap();
+    ledger.postpone_summary(&held, at(30), 1).await.unwrap();
+    assert_eq!(ledger.claim_summary(at(29), lease).await.unwrap(), None);
+    let retried = ledger.claim_summary(at(30), lease).await.unwrap().unwrap();
+    assert_eq!(retried.attempts, 1);
+
+    let old = digest().await;
+    env.clock.set(at(31));
+    say("s3", "Tomas left.").await;
+    let outdated = summary("Lena and Priya.", old);
+    let saved = ledger.save_summary(c, "standup", &outdated).await.unwrap();
+    assert_eq!(saved, SummarySaved::Changed);
+    assert_eq!(ledger.summary(c, "standup").await.unwrap(), None);
+    ledger.finish_summary(&retried).await.unwrap();
+    ledger.postpone_summary(&retried, at(32), 5).await.unwrap();
+    assert_eq!(ledger.claim_summary(at(40), lease).await.unwrap(), None);
+    let last = ledger.claim_summary(at(41), lease).await.unwrap().unwrap();
+    assert_eq!(last.attempts, 0);
+
+    let current = summary("Lena, Priya and Tomas.", digest().await);
+    let saved = ledger.save_summary(c, "standup", &current).await.unwrap();
+    assert_eq!(saved, SummarySaved::Saved);
+    ledger.finish_summary(&last).await.unwrap();
+    assert_eq!(ledger.claim_summary(at(900), lease).await.unwrap(), None);
+    assert_eq!(ledger.summary(c, "standup").await.unwrap(), Some(current));
+    assert_eq!(ledger.summary("elsewhere", "standup").await.unwrap(), None);
+
+    say("s4", "Lena is away.").await;
+    assert_eq!(ledger.summary(c, "standup").await.unwrap(), None);
+    let late = summary("Lena is away.", digest().await);
+    k.forget_source(c, "standup").await.unwrap().unwrap();
+    let saved = ledger.save_summary(c, "standup", &late).await.unwrap();
+    assert_eq!(saved, SummarySaved::SourceMissing);
+    assert_eq!(ledger.claim_summary(at(900), lease).await.unwrap(), None);
+    env.clock.set(start);
+}
+
+struct LaneProbe {
+    inner: HashEmbedder,
+    seen: std::sync::Mutex<Vec<Lane>>,
+}
+
+#[async_trait]
+impl Embedder for LaneProbe {
+    fn descriptor(&self) -> &keep_providers::ProviderDescriptor {
+        self.inner.descriptor()
+    }
+    fn dimensions(&self) -> usize {
+        self.inner.dimensions()
+    }
+    async fn embed(&self, texts: &[String]) -> Result<EmbedResponse, ProviderError> {
+        self.seen.lock().unwrap().push(Lane::current());
+        self.inner.embed(texts).await
+    }
+}
+
+async fn bulk_jobs_wait_their_turn(env: &Env) {
+    let probe = Arc::new(LaneProbe {
+        inner: HashEmbedder::new(256),
+        seen: Default::default(),
+    });
+    let k = env
+        .k
+        .sharing_storage(env.clock.clone())
+        .with_embedder(probe.clone());
+    env.clock.set(day(2024, 9, 1));
+    k.run_due_jobs(1000).await.unwrap();
+    let corpora = ["lanes-a", "lanes-b", "lanes-c"];
+    let text = |n: usize| format!("Mira Sato leads Project Heron{n}.");
+    for c in corpora {
+        let docs = (0..20)
+            .map(|n| turn(&format!("{c}-{n}"), day(2024, 9, 1), &text(n)))
+            .collect();
+        let import = source("import", "team", "docs", "Import");
+        k.ingest_in(Lane::Bulk, c, import, docs, false)
+            .await
+            .unwrap();
+    }
+    let c = corpora[2];
+    let note = vec![turn(
+        "note",
+        day(2024, 9, 1),
+        "Ravi Rao leads Project Teal.",
+    )];
+    k.ingest(c, source("note", "team", "chats", "Note"), note)
+        .await
+        .unwrap();
+
+    let queue = k.ledger().job_queue(k.now()).await.unwrap();
+    assert_eq!(queue.lane(Lane::Interactive).counts.pending, 2);
+    assert_eq!(queue.lane(Lane::Bulk).counts.pending, 120);
+    assert!(queue.lane(Lane::Bulk).oldest_due.is_some());
+
+    probe.seen.lock().unwrap().clear();
+    k.run_due_jobs(2).await.unwrap();
+    let left = |jobs: Vec<keep_knowledge::model::Job>, lane: Lane| {
+        jobs.iter()
+            .filter(|j| j.lane == lane && j.state == JobState::Pending)
+            .count()
+    };
+    let jobs = k.ledger().jobs(c).await.unwrap();
+    assert_eq!(left(jobs.clone(), Lane::Interactive), 0, "{jobs:?}");
+    assert_eq!(left(jobs, Lane::Bulk), 40, "bulk jobs waited");
+    assert!(
+        probe
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|l| *l == Lane::Interactive)
+    );
+
+    probe.seen.lock().unwrap().clear();
+    k.run_due_jobs(3).await.unwrap();
+    for c in corpora {
+        let jobs = k.ledger().jobs(c).await.unwrap();
+        let ran = jobs
+            .iter()
+            .filter(|j| j.lane == Lane::Bulk && j.state == JobState::Succeeded)
+            .count();
+        assert_eq!(ran, 8, "each corpus gets the same share");
+    }
+    assert!(probe.seen.lock().unwrap().iter().all(|l| *l == Lane::Bulk));
+    k.run_due_jobs(1000).await.unwrap();
+    for c in corpora {
+        let jobs = k.ledger().jobs(c).await.unwrap();
+        assert!(jobs.iter().all(|j| j.state == JobState::Succeeded));
+        let made = jobs.iter().skip(40).filter(|j| j.lane == Lane::Bulk);
+        assert!(made.count() > 0, "facts keep the lane of their import");
+        k.delete_corpus(c).await.unwrap();
+    }
+}
+
+async fn finished_jobs_are_pruned_oldest_first(env: &Env) {
+    let ledger = env.k.ledger();
+    let c = "prune_jobs";
+    let t0 = day(2024, 10, 1);
+    let jobs: Vec<NewJob> = (0..4)
+        .map(|n| NewJob {
+            kind: JobKind::Project,
+            target: format!("point-{n}"),
+            lane: Lane::Interactive,
+        })
+        .collect();
+    ledger.enqueue(c, &jobs, t0).await.unwrap();
+    let mut done = Vec::new();
+    for hours in 0..3 {
+        let at = t0 + chrono::Duration::hours(hours);
+        let job = ledger
+            .claim_jobs(c, Lane::Interactive, at, 1)
+            .await
+            .unwrap()
+            .remove(0);
+        assert!(ledger.complete_job(&job, at).await.unwrap());
+        done.push(job.id);
+    }
+    let ids = |jobs: Vec<keep_knowledge::model::Job>| -> Vec<(i64, JobState)> {
+        jobs.into_iter().map(|j| (j.id, j.state)).collect()
+    };
+    let all = ids(ledger.jobs(c).await.unwrap());
+    let pending = all[3];
+    assert_eq!(pending.1, JobState::Pending);
+
+    let cutoff = t0 + chrono::Duration::days(1);
+    for state in [JobState::Pending, JobState::Running, JobState::Failed] {
+        assert_eq!(ledger.prune_jobs(state, cutoff, 10).await.unwrap(), 0);
+    }
+    let early = t0 + chrono::Duration::minutes(35);
+    assert_eq!(
+        ledger
+            .prune_jobs(JobState::Succeeded, early, 10)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        ledger
+            .prune_jobs(JobState::Succeeded, cutoff, 1)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        ids(ledger.jobs(c).await.unwrap()),
+        [(done[2], JobState::Succeeded), pending],
+        "the oldest finished jobs went first"
+    );
+    assert_eq!(
+        ledger
+            .prune_jobs(JobState::Succeeded, cutoff, 10)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(ids(ledger.jobs(c).await.unwrap()), [pending]);
+    env.k.delete_corpus(c).await.unwrap();
+}
+
 struct Counting {
     inner: HashEmbedder,
     texts: std::sync::atomic::AtomicUsize,
@@ -189,7 +427,6 @@ impl Embedder for Counting {
     }
 }
 
-/// A document sent in batches: the first replaces, the rest append.
 fn doc_batches() -> (SourceInput, Vec<EpisodeInput>, Vec<EpisodeInput>) {
     let at = day(2024, 9, 1);
     let para = |i: usize| {
@@ -206,9 +443,6 @@ fn doc_batches() -> (SourceInput, Vec<EpisodeInput>, Vec<EpisodeInput>) {
     )
 }
 
-/// A client times out after its first two batches and retries the whole
-/// document: the replaced first batch and the resent append reuse stored
-/// vectors, and an append already stored is a no-op.
 async fn retried_document_reuses_vectors(env: &Env) {
     let embedder = Counting::new(std::time::Duration::ZERO);
     let k = env
@@ -226,7 +460,6 @@ async fn retried_document_reuses_vectors(env: &Env) {
     let embedded = embedder.texts();
     assert!(embedded >= 6, "every chunk embedded once: {embedded}");
 
-    // Resending a stored batch changes nothing.
     let again = k.ingest(c, src.clone(), second.clone()).await.unwrap();
     assert_eq!(
         (
@@ -238,8 +471,6 @@ async fn retried_document_reuses_vectors(env: &Env) {
         "{again:?}"
     );
 
-    // The retry: the first batch replaces, dropping the second until it is
-    // appended again.
     let replaced = k
         .ingest_revision(c, src.clone(), first.clone())
         .await
@@ -273,15 +504,13 @@ async fn retried_document_reuses_vectors(env: &Env) {
     assert!(!res.hits.is_empty());
     let embedded = embedder.texts();
 
-    // Changed text is embedded; a vector left unused past the grace period
-    // is swept and has to be embedded again.
     let mut edited = first.clone();
     edited[0].text = "Paragraph 0 describes the coastal survey route 0.".into();
     k.ingest_revision(c, src.clone(), edited).await.unwrap();
     k.run_jobs(c, 10).await.unwrap();
     assert_eq!(embedder.texts(), embedded + 1, "only the edited chunk");
     env.clock.advance(chrono::Duration::hours(2));
-    k.run_due_jobs(100, 10).await.unwrap();
+    k.run_due_jobs(1000).await.unwrap();
     let reverted = k.ingest_revision(c, src, first).await.unwrap();
     assert!(reverted.replaced);
     k.run_jobs(c, 10).await.unwrap();
@@ -293,7 +522,6 @@ async fn retried_document_reuses_vectors(env: &Env) {
     k.delete_corpus(c).await.unwrap();
 }
 
-/// Running one source's jobs leaves another source's backlog alone.
 async fn source_jobs_stay_in_their_source(env: &Env) {
     let k = &env.k;
     let c = "source_jobs";
@@ -330,8 +558,6 @@ async fn source_jobs_stay_in_their_source(env: &Env) {
     k.delete_corpus(c).await.unwrap();
 }
 
-/// A slow embedder stops a source's job run at its deadline: unstarted jobs
-/// go back to pending for the background worker, which finishes them.
 async fn source_jobs_stop_at_the_deadline(env: &Env) {
     let slow = std::time::Duration::from_millis(150);
     let k = env
@@ -340,8 +566,6 @@ async fn source_jobs_stop_at_the_deadline(env: &Env) {
         .with_embedder(Counting::new(slow));
     let c = "source_deadline";
     env.clock.set(day(2024, 9, 1));
-    // Several chunks per note, so a claimed batch holds more than one
-    // projection group.
     let eps: Vec<EpisodeInput> = (0..3)
         .map(|i| {
             let text = (0..200)
@@ -357,7 +581,6 @@ async fn source_jobs_stop_at_the_deadline(env: &Env) {
     let started = std::time::Instant::now();
     let deadline = started + std::time::Duration::from_millis(100);
     let run = k.run_source_jobs(c, "notes", deadline).await.unwrap();
-    // At most one projection group runs past the deadline.
     assert!(
         started.elapsed() < std::time::Duration::from_secs(3),
         "{:?}",
@@ -371,7 +594,6 @@ async fn source_jobs_stop_at_the_deadline(env: &Env) {
         left.pending,
         "nothing left claimed: {left:?}"
     );
-    // Handed-back jobs are due again at once, without a retry or attempt.
     let rest = k.run_jobs(c, 20).await.unwrap();
     assert_eq!(
         (rest.succeeded as i64, rest.retried, rest.failed),
@@ -421,7 +643,6 @@ async fn idempotent_ingest(env: &Env) {
         .await;
     assert!(matches!(changed, Err(KnowledgeError::Conflict(_))));
 
-    // A source cannot change partition by re-ingesting.
     let moved = k
         .ingest(
             c,
@@ -467,7 +688,6 @@ async fn contradiction_and_as_of(env: &Env) {
     .unwrap();
     k.run_jobs(c, 10).await.unwrap();
 
-    // Today: Porto is current; Lisbon is kept but closed at the move.
     let now = facts_found(k, c, "Mira Sato lives", AsOf::now()).await;
     assert_eq!(now.len(), 2, "{now:?}");
     assert_eq!(now[0].0, "Lisbon");
@@ -477,20 +697,17 @@ async fn contradiction_and_as_of(env: &Env) {
     assert_eq!(now[1].1, FactStatus::Active);
     assert_eq!(now[1].2, None);
 
-    // World time in March: only Lisbon was true.
     let march = facts_found(k, c, "Mira Sato lives", AsOf::valid_at(day(2024, 3, 1))).await;
     assert_eq!(march.len(), 1, "{march:?}");
     assert_eq!(march[0].0, "Lisbon");
     assert_eq!(march[0].3, Some(ValidMatch::Inside));
 
-    // What we knew in March: Lisbon, still open, and nothing about Porto.
     let known = facts_found(k, c, "Mira Sato lives", AsOf::known_at(day(2024, 3, 1))).await;
     assert_eq!(known.len(), 1, "{known:?}");
     assert_eq!(known[0].0, "Lisbon");
     assert_eq!(known[0].1, FactStatus::Active);
     assert_eq!(known[0].2, None);
 
-    // Before anything was recorded there is nothing at all.
     let res = k
         .search(
             &search_req(c, everyone(), "Lisbon", AsOf::known_at(day(2023, 1, 1))),
@@ -500,7 +717,6 @@ async fn contradiction_and_as_of(env: &Env) {
         .unwrap();
     assert!(res.hits.is_empty());
 
-    // An older statement arriving late does not reopen the past.
     env.clock.set(day(2024, 7, 1));
     k.ingest(
         c,
@@ -646,7 +862,6 @@ async fn external_claims(env: &Env) {
     assert_eq!(
         summary,
         vec![
-            // The old job title is closed where the new one starts.
             (
                 "engineer".into(),
                 FactStatus::Superseded,
@@ -654,7 +869,6 @@ async fn external_claims(env: &Env) {
                 1
             ),
             ("senior engineer".into(), FactStatus::Active, None, 1),
-            // Events accumulate; a restatement adds evidence, not a fact.
             ("tripod".into(), FactStatus::Active, None, 1),
             ("zoom lens".into(), FactStatus::Active, None, 2),
         ]
@@ -724,7 +938,6 @@ async fn hybrid_search(env: &Env) {
         assert!(h.citation.reference.starts_with("keep:"));
         assert!(h.citation.quote.len() <= h.text.len() + 200);
     }
-    // Citations are stable and point at exact spans.
     let id = res.hits[0].item.point_id();
     let a = k.cite(c, &everyone(), &id).await.unwrap();
     let b = k.cite(c, &everyone(), &id).await.unwrap();
@@ -816,7 +1029,6 @@ async fn permissions(env: &Env) {
         .item
         .point_id();
 
-    // No access at all sees nothing.
     let none = k
         .search(
             &search_req(c, Access::default(), "Mira", AsOf::now()),
@@ -826,7 +1038,6 @@ async fn permissions(env: &Env) {
         .unwrap();
     assert!(none.hits.is_empty());
 
-    // Fetch and cite look exactly like a missing id.
     let f = k
         .fetch(
             c,
@@ -852,7 +1063,6 @@ async fn permissions(env: &Env) {
         Err(KnowledgeError::NotFound)
     ));
 
-    // Traverse stays inside readable partitions.
     let n = k
         .traverse(c, &team, "Mira Sato", 2, 10, AsOf::now())
         .await
@@ -866,7 +1076,6 @@ async fn permissions(env: &Env) {
         assert_eq!(node.partition, "team");
     }
 
-    // The index never shows restricted titles, collections, names or counts.
     for level in 0..=2u8 {
         let view = k
             .index(
@@ -912,7 +1121,6 @@ async fn permissions(env: &Env) {
         .unwrap();
     assert!(full.text.contains("Ingrid Falk"), "{}", full.text);
 
-    // A caller without access learns nothing from the index either.
     let empty = k
         .index(c, &Access::default(), &IndexRequest::default())
         .await
@@ -1000,7 +1208,6 @@ async fn forget(env: &Env) {
     assert!(report.vectors_deleted >= 3);
     assert!(k.forget_source(c, "drop").await.unwrap().is_none());
 
-    // Ledger, vectors and every read path have let go.
     let point_ids_after = k.ledger().point_ids(c).await.unwrap();
     assert!(point_ids_after.len() < point_ids_before.len());
     let vectors = k.vectors().unwrap();
@@ -1040,12 +1247,10 @@ async fn forget(env: &Env) {
         .unwrap();
     assert!(res.hits.iter().all(|h| !h.text.contains("Juniper")));
 
-    // The fact both sources stated survives on the remaining evidence.
     let kept = facts_found(k, c, "Tomas Reyes Northwind", AsOf::now()).await;
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].1, FactStatus::Active);
 
-    // The index is rebuilt: deleted titles and names are gone.
     for level in 0..=2u8 {
         let after = k
             .index(
@@ -1066,7 +1271,6 @@ async fn forget(env: &Env) {
         assert_ne!(after.generation, toc_before.generation);
     }
 
-    // The journal says something was erased, but not what.
     let journal = k.ledger().erasure_journal().await.unwrap();
     let entry = journal.last().expect("journal entry");
     assert_eq!(entry.target_kind, "source");
@@ -1078,6 +1282,232 @@ async fn forget(env: &Env) {
     k.delete_corpus(c).await.unwrap();
 }
 
+async fn forget_many_corpus(k: &Knowledge, c: &str) {
+    for (id, partition, texts) in [
+        ("keep", "team", vec!["Tomas Reyes works at Northwind Labs."]),
+        (
+            "a",
+            "team",
+            vec![
+                "Tomas Reyes works at Northwind Labs.",
+                "Lena Park leads Project Juniper.",
+            ],
+        ),
+        (
+            "b",
+            "team",
+            vec![
+                "Lena Park leads Project Juniper.",
+                "Mira Chen leads Project Aspen.",
+            ],
+        ),
+        ("c", "team", vec!["Omar Haddad works at Garden Analytics."]),
+        ("ops", "ops", vec!["Mira Chen leads Project Aspen."]),
+    ] {
+        let turns = texts
+            .iter()
+            .enumerate()
+            .map(|(i, t)| turn(&format!("{id}{i}"), day(2024, 5, 1), t))
+            .collect();
+        k.ingest(c, source(id, partition, "notes", id), turns)
+            .await
+            .unwrap();
+    }
+    k.run_jobs(c, 10).await.unwrap();
+}
+
+async fn forget_many(env: &Env) {
+    let k = &env.k;
+    env.clock.set(day(2024, 5, 1));
+    let (one, many) = ("forget-one", "forget-many");
+    forget_many_corpus(k, one).await;
+    forget_many_corpus(k, many).await;
+    let earlier = k.ledger().erasure_journal().await.unwrap().len();
+
+    let mut serial = vec![];
+    for id in ["b", "a", "c"] {
+        serial.push((
+            id.to_owned(),
+            k.forget_source(one, id).await.unwrap().unwrap(),
+        ));
+    }
+    let ids: Vec<String> = ["b", "missing", "a", "ops", "b", "c"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let batch = k.forget_sources(many, Some("team"), &ids).await.unwrap();
+    assert_eq!(batch, serial);
+    assert_eq!(batch[0].1.facts_deleted, 1, "{batch:?}");
+    assert_eq!(batch[1].1.facts_deleted, 1, "{batch:?}");
+    assert_eq!(batch[1].1.facts_kept, 1, "{batch:?}");
+    assert!(
+        k.forget_sources(many, None, &ids[..1])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let journal = k.ledger().erasure_journal().await.unwrap();
+    let entries = |c: &str| -> Vec<(String, i64, i64, i64)> {
+        journal[earlier..]
+            .iter()
+            .filter(|e| e.corpus_digest == digest_hex(&[c]))
+            .map(|e| (e.target_digest.clone(), e.episodes, e.chunks, e.facts))
+            .collect()
+    };
+    let (one_entries, many_entries) = (entries(one), entries(many));
+    assert_eq!(many_entries.len(), 3);
+    for (i, id) in ["b", "a", "c"].iter().enumerate() {
+        assert_eq!(many_entries[i].0, digest_hex(&[many, id]));
+        assert_eq!(
+            many_entries[i].1..=many_entries[i].3,
+            one_entries[i].1..=one_entries[i].3
+        );
+    }
+
+    for c in [one, many] {
+        assert!(k.ledger().source(c, "ops").await.unwrap().is_some());
+        assert!(k.ledger().source(c, "a").await.unwrap().is_none());
+        let kept = facts_found(k, c, "Tomas Reyes Northwind", AsOf::now()).await;
+        assert!(kept.iter().any(|f| f.0.contains("Northwind")), "{c}");
+        let gone = facts_found(k, c, "Lena Park Juniper", AsOf::now()).await;
+        assert!(
+            gone.iter().all(|f| !f.0.contains("Juniper")),
+            "{c}: {gone:?}"
+        );
+        let res = k
+            .search(
+                &search_req(c, everyone(), "Juniper Garden Analytics", AsOf::now()),
+                &mut EvidenceAllowance::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            res.hits
+                .iter()
+                .all(|h| !h.text.contains("Juniper") && !h.text.contains("Garden")),
+            "{c}"
+        );
+        let names = k
+            .index(
+                c,
+                &everyone(),
+                &IndexRequest {
+                    level: 2,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let dump = format!("{} {:?}", names.text, names.entries);
+        for w in ["Lena Park", "Omar Haddad", "Garden Analytics"] {
+            assert!(!dump.contains(w), "{c} still names {w}");
+        }
+        let points = k.ledger().point_ids(c).await.unwrap();
+        let q = keep_providers::Embedder::embed(
+            &keep_providers::HashEmbedder::new(256),
+            &["Lena Park leads Project Juniper.".to_string()],
+        )
+        .await
+        .unwrap()
+        .vectors
+        .remove(0);
+        let mut found = 0;
+        for partition in ["team", "ops"] {
+            found += k
+                .vectors()
+                .unwrap()
+                .search(&k.config().collection, &namespace(c, partition), &q, 100)
+                .await
+                .unwrap()
+                .len();
+        }
+        assert_eq!(found, points.len(), "{c}");
+        k.delete_corpus(c).await.unwrap();
+    }
+}
+
+async fn forget_partition(env: &Env) {
+    let k = &env.k;
+    env.clock.set(day(2024, 5, 1));
+    let c = "forget-partition";
+    let neighbour = "forget-partition2";
+    forget_many_corpus(k, c).await;
+    forget_many_corpus(k, neighbour).await;
+    let ledger = k.ledger();
+    let failed = NewJob {
+        kind: JobKind::Project,
+        target: "gone".into(),
+        lane: Lane::Interactive,
+    };
+    let unproject = NewJob {
+        kind: JobKind::Unproject,
+        target: format!("{}\u{1f}gone", namespace(c, "team")),
+        lane: Lane::Bulk,
+    };
+    ledger
+        .enqueue(c, &[failed, unproject], day(2024, 5, 1))
+        .await
+        .unwrap();
+    let kept_before = ledger.source(c, "ops").await.unwrap();
+    let neighbours_before = ledger.jobs(neighbour).await.unwrap().len();
+    assert_eq!(
+        ledger.partition_sources(c, Some("team"), 3).await.unwrap(),
+        ["a", "b", "c"]
+    );
+    assert_eq!(
+        ledger.partition_sources(c, None, 10).await.unwrap().len(),
+        5
+    );
+
+    let out = k.forget_partition(c, Some("team")).await.unwrap();
+    assert_eq!((out.sources, out.episodes), (4, 6));
+    assert!(out.facts_deleted > 0);
+    assert_eq!(out.vectors_deferred, 0);
+    assert_eq!(
+        ledger.partition_sources(c, None, 10).await.unwrap(),
+        ["ops"]
+    );
+    assert_eq!(ledger.source(c, "ops").await.unwrap(), kept_before);
+    let jobs = ledger.jobs(c).await.unwrap();
+    assert!(jobs.iter().any(|j| j.kind == JobKind::Unproject));
+    let points = ledger.point_ids(c).await.unwrap();
+    let episodes: Vec<String> = ledger
+        .source_episodes(c, "ops")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    for job in jobs.iter().filter(|j| j.kind != JobKind::Unproject) {
+        assert!(
+            points.contains(&job.target) || episodes.contains(&job.target),
+            "{job:?}"
+        );
+    }
+
+    let again = k.forget_partition(c, Some("team")).await.unwrap();
+    assert_eq!((again.sources, again.chunks), (0, 0));
+    let rest = k.forget_partition(c, None).await.unwrap();
+    assert_eq!(rest.sources, 1);
+    assert!(ledger.point_ids(c).await.unwrap().is_empty());
+    assert_eq!(
+        ledger
+            .partition_sources(neighbour, None, 10)
+            .await
+            .unwrap()
+            .len(),
+        5
+    );
+    assert_eq!(
+        ledger.jobs(neighbour).await.unwrap().len(),
+        neighbours_before
+    );
+    for c in [c, neighbour] {
+        k.delete_corpus(c).await.unwrap();
+    }
+}
+
 fn only(ids: &[&str]) -> Access {
     everyone().only_sources(ids.iter().copied())
 }
@@ -1086,8 +1516,6 @@ async fn source_allowlist(env: &Env) {
     let k = &env.k;
     let c = "allow";
     env.clock.set(day(2024, 7, 1));
-    // More matching noise than the candidate pool, so a post-filter would
-    // starve the allowed result.
     k.ingest(
         c,
         source("crowd", "team", "noise", "Noise"),
@@ -1146,7 +1574,6 @@ async fn source_allowlist(env: &Env) {
         }
     };
 
-    // The allowed source is found despite the noise outranking it.
     let hits = search(only(&["keep"]), "heron budget").await;
     assert!(
         hits.iter().any(|h| h.text.contains("memo was signed")),
@@ -1157,7 +1584,6 @@ async fn source_allowlist(env: &Env) {
     let unfiltered = search(everyone(), "heron budget").await;
     assert!(unfiltered.iter().all(|h| h.source_id == "crowd"));
 
-    // Collections narrow the same way; combined with ids, both must hold.
     let docs = everyone().only_collections(["docs"]);
     let hits = search(docs.clone(), "heron budget").await;
     assert!(!hits.is_empty());
@@ -1166,7 +1592,6 @@ async fn source_allowlist(env: &Env) {
     let hits = search(both, "heron budget memo").await;
     assert!(hits.iter().all(|h| h.source_id == "other"), "{hits:?}");
 
-    // An empty allowlist shows nothing.
     assert!(search(only(&[]), "heron budget").await.is_empty());
     assert!(
         search(everyone().only_collections(Vec::<String>::new()), "heron")
@@ -1174,7 +1599,6 @@ async fn source_allowlist(env: &Env) {
             .is_empty()
     );
 
-    // A fact both sources support shows only allowed evidence.
     let hits = search(only(&["other"]), "Tomas Reyes Northwind Labs").await;
     let fact = hits
         .iter()
@@ -1213,7 +1637,6 @@ async fn source_allowlist(env: &Env) {
     assert!(!cited.is_empty());
     assert!(cited.iter().all(|c| c.source_id == "keep"));
 
-    // Outside the allowlist reads exactly like a missing id.
     let other_ev = all
         .iter()
         .find(|c| c.source_id == "other")
@@ -1248,7 +1671,6 @@ async fn source_allowlist(env: &Env) {
         }
     }
 
-    // Traversal only follows allowed facts and shows their entities.
     let none = k
         .traverse(c, &only(&["crowd"]), "Tomas Reyes", 2, 10, AsOf::now())
         .await
@@ -1262,7 +1684,6 @@ async fn source_allowlist(env: &Env) {
     let names: Vec<&str> = g.nodes.iter().map(|n| n.name.as_str()).collect();
     assert!(names.contains(&"Northwind Labs"), "{names:?}");
 
-    // The index covers only allowed sources and what their evidence says.
     let level2 = IndexRequest {
         level: 2,
         ..Default::default()
@@ -1279,7 +1700,6 @@ async fn source_allowlist(env: &Env) {
         .await
         .unwrap();
     assert_eq!(toc.coverage.sources, 0);
-    // The unfiltered index is unaffected by filtered reads.
     let full = k.index(c, &everyone(), &level2).await.unwrap();
     assert_eq!(full.coverage.sources, 3);
     assert!(format!("{:?}", full.entries).contains("Lena Park"));
@@ -1321,7 +1741,6 @@ async fn source_revision(env: &Env) {
         h.citation.source_metadata.get("url").map(String::as_str)
             == Some("https://example.com/doc/1")
     }));
-    // Plain ingest of different content under the same ids is refused.
     let clash = k
         .ingest(
             c,
@@ -1336,8 +1755,6 @@ async fn source_revision(env: &Env) {
     let meta_clash = k.ingest(c, doc("2"), vec![]).await;
     assert!(matches!(meta_clash, Err(KnowledgeError::Conflict(_))));
 
-    // A revision replaces the old content atomically: before any job runs,
-    // no read shows the old text.
     env.clock.set(day(2024, 8, 2));
     let second = k
         .ingest_revision(
@@ -1381,7 +1798,6 @@ async fn source_revision(env: &Env) {
     }));
     let src = k.ledger().source(c, "doc").await.unwrap().unwrap();
     assert_eq!(src.metadata.get("revision").map(String::as_str), Some("2"));
-    // No stale vectors remain.
     let point_ids = k.ledger().point_ids(c).await.unwrap();
     let probe = keep_providers::HashEmbedder::new(256);
     let q = keep_providers::Embedder::embed(&probe, &["Ravi Menon".to_string()])
@@ -1399,7 +1815,6 @@ async fn source_revision(env: &Env) {
     let journal = k.ledger().erasure_journal().await.unwrap();
     assert!(journal.iter().any(|e| e.target_kind == "source"));
 
-    // Sending the current revision again changes nothing.
     let same = k
         .ingest_revision(
             c,
@@ -1410,7 +1825,6 @@ async fn source_revision(env: &Env) {
         .unwrap();
     assert!(!same.replaced && same.episodes_unchanged == 1, "{same:?}");
 
-    // Metadata is bounded.
     let mut big = doc("3");
     big.metadata = (0..17).map(|i| (format!("k{i}"), "v".into())).collect();
     assert!(matches!(
@@ -1420,8 +1834,6 @@ async fn source_revision(env: &Env) {
     k.delete_corpus(c).await.unwrap();
 }
 
-/// A later statement in a disallowed source must not close, version or hide
-/// a fact from an allowed source: reads look as if it never existed.
 async fn allowlist_hides_supersession(env: &Env) {
     let k = &env.k;
     let c = "allow_versions";
@@ -1443,7 +1855,6 @@ async fn allowlist_hides_supersession(env: &Env) {
     .await
     .unwrap();
     k.run_jobs(c, 10).await.unwrap();
-    // Unfiltered, Porto supersedes Lisbon.
     let all = facts_found(k, c, "Mira Sato lives", AsOf::now()).await;
     assert_eq!(all.len(), 2, "{all:?}");
     assert_eq!(all[0].1, FactStatus::Superseded);
@@ -1494,14 +1905,11 @@ async fn allowlist_hides_supersession(env: &Env) {
         (FactStatus::Active, None)
     );
 
-    // Allowing both sources gives the unfiltered history again.
     let both = facts_seen(k, c, &only(&["a", "b"]), "Mira Sato lives", AsOf::now()).await;
     assert_eq!(both, all);
     k.delete_corpus(c).await.unwrap();
 }
 
-/// An alias stated only in a disallowed source is not shown, nor usable to
-/// start a traversal.
 async fn allowlist_hides_aliases(env: &Env) {
     let k = &env.k;
     let c = "allow_alias";
@@ -1575,7 +1983,6 @@ async fn allowlist_hides_aliases(env: &Env) {
     k.delete_corpus(c).await.unwrap();
 }
 
-/// Holds the first extraction until the test has replaced its source.
 #[derive(Default)]
 struct Gated {
     started: tokio::sync::Notify,
@@ -1597,8 +2004,6 @@ impl FactExtractor for Gated {
     }
 }
 
-/// A source replaced while its old revision is being extracted keeps no
-/// facts from the old text, although the episode id is reused.
 async fn replace_during_extraction(env: Env) {
     let gate = Arc::new(Gated::default());
     let k = env.k.with_extractor(gate.clone());
@@ -1655,9 +2060,7 @@ async fn evidence_budget(env: &Env) {
     assert!(res.omitted > 0);
     assert!(!res.hits.is_empty());
     assert_eq!(allowance.used(), res.used_tokens);
-    // Default allowance is 2,000 tokens per answer.
     assert_eq!(EvidenceAllowance::default().limit(), 2000);
-    // Spent allowance carries over to a follow-up fetch.
     let id = res.hits[0].item.point_id();
     let mut spent = EvidenceAllowance::new(1);
     let f = k.fetch(c, &everyone(), &id, AsOf::now(), &mut spent).await;
@@ -1803,14 +2206,12 @@ async fn table_of_contents(env: &Env) {
     assert!(view.truncated);
     assert!(view.text.contains("more"), "{}", view.text);
     assert_eq!(view.coverage.sources, 40);
-    // Same input, same output.
     let again = k
         .index(c, &everyone(), &IndexRequest::default())
         .await
         .unwrap();
     assert_eq!(view.text, again.text);
     assert_eq!(view.generation, again.generation);
-    // Paging continues where the slot ran out.
     let next = k
         .index(
             c,
@@ -1824,7 +2225,6 @@ async fn table_of_contents(env: &Env) {
         .await
         .unwrap();
     assert!(next.tokens <= 1000);
-    // A smaller explicit budget is honoured.
     let tiny = k
         .index(
             c,
@@ -1837,7 +2237,6 @@ async fn table_of_contents(env: &Env) {
         .await
         .unwrap();
     assert!(tiny.tokens <= 120, "{}", tiny.tokens);
-    // Level 2 finds an entity by prefix with pointers to its facts.
     let entities = k
         .index(
             c,
@@ -1892,7 +2291,28 @@ async fn projection_rebuild(env: &Env) {
     k.delete_corpus(c).await.unwrap();
 }
 
-/// An extractor whose provider is always timing out.
+async fn repeated_projection_jobs(env: &Env) {
+    let k = &env.k;
+    let c = "repeated-projection";
+    env.clock.set(day(2024, 7, 1));
+    k.ingest(
+        c,
+        source("s", "team", "chats", "Notes"),
+        vec![turn("a", day(2024, 7, 1), "Mira Sato leads Project Heron.")],
+    )
+    .await
+    .unwrap();
+    assert!(k.rebuild_projection(c).await.unwrap() > 0);
+    let run = k.run_jobs(c, 10).await.unwrap();
+    assert_eq!((run.retried, run.failed), (0, 0), "{run:?}");
+    let jobs = k.ledger().jobs(c).await.unwrap();
+    assert!(
+        jobs.iter().all(|j| j.state == JobState::Succeeded),
+        "{jobs:?}"
+    );
+    k.delete_corpus(c).await.unwrap();
+}
+
 struct Flaky;
 
 #[async_trait]
@@ -1903,6 +2323,23 @@ impl FactExtractor for Flaky {
     async fn extract(&self, _: &Episode) -> Result<Vec<Claim>, ProviderError> {
         Err(ProviderError::Timeout)
     }
+}
+
+async fn due_corpora(k: &Knowledge) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    while let Some(c) = k
+        .ledger()
+        .next_due_corpus(
+            Lane::Interactive,
+            out.last().map_or("", String::as_str),
+            k.now(),
+        )
+        .await
+        .unwrap()
+    {
+        out.push(c);
+    }
+    out
 }
 
 async fn job_retries(env: Env) {
@@ -1918,20 +2355,37 @@ async fn job_retries(env: Env) {
     .unwrap();
     let queued = k.job_counts(c, "team").await.unwrap();
     assert!(queued.pending >= 2, "extract and project: {queued:?}");
-    // Another partition of the same corpus sees none of them.
+    assert!(k.has_pending_jobs(c, "team").await.unwrap());
+    assert!(!k.has_pending_jobs(c, "private").await.unwrap());
     assert_eq!(
         k.job_counts(c, "private").await.unwrap().outstanding(),
         0,
         "job counts are scoped to the partition"
     );
-    let due = k.ledger().due_corpora(k.now(), 100).await.unwrap();
-    assert!(due.iter().any(|d| d == c), "{due:?}");
+    assert!(due_corpora(&k).await.contains(&c.to_string()));
+    let before = k.ledger().job_queue(k.now()).await.unwrap().total();
+    assert!(before.counts.pending >= queued.pending, "{before:?}");
+    assert!(
+        before.oldest_due.is_some_and(|t| t <= k.now()),
+        "{before:?}"
+    );
     let first = k.run_jobs(c, 10).await.unwrap();
     assert_eq!(first.retried, 1, "{first:?}");
+    let after = k.ledger().job_queue(k.now()).await.unwrap().total();
+    assert_eq!(
+        after.counts.pending,
+        before.counts.pending - queued.pending,
+        "{after:?}"
+    );
+    assert_eq!(
+        after.counts.retry_scheduled,
+        before.counts.retry_scheduled + 1
+    );
+    assert_eq!(after.counts.succeeded, 0, "finished jobs are not counted");
     let waiting = k.job_counts(c, "team").await.unwrap();
     assert_eq!((waiting.retry_scheduled, waiting.outstanding()), (1, 1));
+    assert!(!k.has_pending_jobs(c, "team").await.unwrap());
     assert!(waiting.succeeded >= 1, "projection finished: {waiting:?}");
-    // Unfinished counts skip finished jobs but agree on everything else.
     let unfinished = k.unfinished_job_counts(c, "team").await.unwrap();
     assert_eq!(
         unfinished,
@@ -1940,21 +2394,15 @@ async fn job_retries(env: Env) {
             ..waiting
         }
     );
-    // Nothing is due until the back-off passes.
-    assert!(
-        !k.ledger()
-            .due_corpora(k.now(), 100)
-            .await
-            .unwrap()
-            .contains(&c.to_string())
-    );
+    assert!(!due_corpora(&k).await.contains(&c.to_string()));
     assert_eq!(k.run_jobs(c, 10).await.unwrap().retried, 0);
     env.clock.advance(chrono::Duration::minutes(5));
-    // A background worker finds the corpus without being told about it.
-    assert_eq!(k.run_due_jobs(100, 10).await.unwrap().retried, 1);
+    assert_eq!(k.run_due_jobs(1000).await.unwrap().retried, 1);
     env.clock.advance(chrono::Duration::minutes(5));
     let last = k.run_jobs(c, 10).await.unwrap();
     assert_eq!(last.failed, 1, "{last:?}");
+    let left = k.ledger().job_queue(k.now()).await.unwrap().total();
+    assert_eq!(left.counts.failed, before.counts.failed + 1, "{left:?}");
     let done = k.job_counts(c, "team").await.unwrap();
     assert_eq!((done.failed, done.outstanding()), (1, 0), "{done:?}");
     let jobs = k.ledger().jobs(c).await.unwrap();
@@ -1970,7 +2418,6 @@ async fn job_retries(env: Env) {
             .unwrap_or("")
             .contains("timed out")
     );
-    // The episode is still searchable as raw text.
     let res = k
         .search(
             &search_req(c, everyone(), "Heron", AsOf::now()),
@@ -1980,6 +2427,19 @@ async fn job_retries(env: Env) {
         .unwrap();
     assert!(!res.hits.is_empty());
     assert!(res.hits.iter().all(|h| matches!(h.item, ItemRef::Chunk(_))));
+
+    env.clock.advance(chrono::Duration::days(8));
+    assert!(k.run_due_jobs(1000).await.unwrap().pruned >= 1);
+    let left = k.ledger().jobs(c).await.unwrap();
+    assert!(
+        left.iter().all(|j| j.state == JobState::Failed) && left.len() == 1,
+        "{left:?}"
+    );
+    let kept = k.job_counts(c, "team").await.unwrap();
+    assert_eq!((kept.succeeded, kept.failed), (0, 1), "{kept:?}");
+    env.clock.advance(chrono::Duration::days(23));
+    assert_eq!(k.run_due_jobs(1000).await.unwrap().pruned, 1);
+    assert!(k.ledger().jobs(c).await.unwrap().is_empty());
     k.delete_corpus(c).await.unwrap();
 }
 
@@ -2041,8 +2501,6 @@ async fn in_memory_profile_with_visible_first_bm25() {
     .await;
 }
 
-/// Many later turns mention the query; the one visible turn must still be
-/// found although it ranks below all of them before time filtering.
 #[tokio::test]
 async fn visible_first_search_keeps_early_items_that_later_ones_would_crowd_out() {
     let ingest = |k: Knowledge| async move {
@@ -2091,8 +2549,6 @@ async fn visible_first_search_keeps_early_items_that_later_ones_would_crowd_out(
     assert_eq!(first, ["e"]);
 }
 
-/// Visible-first BM25 indexes a chunk as a hit shows it, so a question that
-/// names the speaker matches turns that never repeat their own name.
 #[tokio::test]
 async fn visible_first_bm25_matches_the_speaker() {
     let speaking = |speaker: &str, id: &str, text: &str| EpisodeInput {
@@ -2162,10 +2618,8 @@ async fn a_reranker_reorders_the_fused_head_only() {
     assert_eq!(ids[0], "c", "{plain:?} -> {ids:?}");
     assert_ne!(plain[0], "c", "{plain:?}");
     assert!(method.contains("rerank=mock:prefers"), "{method}");
-    // Equal scores keep their fused order.
     let rest: Vec<String> = plain.iter().filter(|i| *i != "c").cloned().collect();
     assert_eq!(ids[1..], rest[..]);
-    // A head of one leaves the fused order alone.
     let head_one = env
         .k
         .sharing_storage(env.clock.clone())
@@ -2173,7 +2627,6 @@ async fn a_reranker_reorders_the_fused_head_only() {
     assert_eq!(chunk_order(&head_one).await.0, plain);
 }
 
-/// Scores 1 for passages containing a word and 0 otherwise.
 struct Prefers(&'static str, keep_providers::ProviderDescriptor);
 
 impl Prefers {
@@ -2251,8 +2704,6 @@ async fn ledger_only_search_degrades_without_vectors() {
     assert_eq!(res.degraded, vec!["vector_disabled".to_string()]);
 }
 
-// ----- Postgres profiles ---------------------------------------------------
-
 struct PgSchema {
     admin: String,
     schema: String,
@@ -2260,7 +2711,6 @@ struct PgSchema {
 
 impl PgSchema {
     async fn create(admin: &str) -> (Self, String) {
-        // Parallel tests share a process id and can read the same clock tick.
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let schema = format!(
             "keep_knowledge_test_{}_{}_{}",
@@ -2311,7 +2761,6 @@ fn with_collection(k: Knowledge, collection: &str) -> Knowledge {
     })
 }
 
-/// Run `body` and always clean up afterwards, even if it panics.
 async fn guarded<F>(body: F, cleanup: impl std::future::Future<Output = ()>)
 where
     F: std::future::Future<Output = ()> + Send + 'static,
@@ -2345,9 +2794,6 @@ async fn postgres_vector_profile() {
     .await;
 }
 
-/// The readiness probe answers while a ledger operation holds the shared
-/// connection, as forgetting a source with many episodes does for minutes,
-/// and the migrations index the episode cascades that made it slow.
 #[tokio::test]
 async fn postgres_probe_answers_while_the_ledger_is_busy() {
     use keep_knowledge::ledger::Ledger;
@@ -2366,7 +2812,8 @@ async fn postgres_probe_answers_while_the_ledger_is_busy() {
             let indexes: Vec<String> = other
                 .query(
                     "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()
-                       AND indexname IN ('knowledge_chunks_episode', 'knowledge_evidence_episode')
+                       AND indexname IN ('knowledge_chunks_episode', 'knowledge_evidence_episode',
+                         'knowledge_jobs_lane', 'knowledge_jobs_finished')
                      ORDER BY indexname",
                     &[],
                 )
@@ -2377,7 +2824,12 @@ async fn postgres_probe_answers_while_the_ledger_is_busy() {
                 .collect();
             assert_eq!(
                 indexes,
-                ["knowledge_chunks_episode", "knowledge_evidence_episode"]
+                [
+                    "knowledge_chunks_episode",
+                    "knowledge_evidence_episode",
+                    "knowledge_jobs_finished",
+                    "knowledge_jobs_lane"
+                ]
             );
 
             other
@@ -2402,7 +2854,6 @@ async fn postgres_probe_answers_while_the_ledger_is_busy() {
     .await;
 }
 
-/// `KEEP_TEST_QDRANT_CA`'s PEM, for a Qdrant behind TLS with a private CA.
 fn test_qdrant_ca() -> Option<Vec<u8>> {
     std::env::var_os("KEEP_TEST_QDRANT_CA").map(|p| std::fs::read(p).unwrap())
 }
@@ -2483,7 +2934,6 @@ async fn postgres_ledger_reconnects_after_the_server_closes_its_connection() {
                 .unwrap()
                 .get::<_, i64>(0);
             assert_eq!(killed, 1);
-            // The first use after the kill may see the dying connection.
             let mut last = ledger.point_ids("c").await;
             for _ in 0..20 {
                 if last.is_ok() {
@@ -2499,8 +2949,6 @@ async fn postgres_ledger_reconnects_after_the_server_closes_its_connection() {
     .await;
 }
 
-/// Everything an ingest leaves behind that a benchmark reads: jobs, chunks,
-/// facts, and the top vector hits for a few queries.
 async fn ingest_snapshot(
     ledger: Arc<dyn keep_knowledge::ledger::Ledger>,
 ) -> (
@@ -2566,9 +3014,6 @@ async fn ingest_snapshot(
     (jobs, chunks, facts, hits)
 }
 
-/// The Postgres ledger writes rows, jobs and completions in batches; the
-/// in-memory ledger keeps the one-at-a-time defaults. Both must leave the
-/// same chunks, facts, job queue and vector hits.
 #[tokio::test]
 async fn batched_postgres_writes_match_one_at_a_time_writes() {
     use keep_knowledge::pg_ledger::PgLedger;
@@ -2601,4 +3046,47 @@ async fn batched_postgres_writes_match_one_at_a_time_writes() {
         schema.drop(),
     )
     .await;
+}
+
+fn sqlite_file(dir: &tempfile::TempDir) -> keep_sqlite::Db {
+    keep_sqlite::Db::open(
+        &dir.path().join("keep.db"),
+        keep_knowledge::sqlite_ledger::SQLITE_MIGRATIONS,
+    )
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sqlite_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || async { profile::sqlite(sqlite_file(&dir)).await.unwrap() };
+    suite("sqlite", &Env::new(open().await)).await;
+    suite("sqlite bm25", &Env::new(visible_first(open().await))).await;
+    job_retries(Env::new(open().await)).await;
+    replace_during_extraction(Env::new(open().await)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sqlite_writes_match_the_in_memory_ledger() {
+    use keep_knowledge::ledger::Ledger;
+    let dir = tempfile::tempdir().unwrap();
+    let expected = ingest_snapshot(Arc::new(keep_knowledge::MemoryLedger::new())).await;
+    let lite = Arc::new(
+        keep_knowledge::SqliteLedger::new(sqlite_file(&dir))
+            .await
+            .unwrap(),
+    );
+    let got = ingest_snapshot(lite.clone()).await;
+    assert_eq!(got.0, expected.0, "jobs");
+    assert_eq!(got.1, expected.1, "chunks");
+    assert_eq!(got.2, expected.2, "facts");
+    assert_eq!(got.3, expected.3, "vector hits");
+
+    let mut ids = lite.point_ids("equiv").await.unwrap();
+    ids.push("missing".into());
+    let mut one_by_one = Vec::new();
+    for id in &ids {
+        one_by_one.push(lite.projection("equiv", id).await.unwrap());
+    }
+    assert_eq!(lite.projections("equiv", &ids).await.unwrap(), one_by_one);
 }

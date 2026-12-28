@@ -31,7 +31,6 @@ fn hash_ignores_formatting_but_tracks_every_setting() {
     let text = fixture_manifest(LME);
     let base = write_manifest(dir.path(), &text).hash;
 
-    // Comments, blank lines and explicit defaults do not change the hash.
     let noisy = format!("# a new comment\n\n{text}\n\n[dispatch]\nallow_model_calls = false\n");
     assert_eq!(write_manifest(dir.path(), &noisy).hash, base);
 
@@ -83,8 +82,6 @@ fn structural_rules_are_enforced() {
             .any(|e| e.contains("bm25"))
     );
 
-    // A confirmation run needs a frozen candidate, real providers, an exact
-    // tokenizer and a fit mask; mocks are not acceptable there.
     let conf = set(&text, "phase", "\"confirmation\"");
     let e = errors(&write_manifest(dir.path(), &conf));
     for needle in ["confirmation", "fit_mask", "mock", "equal context"] {
@@ -94,7 +91,6 @@ fn structural_rules_are_enforced() {
         );
     }
 
-    // An equal-context baseline (standing 1024 + evidence 256) clears it.
     let equal = format!(
         "{conf}\n[[arms]]\nname = \"bm25-equal\"\nkind = \"bm25\"\nbudget_tokens = 1280\ntop_k = 40\n"
     );
@@ -114,7 +110,6 @@ fn an_unsealed_holdout_is_invalid_and_cannot_run() {
     let lm = write_manifest(dir.path(), &text);
     assert!(errors(&lm).iter().any(|e| e.starts_with("holdout")));
     assert!(prepare::prepare(&lm, false).is_err());
-    // Sealing reproduces the committed value of the fixture.
     let (commitment, held, total) = prepare::seal(&lm).unwrap();
     assert_eq!(
         Some(commitment),
@@ -175,8 +170,6 @@ fn development_runs_never_see_holdout_histories() {
             .all(|q| !held.contains(&q.history_id))
     );
 
-    // Membership depends only on salt and id, so adding data never moves an
-    // existing history between splits.
     for id in &held {
         assert!(holdout::in_holdout(&h.salt, h.fraction, id));
     }
@@ -211,7 +204,6 @@ fn subset_narrows_questions_after_the_split() {
     assert_eq!(ids, picked);
     assert_eq!(p.dataset.histories.len(), 2);
 
-    // An edited subset file no longer matches its pin.
     std::fs::write(dir.path().join("subset.txt"), format!("{}\n", picked[0])).unwrap();
     assert!(prepare::prepare(&write_manifest(dir.path(), &text), false).is_err());
 }
@@ -405,6 +397,5 @@ fn concurrency_override_comes_from_the_environment_and_must_be_positive() {
         let e = m.dispatch_concurrency_with(env(bad)).unwrap_err();
         assert!(e.to_string().contains(CONCURRENCY_ENV), "{bad}: {e}");
     }
-    // The override is not part of the manifest, so the hash cannot move.
     assert_eq!(m.hash(), lm.hash);
 }

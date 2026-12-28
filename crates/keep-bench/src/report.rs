@@ -1,10 +1,3 @@
-//! Run summaries in JSON and Markdown.
-//!
-//! Accuracy is reported two ways so failures cannot hide: over every
-//! scheduled question (failures, malformed verdicts and unavailable
-//! questions count as incorrect) and over the questions the arm could serve.
-//! The full-context row is always present; when it cannot run, it says so.
-
 use std::collections::BTreeMap;
 
 use keep_core::ContentHash;
@@ -38,20 +31,16 @@ pub struct ArmSummary {
     pub arm: String,
     pub kind: String,
     pub diagnostic: bool,
-    /// `ok`, `unavailable`, `partially-unavailable`, `not-run`, `estimated`.
     pub status: String,
     pub status_reason: Option<String>,
     pub records: usize,
     pub counts: BTreeMap<String, usize>,
     pub judge_malformed: usize,
     pub judge_failed: usize,
-    /// Over all scheduled (non-excluded) records.
     pub accuracy_scheduled: Rate,
-    /// Over records the arm could serve (not unavailable / not run).
     pub accuracy_available: Rate,
     #[serde(default)]
     pub accuracy_non_adversarial: Rate,
-    /// Answered share of records the arm could serve.
     pub completion: Option<f64>,
     pub exact_match: Option<f64>,
     pub f1: Option<f64>,
@@ -67,28 +56,18 @@ pub struct ArmSummary {
     pub cost_usd: f64,
     pub answer_latency_ms_p50: Option<u64>,
     pub answer_latency_ms_p95: Option<u64>,
-    /// Keep arms only: per-record token totals of the standing and evidence
-    /// allowances, and the mean of every named block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<TokenAccounting>,
-    /// Harness-billed AI credits (Copilot CLI runs), answer plus judge.
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub ai_credits: f64,
-    /// Input tokens the harness added to answer calls on top of Keep's own
-    /// prompt. Counted separately so Keep's context is never inflated by it.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub answer_overhead_tokens: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub judge_overhead_tokens: u64,
-    /// Answer or judge calls refused because the run's credit or budget cap
-    /// was reached.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub budget_refused: usize,
-    /// Verdicts reused from an identical answer judged before (judge
-    /// consistency only).
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub judge_cached: usize,
-    /// Judge calls beyond the first, cast by majority voting.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub judge_extra_votes: usize,
 }
@@ -180,12 +159,10 @@ pub struct Summary {
     pub non_canonical: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credit_usage: Option<keep_providers::CreditUsage>,
-    /// Spend charged to the run's budget ledger, failed calls included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ledger_cost_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aborted: Option<String>,
-    /// Scores in the layout of the upstream harness, for parity protocols.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<ProtocolSummary>,
 }
@@ -269,7 +246,6 @@ pub fn summarize_arm(arm: &str, records: &[&QuestionRecord]) -> ArmSummary {
     } else {
         ("ok".into(), None)
     };
-    // An arm that served nothing has no accuracy, not 0%.
     let served_nothing = matches!(s.status.as_str(), "not-run" | "unavailable");
     if estimated == 0 && !served_nothing {
         s.accuracy_scheduled = Rate::new(
@@ -302,7 +278,6 @@ pub fn summarize_arm(arm: &str, records: &[&QuestionRecord]) -> ArmSummary {
             .collect();
     }
     let m: Vec<_> = records.iter().filter_map(|r| r.metrics.as_ref()).collect();
-    // Contexts-only records carry evidence recall but no answer.
     let answered: Vec<_> = records
         .iter()
         .filter(|r| r.answer.is_some())
@@ -534,8 +509,6 @@ fn num(x: Option<f64>) -> String {
     x.map(|v| format!("{v:.0}")).unwrap_or_else(|| "—".into())
 }
 
-/// Per-arm harness accounting: Keep's own prompt tokens beside the hidden
-/// tokens the harness added, and the credits each arm cost.
 fn harness_table(s: &Summary) -> String {
     let mut out = String::from(
         "\n## Harness accounting\n\n\

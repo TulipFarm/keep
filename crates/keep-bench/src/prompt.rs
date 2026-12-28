@@ -1,31 +1,13 @@
-//! Versioned answer and judge prompts.
-//!
-//! Prompt text is part of the experiment. The version strings are pinned in
-//! the manifest and validated, so a prompt edit forces a new manifest hash.
-
 use keep_providers::Message;
 
 use crate::dataset::Query;
 
 pub const ANSWER_PROMPT_VERSION: &str = "answer-v1";
-/// The fact arms' prompt: reason about dates, current values, totals and
-/// preferences before answering. Arms opt in with `answer_prompt`.
 pub const ANSWER_PROMPT_V3: &str = "answer-v3";
-/// answer-v3 plus subject grounding, calibrated abstention, precise
-/// answers and focused lists. Fact arms and their control baselines opt in
-/// with `answer_prompt`.
 pub const ANSWER_PROMPT_V4: &str = "answer-v4";
 pub const ANSWER_PROMPT_V5: &str = "answer-v5";
-/// answer-v4's rules, but the model writes short working notes (question,
-/// evidence, person check, working) before a final `Answer:` line, and
-/// hypothetical questions ask for an inference. Only the final line is
-/// scored; see [`final_answer`].
 pub const ANSWER_PROMPT_V6: &str = "answer-v6";
-/// answer-v6 plus world-knowledge bridging (a city to its country, a game
-/// to its console), answers at the granularity asked, reasoned inferences,
-/// and the memory's most specific wording, image captions included.
 pub const ANSWER_PROMPT_V7: &str = "answer-v7";
-/// Every answer prompt this build implements.
 pub const ANSWER_PROMPT_VERSIONS: &[&str] = &[
     ANSWER_PROMPT_VERSION,
     ANSWER_PROMPT_V3,
@@ -212,10 +194,6 @@ a list, give every matching item and leave out loosely related ones. Keep it to 
 phrase or sentence, or two or three sentences for a recommendation or advice, in plain text \
 without markdown.";
 
-/// The scored part of a reply to `version`'s prompt. answer-v6 and v7 replies end
-/// with an `Answer:` line after working notes; the text from the last such
-/// line on is the answer. A reply without one is scored whole. Every other
-/// version's reply is the answer as it stands.
 pub fn final_answer(version: &str, reply: &str) -> String {
     if !has_working_notes(version) {
         return reply.to_owned();
@@ -236,7 +214,6 @@ pub fn final_answer(version: &str, reply: &str) -> String {
         Some(i) => &reply[i..],
         None => reply,
     };
-    // Markdown emphasis is formatting, not part of the answer.
     answer
         .replace("**", "")
         .replace('*', "")
@@ -246,19 +223,14 @@ pub fn final_answer(version: &str, reply: &str) -> String {
         .to_owned()
 }
 
-/// Whether replies to `version` carry working notes before an `Answer:` line.
 pub fn has_working_notes(version: &str) -> bool {
     matches!(version, ANSWER_PROMPT_V6 | ANSWER_PROMPT_V7)
 }
 
-/// Messages for one answer call. `history` is the rendered context bundle.
 pub fn answer_messages(history: &str, query: &Query) -> Vec<Message> {
     answer_messages_for(ANSWER_PROMPT_VERSION, history, query)
 }
 
-/// Messages for one answer call with the named prompt version; versions
-/// differ only in their system message. Unknown versions are rejected by
-/// manifest validation, and fall back to the default here.
 pub fn answer_messages_for(version: &str, history: &str, query: &Query) -> Vec<Message> {
     let system = match version {
         ANSWER_PROMPT_V3 => ANSWER_SYSTEM_V3,
@@ -306,8 +278,6 @@ pub fn judge_messages(
     ]
 }
 
-/// Parse a judge reply. Anything other than a clear first-word verdict is
-/// malformed and recorded as such, never coerced.
 pub fn parse_verdict(reply: &str) -> Option<bool> {
     let first = reply
         .trim()
@@ -321,8 +291,6 @@ pub fn parse_verdict(reply: &str) -> Option<bool> {
     }
 }
 
-/// Pull the text after `label` up to the end of that line from a rendered
-/// prompt. Used by the offline mocks, which see only what a model would see.
 pub fn field<'a>(text: &'a str, label: &str) -> Option<&'a str> {
     text.lines()
         .rev()
@@ -364,7 +332,6 @@ mod tests {
         assert_eq!(v4[1], v1[1]);
         assert_ne!(v4[0], v3[0]);
         assert!(v4[0].content.contains("about someone else"));
-        // Later prompts are pinned too, so an edit forces a new version.
         for (version, pinned) in [
             (
                 ANSWER_PROMPT_V4,
@@ -400,7 +367,6 @@ mod tests {
             final_answer(ANSWER_PROMPT_V6, "notes\n**Answer:** I don't know.\n"),
             "I don't know."
         );
-        // A list may run over several lines after the marker.
         assert_eq!(
             final_answer(ANSWER_PROMPT_V6, "notes\nANSWER:\n- tea\n- coffee"),
             "- tea\n- coffee"
@@ -409,12 +375,10 @@ mod tests {
             final_answer(ANSWER_PROMPT_V6, "n\nAnswer: *Dune* and **Emma**."),
             "Dune and Emma."
         );
-        // A line may start with multi-byte text.
         assert_eq!(
             final_answer(ANSWER_PROMPT_V6, "Joanna’s hike\nAnswer: Whispering Falls"),
             "Whispering Falls"
         );
-        // No marker: the whole reply is scored, as before.
         assert_eq!(final_answer(ANSWER_PROMPT_V6, " Lisbon \n"), "Lisbon");
     }
 

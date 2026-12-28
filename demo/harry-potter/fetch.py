@@ -37,7 +37,7 @@ class Page(HTMLParser):
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.stack = []  # (tag, kind) where kind is skip/aside/label/value/p or None
+        self.stack = []
         self.infobox = []
         self.paragraphs = []
         self.buf = []

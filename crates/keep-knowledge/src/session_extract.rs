@@ -1,21 +1,3 @@
-//! Model-driven fact extraction over whole sessions.
-//!
-//! [`crate::extract`] works one episode at a time with a closed predicate
-//! list and exact-quote validation. This module reads a whole session
-//! (every turn, numbered, with the session date) in one model call and
-//! returns open-vocabulary facts: a subject, a snake_case attribute, a
-//! value, when it became true, the turns that state it and a confidence.
-//!
-//! Dates are resolved deterministically: the model copies the time phrase
-//! it saw ("last Tuesday", "two weeks ago") and [`resolve_when`] turns it
-//! into a calendar date from the session date. The model's own absolute
-//! date is used only when the phrase cannot be parsed, and the session date
-//! when neither is given.
-//!
-//! Replies are cached on disk by [`cache_key`]: the model, the prompt
-//! version and the hash of the exact session text sent, so rerunning a
-//! benchmark never pays twice for the same call.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -28,16 +10,10 @@ use crate::engine::ExternalClaim;
 use crate::extract::Claim;
 use crate::model::{Episode, Time, TimeBasis};
 
-/// Bumped whenever the prompt or the rendering of a session changes, so
-/// cached replies from an older prompt are never reused.
 pub const SESSION_PROMPT_VERSION: &str = "session-facts-v2";
 
-/// Turns longer than this many characters are cut when sent for extraction.
 pub const MAX_TURN_CHARS: usize = 4_000;
-/// Assistant turns are cut harder: facts are about the people, and the
-/// assistant's long answers cost tokens without adding many.
 pub const MAX_ASSISTANT_CHARS: usize = 600;
-/// Facts kept from one session, in reply order.
 pub const MAX_FACTS: usize = 40;
 
 pub const SESSION_PROMPT: &str = r#"You read one dated conversation session and list the facts it states about the people in it, so that a memory system can later answer questions such as "what is my current X?", "how many X have I done?", "when did I do X?" and "how long ago was X?".
@@ -60,17 +36,14 @@ Rules:
 - Prefer several small facts over one long one. At most 40 facts.
 - If the session states nothing about the people, reply {"facts": []}."#;
 
-/// One turn as sent to the extractor.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionTurn {
-    /// Episode id, used as evidence.
     pub id: String,
     pub speaker: String,
     pub assistant: bool,
     pub text: String,
 }
 
-/// A session to extract from.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionInput {
     pub id: String,
@@ -81,16 +54,11 @@ pub struct SessionInput {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FactKind {
-    /// One current value per (subject, attribute); a newer one replaces it.
     State,
-    /// One occurrence among many; values accumulate.
     Event,
-    /// A lasting taste, habit, opinion, interest, goal or constraint; values
-    /// accumulate and the profile in Memory shows them.
     Preference,
 }
 
-/// A fact as extracted, with its date resolved and turns mapped to ids.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionFact {
     pub subject: String,
@@ -99,16 +67,12 @@ pub struct SessionFact {
     pub kind: FactKind,
     pub valid_from: Option<Time>,
     pub basis: TimeBasis,
-    /// The time phrase the model copied, if any.
     pub when: Option<String>,
-    /// Episode ids of the turns that state it; never empty.
     pub turns: Vec<String>,
     pub confidence: f32,
     pub statement: String,
 }
 
-/// Normalise an attribute name to snake_case ASCII-lowercase words, so
-/// "Job Title" and "job_title" key the same property.
 pub fn normalize_attribute(s: &str) -> String {
     let mut out = String::new();
     for w in s
@@ -116,6 +80,11 @@ pub fn normalize_attribute(s: &str) -> String {
         .filter(|w| !w.is_empty())
     {
         let w = w.to_lowercase();
+        let w = if w == "favourite" {
+            "favorite".to_string()
+        } else {
+            w
+        };
         if out.is_empty() && matches!(w.as_str(), "current" | "user" | "my" | "the") {
             continue;
         }
@@ -124,7 +93,14 @@ pub fn normalize_attribute(s: &str) -> String {
         }
         out.push_str(&w);
     }
-    out
+    match out.as_str() {
+        "city" | "residence" | "location" | "hometown" | "lives_in" | "living_in" => {
+            "home_city".into()
+        }
+        "employer" | "company" | "workplace" | "organization" | "working_at" => "works_at".into(),
+        "position" | "occupation" | "profession" | "title" | "role" => "job_title".into(),
+        _ => out,
+    }
 }
 
 fn date_time(d: NaiveDate) -> Option<Time> {
@@ -203,7 +179,6 @@ pub(crate) fn year_of(w: &str) -> Option<i32> {
     w.parse::<i32>().ok().filter(|y| (1900..=2200).contains(y))
 }
 
-/// The most recent `weekday` strictly before `anchor`.
 pub(crate) fn previous(anchor: NaiveDate, weekday: Weekday) -> NaiveDate {
     let mut d = anchor - Duration::days(1);
     while d.weekday() != weekday {
@@ -212,8 +187,6 @@ pub(crate) fn previous(anchor: NaiveDate, weekday: Weekday) -> NaiveDate {
     d
 }
 
-/// A month and optional day mentioned without a year: the latest such date
-/// not after `anchor` (people mostly talk about the past).
 fn month_day(
     anchor: NaiveDate,
     month: u32,
@@ -234,16 +207,6 @@ fn month_day(
     }
 }
 
-/// Resolve a time phrase against the session date. Returns `None` for
-/// anything it does not understand; it never guesses a date from a
-/// phrase it cannot parse.
-///
-/// Understood: ISO dates (`2023-05-02`, `2023-05`), `today`, `yesterday`,
-/// `the day before yesterday`, `N days/weeks/months/years ago` (digits or
-/// words, `a couple of`, `a few`), `last week/month/year/weekend`,
-/// `last <weekday>`, `on <weekday>` (the most recent one), `this morning`,
-/// `<month> <day>[, <year>]`, `<day> <month> [<year>]`, `[in] <month>
-/// [<year>]`, and `in <year>`.
 pub fn resolve_when(phrase: &str, anchor: NaiveDate) -> Option<NaiveDate> {
     let lower = phrase.trim().to_lowercase();
     if let Ok(d) = NaiveDate::parse_from_str(&lower, "%Y-%m-%d") {
@@ -288,7 +251,6 @@ pub fn resolve_when(phrase: &str, anchor: NaiveDate) -> Option<NaiveDate> {
         }
         _ => {}
     }
-    // N units ago.
     if let Some(at) = w.iter().position(|x| *x == "ago") {
         let unit = *w.get(at.checked_sub(1)?)?;
         let n = match at {
@@ -304,7 +266,6 @@ pub fn resolve_when(phrase: &str, anchor: NaiveDate) -> Option<NaiveDate> {
             _ => None,
         };
     }
-    // Month names, with or without a day and year.
     let month_at = w.iter().position(|x| month_of(x).is_some());
     if let Some(i) = month_at {
         let month = month_of(w[i])?;
@@ -323,7 +284,6 @@ pub fn resolve_when(phrase: &str, anchor: NaiveDate) -> Option<NaiveDate> {
     None
 }
 
-/// The exact user message sent for `session`; its hash keys the cache.
 pub fn render_session(session: &SessionInput) -> String {
     let date = session.date.map_or_else(
         || "unknown".to_string(),
@@ -344,12 +304,10 @@ pub fn render_session(session: &SessionInput) -> String {
     out
 }
 
-/// Hash of the session text as sent.
 pub fn session_hash(session: &SessionInput) -> String {
     hex::encode(Sha256::digest(render_session(session).as_bytes()))
 }
 
-/// Cache key: (model, prompt version, session content hash).
 pub fn cache_key(model: &str, prompt_version: &str, content_hash: &str) -> String {
     let mut h = Sha256::new();
     for part in [model, prompt_version, content_hash] {
@@ -359,7 +317,6 @@ pub fn cache_key(model: &str, prompt_version: &str, content_hash: &str) -> Strin
     hex::encode(h.finalize())
 }
 
-/// One cached model reply, stored raw so parsing fixes never need a call.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CachedReply {
     pub model: String,
@@ -371,7 +328,6 @@ pub struct CachedReply {
     pub ai_credits: Option<f64>,
 }
 
-/// A directory of cached replies, one JSON file per key.
 #[derive(Clone, Debug)]
 pub struct ExtractionCache {
     dir: PathBuf,
@@ -395,7 +351,6 @@ impl ExtractionCache {
         serde_json::from_slice(&body).ok()
     }
 
-    /// Write atomically: a crash never leaves a half-written reply.
     pub fn put(&self, key: &str, reply: &CachedReply) -> std::io::Result<()> {
         static NEXT_WRITE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = self.path(key);
@@ -408,19 +363,15 @@ impl ExtractionCache {
     }
 }
 
-/// What one session produced.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionExtraction {
     pub facts: Vec<SessionFact>,
     pub cached: bool,
     pub usage: Usage,
-    /// AI credits the provider reported for a fresh call.
     pub ai_credits: Option<f64>,
-    /// Facts dropped because they cited no known turn or were empty.
     pub dropped: usize,
 }
 
-/// The chat request for `session`.
 pub fn session_request(session: &SessionInput, max_output_tokens: u32) -> ChatRequest {
     let user = render_session(session);
     let estimated = (SESSION_PROMPT.len() + user.len()).div_ceil(4) as u64;
@@ -433,8 +384,6 @@ pub fn session_request(session: &SessionInput, max_output_tokens: u32) -> ChatRe
     }
 }
 
-/// Parse a reply into facts. Facts that cite no turn of the session, or
-/// have an empty subject, attribute or value, are dropped and counted.
 pub fn parse_reply(
     session: &SessionInput,
     reply: &str,
@@ -556,9 +505,6 @@ pub fn parse_reply(
     Ok((facts, dropped))
 }
 
-/// The claims one session's facts become. Events carry their date in the
-/// object, so the same kind of event on two dates stays two facts while a
-/// restatement of one event only adds evidence.
 pub fn claims_for(facts: &[SessionFact]) -> Vec<ExternalClaim> {
     facts
         .iter()
@@ -586,28 +532,73 @@ pub fn claims_for(facts: &[SessionFact]) -> Vec<ExternalClaim> {
         .collect()
 }
 
-/// Turns of one window sent per model call when reading a single episode.
 pub const EPISODE_TURNS_PER_CALL: usize = 8;
+pub const PRIOR_CONTEXT_EPISODES: usize = 4;
+pub const PRIOR_CONTEXT_CHARS: usize = 1_000;
 
-/// One episode as sessions the extractor can read whole: its text cut at
-/// whitespace into turns of at most [`MAX_TURN_CHARS`] (so nothing is
-/// truncated), at most [`EPISODE_TURNS_PER_CALL`] turns per session. Every
-/// turn carries the episode's id, so facts cite the episode.
 pub fn episode_sessions(ep: &Episode) -> Vec<SessionInput> {
-    let turns = text_turns(&ep.id, &ep.speaker, &ep.text);
-    turns
-        .chunks(EPISODE_TURNS_PER_CALL)
-        .enumerate()
-        .map(|(i, t)| SessionInput {
-            id: format!("{}#w{}", ep.id, i + 1),
-            date: ep.occurred_at,
-            turns: t.to_vec(),
-        })
-        .collect()
+    episode_sessions_with_context(ep, &[])
 }
 
-/// `text` as turns of at most [`MAX_TURN_CHARS`], cut at whitespace, all
-/// with the id `id`. An empty speaker reads as `document`.
+pub fn episode_sessions_with_context(ep: &Episode, prior: &[Episode]) -> Vec<SessionInput> {
+    let target_turns = text_turns(&ep.id, &ep.speaker, &ep.text);
+    if prior.is_empty() {
+        return target_turns
+            .chunks(EPISODE_TURNS_PER_CALL)
+            .enumerate()
+            .map(|(i, t)| SessionInput {
+                id: format!("{}#w{}", ep.id, i + 1),
+                date: ep.occurred_at,
+                turns: t.to_vec(),
+            })
+            .collect();
+    }
+    let start = prior.len().saturating_sub(PRIOR_CONTEXT_EPISODES);
+    let context_turns: Vec<SessionTurn> = prior[start..]
+        .iter()
+        .map(|p| {
+            let speaker = if p.speaker.trim().is_empty() {
+                "document"
+            } else {
+                p.speaker.as_str()
+            };
+            let snippet = split_text(&p.text, PRIOR_CONTEXT_CHARS)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            SessionTurn {
+                id: p.id.clone(),
+                speaker: speaker.to_owned(),
+                assistant: false,
+                text: snippet,
+            }
+        })
+        .collect();
+    let mut sessions = Vec::new();
+    let first_cap = EPISODE_TURNS_PER_CALL
+        .saturating_sub(context_turns.len())
+        .max(1);
+    let first_take = target_turns.len().min(first_cap);
+    let mut first_window = context_turns;
+    first_window.extend_from_slice(&target_turns[..first_take]);
+    sessions.push(SessionInput {
+        id: format!("{}#w1", ep.id),
+        date: ep.occurred_at,
+        turns: first_window,
+    });
+    for (i, chunk) in target_turns[first_take..]
+        .chunks(EPISODE_TURNS_PER_CALL)
+        .enumerate()
+    {
+        sessions.push(SessionInput {
+            id: format!("{}#w{}", ep.id, i + 2),
+            date: ep.occurred_at,
+            turns: chunk.to_vec(),
+        });
+    }
+    sessions
+}
+
 pub fn text_turns(id: &str, speaker: &str, text: &str) -> Vec<SessionTurn> {
     let speaker = if speaker.trim().is_empty() {
         "document"
@@ -619,16 +610,12 @@ pub fn text_turns(id: &str, speaker: &str, text: &str) -> Vec<SessionTurn> {
         .map(|text| SessionTurn {
             id: id.to_owned(),
             speaker: speaker.to_owned(),
-            // Assistant turns are cut short in the prompt; a single episode
-            // is read in full whoever wrote it.
             assistant: false,
             text,
         })
         .collect()
 }
 
-/// `text` in pieces of at most `max` characters, cut at the last
-/// whitespace before the limit when there is one.
 fn split_text(text: &str, max: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = text.trim();
@@ -647,8 +634,6 @@ fn split_text(text: &str, max: usize) -> Vec<String> {
     out
 }
 
-/// Extracts facts from whole sessions through a chat model, with an
-/// optional on-disk reply cache.
 pub struct SessionExtractor {
     model: Option<Arc<dyn ChatModel>>,
     model_id: String,
@@ -657,8 +642,6 @@ pub struct SessionExtractor {
 }
 
 impl SessionExtractor {
-    /// `model_id` keys the cache; it must name the model and its revision.
-    /// Without a model, only cached replies are served.
     pub fn new(
         model: Option<Arc<dyn ChatModel>>,
         model_id: impl Into<String>,
@@ -677,12 +660,10 @@ impl SessionExtractor {
         &self.model_id
     }
 
-    /// Whether cache misses can be filled by calling the model.
     pub fn has_model(&self) -> bool {
         self.model.is_some()
     }
 
-    /// Facts for `session` from the cache alone; `None` on a miss.
     pub fn cached(
         &self,
         session: &SessionInput,
@@ -699,7 +680,6 @@ impl SessionExtractor {
         )
     }
 
-    /// Evidence label recorded on every fact this extractor produces.
     pub fn evidence_label(&self) -> String {
         format!("session:{}:{SESSION_PROMPT_VERSION}", self.model_id)
     }
@@ -712,7 +692,6 @@ impl SessionExtractor {
         )
     }
 
-    /// Whether a reply for `session` is already cached.
     pub fn is_cached(&self, session: &SessionInput) -> bool {
         self.cache
             .as_ref()
@@ -723,8 +702,6 @@ impl SessionExtractor {
         session_request(session, self.max_output_tokens)
     }
 
-    /// Facts for `session`: from the cache when present, else from the
-    /// model (and then cached). Without a model a cache miss is an error.
     pub async fn extract(
         &self,
         session: &SessionInput,
@@ -776,6 +753,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn normalize_attribute_canonicalizes_synonym_predicates() {
+        assert_eq!(normalize_attribute("home_city"), "home_city");
+        assert_eq!(normalize_attribute("current_city"), "home_city");
+        assert_eq!(normalize_attribute("lives_in"), "home_city");
+        assert_eq!(normalize_attribute("Employer"), "works_at");
+        assert_eq!(normalize_attribute("job_title"), "job_title");
+        assert_eq!(normalize_attribute("role"), "job_title");
+        assert_eq!(normalize_attribute("favourite_color"), "favorite_color");
+        assert_eq!(normalize_attribute("gym_schedule"), "gym_schedule");
+    }
+
+    #[test]
     fn concurrent_cache_writers_never_share_a_staging_file() {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/test-extract-cache")
@@ -818,7 +807,6 @@ mod tests {
 
     #[test]
     fn resolves_relative_phrases_from_the_session_date() {
-        // 2023-05-20 is a Saturday.
         let a = d(2023, 5, 20);
         let cases = [
             ("2023-04-02", d(2023, 4, 2)),
@@ -891,13 +879,11 @@ mod tests {
         assert_eq!(dropped, 2);
         assert_eq!(facts.len(), 3);
         assert_eq!(facts[2].kind, FactKind::Preference);
-        // The resolver wins over the model's own (wrong) date.
         assert_eq!(facts[0].attribute, "bought_item");
         assert_eq!(facts[0].valid_from, date_time(d(2023, 5, 16)));
         assert_eq!(facts[0].basis, TimeBasis::Explicit);
         assert_eq!(facts[0].kind, FactKind::Event);
         assert_eq!(facts[0].turns, vec!["s1:1".to_string()]);
-        // No time phrase: true as of the session date.
         assert_eq!(facts[1].attribute, "job_title");
         assert_eq!(facts[1].kind, FactKind::State);
         assert_eq!(facts[1].valid_from, date_time(d(2023, 5, 20)));
@@ -959,7 +945,6 @@ mod tests {
         assert!(second.cached);
         assert_eq!(first.facts, second.facts);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        // A cache-only extractor serves the hit and refuses the miss.
         let offline = SessionExtractor::new(
             None,
             "mock/extract@1",

@@ -1,10 +1,3 @@
-//! Executes a manifest: builds every arm's context for every question, then
-//! answers and judges it once per seed.
-//!
-//! Remote providers are only constructed after [`DispatchPolicy::permit`]
-//! succeeds. Mock providers need no permit and every artifact they produce is
-//! marked as a mock.
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -42,27 +35,16 @@ use crate::{metrics, mocks, report};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Mode {
-    /// Answer and judge with the configured providers.
     Execute,
-    /// Build every context and count tokens; call no model and no database.
     Estimate,
-    /// Build every context with the manifest's own embedder, reranker and
-    /// storage and score evidence recall; call no answer or judge model and
-    /// no remote embedder.
     Contexts,
 }
 
-/// Which arms and questions a run covers; `None` means all of them. Only
-/// development questions can be selected: the holdout stays sealed.
 #[derive(Clone, Debug, Default)]
 pub struct Selection {
     pub arms: Option<std::collections::BTreeSet<String>>,
     pub questions: Option<std::collections::BTreeSet<String>>,
-    /// Allow a protocol with `split = "full"` to score the sealed holdout.
-    /// Dry runs (estimate mode) never need it: they call no model.
     pub consume_holdout: bool,
-    /// Keep each built context's text in [`RunOutput::context_texts`]
-    /// (contexts mode), for `keep-bench export`.
     pub capture_context_text: bool,
 }
 
@@ -71,10 +53,7 @@ pub struct RunOptions {
     pub mode: Mode,
     pub unseal: bool,
     pub allow_model_calls: bool,
-    /// Parent directory for run directories. `None` writes nothing.
     pub results_root: Option<PathBuf>,
-    /// Cross-run spend cap for USD-metered runs. `None` skips it (tests and
-    /// dry runs); the CLI always sets it.
     pub spend: Option<crate::spend::SpendLedger>,
 }
 
@@ -84,15 +63,11 @@ pub struct FitSummary {
     pub gate_eligible: bool,
     pub tokenizer: String,
     pub tokenizer_exact: bool,
-    /// The mask's decisions checked against the answer provider's reported
-    /// prompt counts after the run (executed runs with full-context arms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_check: Option<crate::fitmask::FitVerification>,
 }
 
 impl FitSummary {
-    /// Whether the fit decisions rest on exact counts: an exact local
-    /// tokenizer, or a passing check against provider-reported counts.
     pub fn exact(&self) -> bool {
         self.tokenizer_exact || self.reported_check.as_ref().is_some_and(|v| v.verified)
     }
@@ -126,49 +101,35 @@ pub struct RunMeta {
     pub embedding_provider: Option<ProviderDescriptor>,
     pub tokenizer: String,
     pub tokenizer_exact: bool,
-    /// True when any provider used is an offline mock: the numbers are a
-    /// plumbing check, not a measurement.
     pub mock: bool,
     pub fit_mask: Option<FitSummary>,
     pub embedding_usage: Usage,
     pub budget_usage: Option<keep_providers::budget::BudgetUsage>,
-    /// AI credits charged against `budget.max_ai_credits` (Copilot CLI runs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credit_usage: Option<CreditUsage>,
-    /// Set on every run that cannot stand behind a reported result; the
-    /// comparison and gate refuse such runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub non_canonical: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<usize>,
-    /// Where the answer model was reached (host, deployment, pins); never
-    /// the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_endpoint: Option<EndpointRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judge_endpoint: Option<EndpointRecord>,
-    /// Set when a fatal provider error (such as a served-model mismatch)
-    /// stopped the run. Aborted runs cannot enter a comparison or gate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aborted: Option<String>,
-    /// Session fact extraction for the k3 and mk3 arms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extraction: Option<crate::facts::ExtractStats>,
-    /// Session summaries for fact arms with `summaries`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summaries: Option<crate::facts::ExtractStats>,
     pub started_at: String,
     pub finished_at: String,
     pub warnings: Vec<String>,
-    /// The scoring protocol, when it is not Keep's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<crate::protocol::ProtocolRecord>,
-    /// Client-side TPM/RPM pacing and the HTTP 429s it met.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<keep_providers::ratelimit::RateLimitStats>,
 }
 
-/// An endpoint as configured, plus what its replies reported.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EndpointRecord {
     #[serde(flatten)]
@@ -196,12 +157,9 @@ pub struct RunOutput {
     pub meta: RunMeta,
     pub records: Vec<QuestionRecord>,
     pub dir: Option<PathBuf>,
-    /// Built context text per (arm, question id), when
-    /// [`Selection::capture_context_text`] is set.
     pub context_texts: Vec<ContextText>,
 }
 
-/// One built context, as the answer model would have seen it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ContextText {
     pub arm: String,
@@ -212,14 +170,12 @@ pub struct ContextText {
 struct Providers {
     answer: Option<Arc<dyn ChatModel>>,
     judge: Option<Arc<dyn ChatModel>>,
-    /// The session fact extraction model; `None` serves cached replies only.
     extract: Option<Arc<dyn ChatModel>>,
     embedder: Option<Arc<dyn Embedder>>,
     ledger: Option<Arc<BudgetLedger>>,
     credits: Option<Arc<CreditLedger>>,
     answer_endpoint: Option<EndpointInfo>,
     judge_endpoint: Option<EndpointInfo>,
-    /// TPM/RPM pacing shared by every `openai-compatible` chat model.
     limiter: Option<Arc<RateLimiter>>,
 }
 
@@ -278,7 +234,6 @@ async fn local_embedder(lm: &LoadedManifest) -> anyhow::Result<Arc<dyn Embedder>
         allow_spinning: false,
     }
     .with_env_overrides()?;
-    // Everything besides the descriptor that changes a vector.
     let extra = format!(
         "pooling={};max_length={};files={};device={:?}",
         local.pooling,
@@ -306,8 +261,6 @@ async fn local_embedder(_: &LoadedManifest) -> anyhow::Result<Arc<dyn Embedder>>
     )
 }
 
-/// The manifest's cross-encoder, downloaded and verified on first use and
-/// memoised so arms sharing a question score each passage once.
 #[cfg(feature = "local-embeddings")]
 async fn local_reranker(
     spec: &crate::manifest::RerankerSpec,
@@ -454,7 +407,6 @@ async fn providers(
             rpm.unwrap_or(0),
         ))),
     };
-    // One gate bounds every Copilot CLI process in the run, answer and judge.
     let gate = Arc::new(Semaphore::new(m.dispatch_concurrency()?));
     type Chat = (Arc<dyn ChatModel>, Option<EndpointInfo>);
     let chat =
@@ -532,9 +484,6 @@ async fn providers(
     })
 }
 
-/// The manifest's judge, for calibration. Remote judges need the same
-/// manifest and operator permission as a run; `spend` only lowers the
-/// budget's cost cap (see [`crate::spend::SpendLedger::run_cap`]).
 pub async fn judge_model(
     lm: &LoadedManifest,
     allow_model_calls: bool,
@@ -584,7 +533,6 @@ fn knowledge_storage(st: &RunStorage) -> KnowledgeStorage {
     }
 }
 
-/// Every full-context answer call in `records`, for the post-run fit check.
 fn sent_full_context(records: &[QuestionRecord]) -> Vec<crate::fitmask::SentPrompt> {
     records
         .iter()
@@ -604,7 +552,6 @@ fn sent_full_context(records: &[QuestionRecord]) -> Vec<crate::fitmask::SentProm
         .collect()
 }
 
-/// Call a model, retrying only retryable errors.
 async fn call(
     model: &dyn ChatModel,
     req: &ChatRequest,
@@ -650,7 +597,6 @@ async fn call(
     (result, record)
 }
 
-/// One answer-and-judge unit, prepared while contexts were built.
 struct Job {
     index: usize,
     messages: Vec<Message>,
@@ -681,7 +627,6 @@ struct JobContext {
 }
 
 struct JobResult {
-    /// A fatal provider error that must stop the run.
     fatal: Option<String>,
     outcome: Outcome,
     answer: CallRecord,
@@ -726,7 +671,6 @@ async fn execute_job(ctx: &JobContext, mut job: Job) -> JobResult {
     };
     let raw = text;
     let text = crate::prompt::final_answer(&job.answer_prompt, job.protocol.extract_answer(&raw));
-    // Store the scored answer only when it is not the reply as it stands.
     let final_answer = crate::prompt::has_working_notes(&job.answer_prompt).then(|| text.clone());
     let metrics = metrics::score(
         &text,
@@ -812,9 +756,6 @@ async fn execute_job(ctx: &JobContext, mut job: Job) -> JobResult {
     }
 }
 
-/// Judge one answer with up to `target` votes: a second vote, and a third
-/// only when the first two do not agree. With one vote this is the plain
-/// single judge call every run made before judge consistency existed.
 async fn judge_votes(
     ctx: &JobContext,
     job: &Job,
@@ -850,7 +791,6 @@ async fn judge_votes(
                 }
             },
             Err(e) => {
-                // A fatal error (credits, auth) stops voting and the run.
                 if e.fatal() {
                     return crate::judge::Judgement {
                         judge: JudgeOutcome::Failed {
@@ -904,10 +844,6 @@ fn run_id(lm: &LoadedManifest, mode: Mode) -> String {
     format!("{stamp}-{}{suffix}", lm.hash.short())
 }
 
-/// Fill the fact extraction cache for the development histories (or the
-/// selected questions' histories) without building any context or calling
-/// the answer and judge models. Runs, contexts and dry runs then read the
-/// cache. Dispatch needs the same permission as `run`.
 pub async fn extract(
     lm: &LoadedManifest,
     opts: &RunOptions,
@@ -991,8 +927,6 @@ pub async fn extract(
     Ok(ExtractReport { facts, summaries })
 }
 
-/// What `keep-bench extract` filled: fact extractions, and session
-/// summaries when the manifest's arms read them.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct ExtractReport {
     #[serde(flatten)]
@@ -1011,7 +945,6 @@ pub async fn run(lm: &LoadedManifest, opts: &RunOptions) -> anyhow::Result<RunOu
     run_selected(lm, opts, &Selection::default()).await
 }
 
-/// [`run`] over a subset of the manifest's arms and development questions.
 pub async fn run_selected(
     lm: &LoadedManifest,
     opts: &RunOptions,
@@ -1040,10 +973,7 @@ pub async fn run_selected(
         matches!(&a.kind, ArmKind::Keep { path, .. } if a.kind.unavailable_reason().is_none() && path.uses_knowledge())
     });
 
-    // Refuse before touching any data if dispatch is not authorised.
     let providers = providers(lm, opts, &run_id, needs_dense || needs_knowledge).await?;
-    // Reserve the whole run budget against the cross-run cap before any
-    // call; the guard settles to the charged cost however the run ends.
     let _spend = match (&opts.spend, &providers.ledger) {
         (Some(spend), Some(ledger)) if m.uses_openai_compatible() => Some(spend.guard(
             &run_id,
@@ -1157,9 +1087,6 @@ pub async fn run_selected(
     let mut aborted: Option<String> = None;
     let mut extraction = None;
     let mut summaries = None;
-    // Ingest each scored history once per backend, several at a time,
-    // before any arm reads it. Histories are independent, so arms see the
-    // same stores they would have built one question at a time.
     {
         let mut seen = std::collections::BTreeSet::new();
         let scored: Vec<&crate::dataset::History> = dataset
@@ -1453,8 +1380,6 @@ pub async fn run_selected(
                     continue;
                 }
             };
-            // Per-arm prompt versions apply to Keep's own protocol only; a
-            // parity protocol always uses its upstream prompt.
             let answer_prompt = if m.protocol.is_keep() {
                 arm.answer_prompt(&m.models.answer.prompt_version)
             } else {
@@ -1466,8 +1391,6 @@ pub async fn run_selected(
                 protocol.answer_messages(&bundle.text, &q.query, history)
             };
             let input_tokens: usize = messages.iter().map(|x| tokenizer.count(&x.content)).sum();
-            // Arms size their context for Keep's own prompt; a parity
-            // protocol's prompt is longer, so check the fit again.
             let limit = m.models.answer.context_limit;
             let output = m.models.answer.max_output_tokens as usize;
             if !m.protocol.is_keep() && input_tokens + output > limit {
@@ -1508,7 +1431,6 @@ pub async fn run_selected(
                         text: bundle.text.clone(),
                     });
                 }
-                // Contexts do not depend on the seed: one record each.
                 let mut rec = base(Outcome::Estimated, gold.clone(), corrected, m.seeds[0]);
                 rec.context = Some(context_record.clone());
                 rec.prompt = Some(prompt_record.clone());
@@ -1559,9 +1481,6 @@ pub async fn run_selected(
         }
     }
 
-    // Contexts are built in order above (Keep arms carry state between
-    // questions); the model calls are independent, so they run concurrently
-    // and land back in their records by index.
     let concurrency = m.dispatch_concurrency()?;
     if !jobs.is_empty() {
         let ctx = Arc::new(JobContext {
@@ -1606,14 +1525,10 @@ pub async fn run_selected(
                 eprintln!("[{}] {done}/{total} questions answered and judged", m.id);
             }
         };
-        // Set by a job before it frees its slot, so the next dispatch sees a
-        // fatal error even before the job's result is joined.
         let halted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut pending = jobs.into_iter();
         for job in pending.by_ref() {
             let slot = gate.clone().acquire_owned().await?;
-            // Collect finished jobs before each dispatch so a fatal error
-            // stops scheduling. The client also refuses calls once halted.
             while let Some(joined) = set.try_join_next() {
                 let (index, result) = joined?;
                 apply(&mut records, index, result, &mut aborted);
@@ -1687,7 +1602,6 @@ pub async fn run_selected(
         gate_eligible: f.gate_eligible,
         tokenizer: f.tokenizer.clone(),
         tokenizer_exact: f.tokenizer_exact,
-        // Mock counts are not a provider's, so they verify nothing.
         reported_check: (opts.mode == Mode::Execute && !f.tokenizer_exact && !mock)
             .then(|| f.verify_reported(&sent_full_context(&records)))
             .filter(|v| v.calls_checked + v.calls_unreported + v.calls_failed > 0),

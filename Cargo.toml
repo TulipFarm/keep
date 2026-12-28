@@ -5,19 +5,21 @@ members = [
     "crates/keep-store",
     "crates/keep-postgres",
     "crates/keep-qdrant",
+    "crates/keep-sqlite",
     "crates/keep-bench",
     "crates/keep-memory",
     "crates/keep-ledger",
     "crates/keep-knowledge",
     "crates/keep-server",
+    "crates/keep-rs",
 ]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.1"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.100.0"
-license = "Apache-2.0"
+license = "MIT"
 homepage = "https://keep.tulipfarm.ai"
 repository = "https://github.com/TulipFarm/keep"
 publish = false
@@ -28,6 +30,7 @@ keep-providers = { path = "crates/keep-providers" }
 keep-store = { path = "crates/keep-store" }
 keep-postgres = { path = "crates/keep-postgres" }
 keep-qdrant = { path = "crates/keep-qdrant" }
+keep-sqlite = { path = "crates/keep-sqlite" }
 keep-memory = { path = "crates/keep-memory" }
 keep-ledger = { path = "crates/keep-ledger" }
 keep-knowledge = { path = "crates/keep-knowledge" }
@@ -38,12 +41,17 @@ async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["std", "serde", "clock"] }
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics"] }
+opentelemetry-http = { version = "0.33.1", default-features = false, features = ["reqwest-blocking"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "trace", "metrics"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics"] }
 pgvector = { version = "0.4", features = ["postgres"] }
 rand = "0.10"
 rmcp = { version = "3.11", features = ["server", "transport-io"] }
 rand_chacha = "0.10"
 schemars = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -52,7 +60,7 @@ tiktoken-rs = "0.12"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 fastembed = { version = "7.8", default-features = false, features = ["ort-download-binaries-rustls-tls", "onig"] }
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "fs"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "fs", "process"] }
 tokio-postgres = "0.7"
 toml = "1.2"
 tower = { version = "0.5", features = ["util"] }

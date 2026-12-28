@@ -218,6 +218,9 @@ a model.
 
 Other read tools:
 
+- `context`: one block of cited text for a question, built from the same
+  ranking as search; see
+  [Context for a question](server.md#context-for-a-question).
 - `fetch`: one fact, chunk or episode by id, with its evidence.
 - `cite`: stable citations (source, episode, character span, quote) for a
   result.
@@ -267,8 +270,12 @@ is used only if its generation still matches, so after a delete or a
 permission change, the next read rebuilds from current data. A stale index
 cannot reveal a removed source.
 
-Community detection and LLM-written summaries are interfaces only. They are
-disabled by default (`DisabledSummarizer`).
+Community detection and LLM-written summaries of the index are interfaces
+only. They are disabled by default (`DisabledSummarizer`). Summaries of one
+source are separate: the ledger keeps the latest with a digest of the turns
+it was written from (`content_digest`), and deletes it with the first
+change; see
+[ADR 0011](adr/0011-stored-summaries.md).
 
 6. Projection stores each chunk's vector in the ledger, keyed by a digest
    of the embedder (provider, model, revision, dimensions) and the text, and
@@ -281,6 +288,10 @@ disabled by default (`DisabledSummarizer`).
    handed back as pending. A server ingest uses it, leaving everything else
    to the background `run_due_jobs`, which can pause between batches
    (`with_job_pause`).
+8. Finished jobs are deleted by `run_due_jobs` once their retention has
+   passed (`with_job_retention`): 7 days for succeeded jobs and 30 for
+   failed ones by default, a few small batches per run. A job counts as
+   finished when its last lease ended.
 
 ## Forgetting
 
@@ -297,6 +308,23 @@ Facts that are also supported by other sources stay, with only their
 remaining evidence. An entry is written to an erasure journal, holding
 the time, counts and SHA-256 digests of the ids, but no content.
 
+`forget_sources` erases many sources in one ledger transaction and cleans
+the vector projection and orphaned entities once for the batch. Each source
+gets the receipt and journal entry that forgetting it alone, in the given
+order, would give: a fact stated only by sources in the batch counts as
+deleted by the last of them and kept by the others.
+
+A source can be forgotten while its facts are still being extracted. Facts
+saved just before are erased with it, and facts not yet saved are dropped.
+Earlier releases could leave such facts behind with no evidence, so the first
+start after upgrading erases any it finds in Postgres and queues the removal
+of their vectors.
+
+`forget_partition` erases every source of one partition, or of the whole
+corpus, in batches of 500 through `forget_sources`, then drops jobs whose
+target is gone. It keeps the erasure journal, and calling it again after a
+failure erases what is left. The server's `scope_delete` uses it.
+
 `delete_corpus` removes a whole corpus.
 
 ## Storage profiles
@@ -304,6 +332,7 @@ the time, counts and SHA-256 digests of the ids, but no content.
 | Profile | Ledger | Vectors |
 | --- | --- | --- |
 | `in-memory` | In process | In process |
+| `sqlite` | One file | The same file, compared exactly |
 | `postgres-vector` | Postgres | pgvector |
 | `postgres-qdrant` | Postgres | Qdrant |
 
@@ -313,6 +342,12 @@ disjoint table prefixes, separate migration records
 (`knowledge_schema_migrations`, `memory_schema_migrations`) and no foreign
 keys between them, so either may migrate first. A test in `keep-bench`
 checks both orders.
+
+The SQLite ledger uses the same table names in the file that Memory uses. Its
+word search is SQLite's FTS5 with Porter stemming, ranked by BM25. How rare a
+word is gets counted over the whole file, not per project, so scores differ
+from the other profiles. See [ADR 0014](adr/0014-one-file-with-sqlite.md).
+
 The vector store is a projection: `rebuild_projection` recreates it from the
 ledger. If no vector store is configured, search falls back to lexical only.
 
@@ -322,8 +357,8 @@ ledger. If no vector store is configured, search falls back to lexical only.
 cargo test -p keep-knowledge          # unit tests and the in-memory profile
 ```
 
-The same conformance suite (`tests/conformance.rs`) runs against all three
-profiles. To include the database profiles, start the local stack and set:
+The same conformance suite (`tests/conformance.rs`) runs against all four
+profiles, SQLite included. To include the database profiles, start the local stack and set:
 
 ```sh
 docker compose --profile postgres-qdrant up -d

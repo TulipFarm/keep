@@ -16,8 +16,6 @@ async fn in_memory_ledger_passes_the_conformance_suite() {
     .await;
 }
 
-/// Restoring an old backup brings forgotten text back; replaying the
-/// erasure journal removes it again.
 #[tokio::test]
 async fn journal_replay_cleans_a_restored_backup() {
     let ledger = InMemoryLedger::new();
@@ -92,8 +90,6 @@ async fn journal_replay_cleans_a_restored_backup() {
             .all_revisions()
             .all(|r| !r.text().contains("secret-xyz"))
     );
-    // a's head was erased, so the conservative replay purged the file; b
-    // keeps its clean head.
     assert!(matches!(
         f.svc.view(TREE, &a.memory_id).await,
         Err(MemoryError::NotFound { .. })
@@ -115,7 +111,43 @@ async fn journal_replay_cleans_a_restored_backup() {
     );
 }
 
-/// Concurrent writers to one file: exactly one compare-and-swap wins.
+#[tokio::test]
+async fn journal_replay_erases_a_forgotten_tree_from_a_restored_backup() {
+    let ledger = InMemoryLedger::new();
+    let f = fixture(
+        Backend {
+            ledger: Arc::new(ledger.clone()),
+            journal: Arc::new(InMemoryJournal::new()),
+        },
+        MemoryLimits::default(),
+    )
+    .await;
+    let ctx = OpCtx::new("user:sam");
+    for path in ["/topics/a.md", "/topics/b.md"] {
+        f.svc
+            .create(&ctx, TREE, &CreateFile::new(path, "secret-xyz\n"))
+            .await
+            .expect("create");
+    }
+    let backup = ledger.snapshot().await;
+    f.svc.forget_tree(TREE).await.expect("forget tree");
+    let new = f
+        .svc
+        .create(&ctx, TREE, &CreateFile::new("/topics/a.md", "new\n"))
+        .await
+        .expect("new");
+    f.svc.replay_erasure_journal(TREE).await.expect("replay");
+    let kept = f.svc.view(TREE, &new.memory_id).await.expect("kept");
+    assert_eq!(kept.text(), "new\n");
+
+    ledger.restore(backup).await;
+    let replay = f.svc.replay_erasure_journal(TREE).await.expect("replay");
+    assert_eq!(replay.files_purged, 2);
+    let state = ledger.snapshot().await;
+    assert_eq!(state.all_files().count(), 0);
+    assert_eq!(state.all_revisions().count(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_writers_have_one_winner() {
     let f = Arc::new(

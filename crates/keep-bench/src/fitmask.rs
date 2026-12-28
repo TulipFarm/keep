@@ -1,12 +1,3 @@
-//! Length-only full-context fit mask.
-//!
-//! Whether a question's complete history fits the answer model is decided
-//! once, before any answers exist, from token counts alone: the rendered
-//! history, the question text, the fixed prompt template and the reserved
-//! output. The computation only receives [`LengthView`]s, which carry no gold
-//! answers or evidence, so the mask cannot depend on them. The frozen mask is
-//! pinned in the manifest by hash.
-
 use keep_core::ContentHash;
 use keep_providers::Tokenizer;
 use serde::{Deserialize, Serialize};
@@ -15,7 +6,6 @@ use crate::context::render_full_history;
 use crate::dataset::{Dataset, History, Query};
 use crate::prompt;
 
-/// The parts of a question that length fitting may look at.
 pub struct LengthView<'a> {
     pub history: &'a History,
     pub query: &'a Query,
@@ -52,8 +42,6 @@ pub struct FitMask {
     pub output_reserve: usize,
     pub entries: Vec<FitEntry>,
     pub fit_fraction: f64,
-    /// Whether enough questions fit for full context to serve as a gate
-    /// comparator under the manifest's minimum fit fraction.
     pub gate_eligible: bool,
     pub min_fit_fraction: f64,
 }
@@ -110,42 +98,24 @@ impl FitMask {
     }
 }
 
-/// One full-context answer call, as the run sent it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SentPrompt {
     pub question_id: String,
-    /// The harness's own count of the prompt it sent.
     pub estimated_tokens: usize,
-    /// The provider's `prompt_tokens` for that call, when it reported one.
     pub reported_tokens: Option<u64>,
-    /// The call failed, so there is no usage to check.
     pub failed: bool,
 }
 
-/// The fit mask's decisions checked after a run against the token counts
-/// the answer model's provider reported, for models whose tokenizer is not
-/// published. Every full-context prompt the run sent is checked against its
-/// exact count. Decisions for questions the run did not send (the other
-/// split, or masked-out questions) are re-derived from their mask count
-/// scaled by the lowest and highest provider-to-estimate ratio seen; any
-/// decision that would flip inside that range counts as unverified.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct FitVerification {
     pub method: String,
     pub calls_checked: usize,
-    /// Successful calls without a reported prompt count. Any blocks
-    /// verification.
     pub calls_unreported: usize,
-    /// Failed calls: no usage to check; their outcome is counted by the
-    /// completion criterion instead.
     pub calls_failed: usize,
-    /// Questions whose reported count contradicts the mask's decision.
     pub disagreements: Vec<String>,
     pub min_ratio: f64,
     pub max_ratio: f64,
     pub max_reported_prompt_tokens: u64,
-    /// Mask entries the run did not send whose decision could flip within
-    /// the observed ratio range.
     pub uncertain_unsent: usize,
     pub verified: bool,
 }
@@ -262,7 +232,6 @@ mod tests {
 
     #[test]
     fn unsent_decisions_near_the_limit_and_missing_usage_stay_unverified() {
-        // "edge" fits by 50 tokens on the estimate; a 10% ratio could flip it.
         let m = mask(&[("a", 1000), ("edge", 9850)], 10_000);
         let v = m.verify_reported(&[sent("a", 1000, Some(1100))]);
         assert_eq!(v.uncertain_unsent, 1);

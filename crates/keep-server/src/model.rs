@@ -1,7 +1,3 @@
-//! An optional chat model for Knowledge fact extraction and summaries: an
-//! OpenAI-compatible endpoint or the signed-in GitHub Copilot CLI. Off
-//! unless one is configured.
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,24 +17,23 @@ use tokio::sync::Semaphore;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum ModelApiStyle {
-    /// `{endpoint}/chat/completions` with `model` in the body.
+    #[value(help = "`{endpoint}/chat/completions` with `model` in the body.")]
     #[default]
     Openai,
-    /// Azure OpenAI v1: `{origin}/openai/v1/chat/completions`, with the
-    /// deployment as `model`.
+    #[value(
+        help = "Azure OpenAI v1: `{origin}/openai/v1/chat/completions`, with the deployment as `model`."
+    )]
     AzureV1,
-    /// Classic Azure OpenAI:
-    /// `{origin}/openai/deployments/{deployment}/chat/completions?api-version=...`.
+    #[value(
+        help = "Classic Azure OpenAI: `{origin}/openai/deployments/{deployment}/chat/completions?api-version=...`."
+    )]
     AzureDeployments,
-    /// The signed-in GitHub Copilot CLI (`copilot` on `PATH`, or
-    /// `KEEP_COPILOT_BIN`), with `KEEP_MODEL_NAME` as the Copilot model id.
-    /// Needs no endpoint or key; needs `KEEP_MODEL_BUDGET_CREDITS`.
+    #[value(
+        help = "The signed-in GitHub Copilot CLI (`copilot` on `PATH`, or `KEEP_COPILOT_BIN`), with `KEEP_MODEL_NAME` as the Copilot model id. Needs no endpoint or key; needs `KEEP_MODEL_BUDGET_CREDITS`."
+    )]
     CopilotCli,
 }
 
-/// Credit prices used only to size each call's reservation against
-/// `KEEP_MODEL_BUDGET_CREDITS`, set above observed rates. The CLI reports
-/// the real charge.
 const COPILOT_RATES: CreditRates = CreditRates {
     input_per_1k: 0.03,
     output_per_1k: 0.2,
@@ -47,20 +42,20 @@ const COPILOT_RATES: CreditRates = CreditRates {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum ModelAuthHeader {
-    /// `Authorization: Bearer <key>`.
+    #[value(help = "`Authorization: Bearer <key>`.")]
     Bearer,
-    /// `api-key: <key>`, as Azure OpenAI key authentication expects.
+    #[value(help = "`api-key: <key>`, as Azure OpenAI key authentication expects.")]
     ApiKey,
 }
 
 #[derive(Clone, Debug, Default, Args)]
 pub struct ModelArgs {
-    /// OpenAI-compatible endpoint for model-backed Knowledge extraction and
-    /// `knowledge_summarize`, such as `https://api.example.com/v1`. Off
-    /// (rule-based extraction) when unset.
+    #[arg(
+        help = "OpenAI-compatible endpoint for model-backed Knowledge extraction and `knowledge_summarize`, such as `https://api.example.com/v1`. Off (rule-based extraction) when unset."
+    )]
     #[arg(long, env = "KEEP_MODEL_ENDPOINT", global = true)]
     pub model_endpoint: Option<String>,
-    /// API key for the model endpoint. Prefer KEEP_MODEL_API_KEY_FILE.
+    #[arg(help = "API key for the model endpoint. Prefer KEEP_MODEL_API_KEY_FILE.")]
     #[arg(
         long,
         env = "KEEP_MODEL_API_KEY",
@@ -68,14 +63,15 @@ pub struct ModelArgs {
         global = true
     )]
     pub model_api_key: Option<String>,
-    /// File holding the API key, such as a mounted secret.
+    #[arg(help = "File holding the API key, such as a mounted secret.")]
     #[arg(long, env = "KEEP_MODEL_API_KEY_FILE", global = true)]
     pub model_api_key_file: Option<PathBuf>,
-    /// Model name sent in requests (for Azure, the model behind the
-    /// deployment). Required with an endpoint.
+    #[arg(
+        help = "Model name sent in requests (for Azure, the model behind the deployment). Required with an endpoint."
+    )]
     #[arg(long, env = "KEEP_MODEL_NAME", global = true)]
     pub model_name: Option<String>,
-    /// How request URLs are formed.
+    #[arg(help = "How request URLs are formed.")]
     #[arg(
         long,
         env = "KEEP_MODEL_API_STYLE",
@@ -84,25 +80,28 @@ pub struct ModelArgs {
         global = true
     )]
     pub model_api_style: ModelApiStyle,
-    /// The `api-version` query parameter. Required by azure-deployments.
+    #[arg(help = "The `api-version` query parameter. Required by azure-deployments.")]
     #[arg(long, env = "KEEP_MODEL_API_VERSION", global = true)]
     pub model_api_version: Option<String>,
-    /// Azure deployment name. Required by azure-deployments; sent as
-    /// `model` by azure-v1.
+    #[arg(
+        help = "Azure deployment name. Required by azure-deployments; sent as `model` by azure-v1."
+    )]
     #[arg(long, env = "KEEP_MODEL_DEPLOYMENT", global = true)]
     pub model_deployment: Option<String>,
-    /// Header that carries the key. Defaults to api-key for the Azure
-    /// styles and bearer otherwise.
+    #[arg(
+        help = "Header that carries the key. Defaults to api-key for the Azure styles and bearer otherwise."
+    )]
     #[arg(long, env = "KEEP_MODEL_AUTH_HEADER", value_enum, global = true)]
     pub model_auth_header: Option<ModelAuthHeader>,
-    /// The exact `model` every reply must report. A mismatch stops all
-    /// later calls, so one wrong deployment cannot mix model versions.
+    #[arg(
+        help = "The exact `model` every reply must report. A mismatch stops all later calls, so one wrong deployment cannot mix model versions."
+    )]
     #[arg(long, env = "KEEP_MODEL_SERVED_NAME", global = true)]
     pub model_served_name: Option<String>,
-    /// `reasoning_effort` for reasoning models.
+    #[arg(help = "`reasoning_effort` for reasoning models.")]
     #[arg(long, env = "KEEP_MODEL_REASONING_EFFORT", global = true)]
     pub model_reasoning_effort: Option<String>,
-    /// Seconds before one model call times out.
+    #[arg(help = "Seconds before one model call times out.")]
     #[arg(
         long,
         env = "KEEP_MODEL_TIMEOUT_SECS",
@@ -110,7 +109,7 @@ pub struct ModelArgs {
         global = true
     )]
     pub model_timeout_secs: u64,
-    /// Model calls in flight at once across this process.
+    #[arg(help = "Model calls in flight at once across this process.")]
     #[arg(
         long,
         env = "KEEP_MODEL_CONCURRENCY",
@@ -118,7 +117,7 @@ pub struct ModelArgs {
         global = true
     )]
     pub model_concurrency: usize,
-    /// Most output tokens one call may produce.
+    #[arg(help = "Most output tokens one call may produce.")]
     #[arg(
         long,
         env = "KEEP_MODEL_REPLY_TOKENS",
@@ -126,8 +125,9 @@ pub struct ModelArgs {
         global = true
     )]
     pub model_reply_tokens: u32,
-    /// Most model calls this process may make. Calls past any budget fail
-    /// with `budget exhausted` until the process restarts.
+    #[arg(
+        help = "Most model calls this process may make. Calls past any budget fail with `budget exhausted` until the process restarts."
+    )]
     #[arg(
         long,
         env = "KEEP_MODEL_BUDGET_CALLS",
@@ -135,7 +135,7 @@ pub struct ModelArgs {
         global = true
     )]
     pub model_budget_calls: u64,
-    /// Most input tokens this process may send.
+    #[arg(help = "Most input tokens this process may send.")]
     #[arg(
         long,
         env = "KEEP_MODEL_BUDGET_INPUT_TOKENS",
@@ -143,7 +143,7 @@ pub struct ModelArgs {
         global = true
     )]
     pub model_budget_input_tokens: u64,
-    /// Most output tokens this process may receive.
+    #[arg(help = "Most output tokens this process may receive.")]
     #[arg(
         long,
         env = "KEEP_MODEL_BUDGET_OUTPUT_TOKENS",
@@ -151,29 +151,41 @@ pub struct ModelArgs {
         global = true
     )]
     pub model_budget_output_tokens: u64,
-    /// Most GitHub Copilot AI credits this process may spend. Required by
-    /// the copilot-cli style.
+    #[arg(
+        help = "Most GitHub Copilot AI credits this process may spend. Required by the copilot-cli style."
+    )]
     #[arg(long, env = "KEEP_MODEL_BUDGET_CREDITS", global = true)]
     pub model_budget_credits: Option<f64>,
-    /// Use the model only for `knowledge_summarize`; extraction stays
-    /// rule-based.
+    #[arg(help = "Use the model only for `knowledge_summarize`; extraction stays rule-based.")]
     #[arg(long, env = "KEEP_NO_MODEL_EXTRACTION", global = true)]
     pub no_model_extraction: bool,
+    #[arg(
+        help = "Opt-in: write a summary of each conversation once it has been quiet for `--summary-quiet-secs`. Needs a model endpoint and makes about one model call per conversation each time it goes quiet. Without this, summaries are written only when `knowledge_summarize` asks."
+    )]
+    #[arg(long, env = "KEEP_AUTO_SUMMARIZE", global = true)]
+    pub auto_summarize: bool,
+    #[arg(help = "Seconds without a new turn before a conversation is summarized.")]
+    #[arg(
+        long,
+        env = "KEEP_SUMMARY_QUIET_SECS",
+        default_value_t = 600,
+        value_parser = clap::value_parser!(u64).range(1..=604_800),
+        global = true
+    )]
+    pub summary_quiet_secs: u64,
 }
 
-/// A configured model and what it may be used for.
 #[derive(Clone)]
 pub struct ModelSetup {
     pub chat: Arc<dyn ChatModel>,
-    /// Identifies the model in evidence labels: name and endpoint host.
     pub id: String,
     pub reply_tokens: u32,
     pub concurrency: usize,
     pub extraction: bool,
+    pub timeout: Duration,
+    pub summary_quiet: Option<Duration>,
     pub budget: Option<Arc<BudgetLedger>>,
-    /// Copilot AI credits, for the copilot-cli style.
     pub credits: Option<Arc<CreditLedger>>,
-    /// Safe to show: style, host and pins, never the key.
     pub endpoint: Value,
 }
 
@@ -188,7 +200,6 @@ impl std::fmt::Debug for ModelSetup {
 }
 
 impl ModelSetup {
-    /// A model built in-process, such as an offline mock in tests.
     pub fn new(chat: Arc<dyn ChatModel>, concurrency: usize) -> Self {
         let d = chat.descriptor();
         let id = format!("{}/{}", d.provider, d.model);
@@ -199,6 +210,8 @@ impl ModelSetup {
             reply_tokens: 2048,
             concurrency,
             extraction: true,
+            timeout: Duration::from_secs(60),
+            summary_quiet: None,
             budget: None,
             credits: None,
             endpoint: Value::Null,
@@ -216,6 +229,7 @@ impl ModelSetup {
             "model": self.id,
             "endpoint": self.endpoint,
             "extraction": self.extraction,
+            "autoSummarize": self.summary_quiet.is_some(),
             "concurrency": self.concurrency,
             "usage": usage,
         })
@@ -227,7 +241,6 @@ fn usage_json(u: BudgetUsage) -> Value {
 }
 
 impl ModelArgs {
-    /// The configured model, or `None` when no endpoint is set.
     pub fn build(&self) -> anyhow::Result<Option<ModelSetup>> {
         if self.model_api_style == ModelApiStyle::CopilotCli {
             return self.build_copilot().map(Some);
@@ -237,6 +250,9 @@ impl ModelArgs {
             .as_deref()
             .filter(|e| !e.trim().is_empty())
         else {
+            if self.auto_summarize {
+                bail!("KEEP_AUTO_SUMMARIZE (or --auto-summarize) needs KEEP_MODEL_ENDPOINT");
+            }
             return Ok(None);
         };
         let name = self
@@ -285,6 +301,10 @@ impl ModelArgs {
         setup.id = format!("{name}@{}", info.host);
         setup.reply_tokens = self.model_reply_tokens;
         setup.extraction = !self.no_model_extraction;
+        setup.timeout = Duration::from_secs(self.model_timeout_secs);
+        setup.summary_quiet = self
+            .auto_summarize
+            .then(|| Duration::from_secs(self.summary_quiet_secs));
         setup.budget = Some(budget);
         setup.endpoint = serde_json::to_value(&info).unwrap_or_default();
         Ok(Some(setup))
@@ -335,6 +355,10 @@ impl ModelArgs {
         setup.id = format!("{name}@copilot-cli");
         setup.reply_tokens = self.model_reply_tokens;
         setup.extraction = !self.no_model_extraction;
+        setup.timeout = Duration::from_secs(self.model_timeout_secs);
+        setup.summary_quiet = self
+            .auto_summarize
+            .then(|| Duration::from_secs(self.summary_quiet_secs));
         setup.budget = Some(budget);
         setup.credits = Some(credit_ledger);
         setup.endpoint = json!({ "style": "copilot-cli" });
@@ -354,13 +378,11 @@ impl ModelArgs {
         Ok(())
     }
 
-    /// The call and token caps, and the permit to dispatch under them.
     fn permit(&self) -> anyhow::Result<(BudgetCaps, DispatchPermit)> {
         let caps = BudgetCaps {
             max_calls: self.model_budget_calls,
             max_input_tokens: self.model_budget_input_tokens,
             max_output_tokens: self.model_budget_output_tokens,
-            // No price is configured, so spend is capped by tokens.
             max_cost_usd: f64::MAX,
         };
         let mut problems = Vec::new();
@@ -373,7 +395,6 @@ impl ModelArgs {
                 problems.push(format!("{what} is 0"));
             }
         }
-        // Configuring a model is the operator's explicit opt-in.
         let permit = DispatchPolicy {
             manifest_allows: true,
             operator_allows: true,
@@ -404,8 +425,6 @@ impl ModelArgs {
     }
 }
 
-/// Holds a provider that meters in its own units to the call and token caps
-/// as well.
 struct Budgeted {
     inner: Arc<dyn ChatModel>,
     ledger: Arc<BudgetLedger>,
@@ -424,7 +443,6 @@ impl ChatModel for Budgeted {
             u64::from(request.max_output_tokens),
             &price,
         )?;
-        // A failed call keeps its worst case, as it may have been billed.
         let response = self.inner.complete(request).await?;
         self.ledger.settle(
             reservation,
@@ -436,7 +454,6 @@ impl ChatModel for Budgeted {
     }
 }
 
-/// A chat model with at most `n` calls in flight.
 struct Limited {
     inner: Arc<dyn ChatModel>,
     slots: Semaphore,

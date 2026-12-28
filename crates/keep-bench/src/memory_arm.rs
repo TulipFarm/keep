@@ -1,15 +1,3 @@
-//! The Keep Memory (M) arm.
-//!
-//! A deterministic, model-free curator writes the visible history into a
-//! Memory tree, and `memory.context` assembles the standing context block
-//! under the manifest's `standing_tokens` budget. The representation arms
-//! write byte-identical Markdown and differ only in how it is stored
-//! (whole-file raw text, sections, or sections plus bullets), which also
-//! decides the units an excerpt can keep together.
-//!
-//! The curator is a stand-in for a model-driven one: it measures the
-//! storage, selection and budget machinery, not curation quality.
-
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -32,15 +20,11 @@ pub const CURATOR_METHOD: &str = "rule-curator-v1";
 const TREE: &str = "bench";
 const SCOPE: &str = "user:bench";
 
-/// Rendered bytes a notes file may reach before the curator starts another.
 const FILE_SOFT_BYTES: usize = 7 * 1024;
-/// Lines per notes file, so bullet entries stay under the per-file limit.
 const FILE_MAX_LINES: usize = 96;
-/// Longest single remembered line.
 const LINE_MAX_BYTES: usize = 480;
 const PROFILE_HEADING: &str = "# Prompt essentials\n";
 
-/// First-person statements the curator treats as standing preferences.
 const PROFILE_CUES: &[&str] = &[
     "i prefer",
     "i like",
@@ -76,7 +60,6 @@ pub fn method(r: Representation, standing_tokens: usize) -> String {
     )
 }
 
-/// One curated line and the turn it came from, as a byte span of its file.
 #[derive(Clone, Debug)]
 struct Span {
     start: usize,
@@ -122,22 +105,17 @@ struct Curated {
     remembered_turns: usize,
 }
 
-/// One remembered line of the curated tree and the turn it came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemoryEntry {
     pub turn_id: String,
-    /// The line as the tree stores it, without its list marker.
     pub line: String,
 }
 
-/// Tokens the Knowledge table of contents costs inside the Memory context
-/// block, framing included, exactly as `memory.context` charges it.
 pub fn toc_block_tokens(toc: &str, tokenizer: &dyn Tokenizer) -> usize {
     let body = serde_json::json!({ "text": toc });
     tokenizer.count(&format!("\n{LABEL_KNOWLEDGE}\n{body}"))
 }
 
-/// Curated trees, reused while questions share a history and visibility.
 #[derive(Default)]
 pub struct MemoryArm {
     cache: HashMap<(String, usize, Representation), Curated>,
@@ -153,7 +131,6 @@ impl MemoryArm {
         let (sessions, _) = history.visible_sessions(query.asked_at);
         let key = (history.id.clone(), sessions.len(), representation);
         if !self.cache.contains_key(&key) {
-            // Histories are processed one at a time; keep only the current one.
             self.cache.retain(|k, _| k.0 == history.id);
             let c = curate(&sessions, representation)
                 .await
@@ -163,8 +140,6 @@ impl MemoryArm {
         Ok(&self.cache[&key])
     }
 
-    /// Every line the curator kept for what was visible when `query` was
-    /// asked, in tree order (oldest file first).
     pub async fn entries(
         &mut self,
         representation: Representation,
@@ -197,9 +172,6 @@ impl MemoryArm {
         .await
     }
 
-    /// The Memory context with `toc` offered for its Knowledge contents
-    /// slot. The returned bundle splits its standing tokens into the
-    /// `memory` block and, when it was included, the `knowledge-toc` block.
     pub async fn build_with_toc(
         &mut self,
         representation: Representation,
@@ -293,13 +265,10 @@ impl MemoryArm {
     }
 }
 
-/// Directory of the Memory profile files the fact arms write.
 pub const PREFERENCE_DIR: &str = "/profile/preferences";
-/// Heading of the preference profile, in Memory and in the context.
 pub const PREFERENCE_HEADING: &str = "# User preferences, habits and opinions";
 pub const PREFERENCE_METHOD: &str = "extracted-preferences-v1";
 
-/// One line of the preference profile and the turns that state it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProfileLine {
     pub date: Option<DateTime<Utc>>,
@@ -307,7 +276,6 @@ pub struct ProfileLine {
     pub turns: Vec<String>,
 }
 
-/// The preference profile as shown for one question.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProfileBlock {
     pub text: String,
@@ -316,15 +284,6 @@ pub struct ProfileBlock {
     pub lines: usize,
 }
 
-/// Write `lines` (oldest first) into a Memory tree as dated bullets, a new
-/// file each time one passes the per-file size, then read the tree back
-/// and show it within `budget` tokens. A repeated statement keeps only its
-/// newest line. When everything does not fit, lines are chosen by BM25
-/// relevance to `query` (newest first among equals) and shown in date
-/// order. Empty when there is nothing to show or nothing fits.
-///
-/// The block is rendered compactly rather than through `memory.context`,
-/// whose framing would take most of a few-hundred-token budget.
 pub async fn preference_profile(
     lines: &[ProfileLine],
     budget: usize,
@@ -426,7 +385,6 @@ pub async fn preference_profile(
         text.push_str(&stored[i]);
         out.turns.extend(newest[i].turns.iter().cloned());
     }
-    // Joined counts can exceed the parts; drop the oldest until it fits.
     let mut chosen = chosen;
     while tokenizer.count(&text) > budget && !chosen.is_empty() {
         chosen.remove(0);
@@ -528,7 +486,6 @@ async fn curate(sessions: &[&Session], r: Representation) -> keep_memory::Result
 
     let svc = new_service();
     let limits = *svc.limits();
-    // Keep the newest lines of the profile within one file.
     while profile.text.len() > FILE_SOFT_BYTES && !profile.spans.is_empty() {
         let first = profile.spans.remove(0);
         let cut = first.end - first.start;
@@ -539,7 +496,6 @@ async fn curate(sessions: &[&Session], r: Representation) -> keep_memory::Result
             sp.end -= cut;
         }
     }
-    // Evict the oldest notes files until the tree is within its limits.
     let has_profile = !profile.spans.is_empty();
     let reserved = usize::from(has_profile);
     let mut bytes = if has_profile { profile.text.len() } else { 0 };
@@ -568,7 +524,6 @@ async fn curate(sessions: &[&Session], r: Representation) -> keep_memory::Result
     if has_profile {
         ordered.push(&profile);
     }
-    // Creation follows time so recency ranking matches the history.
     ordered.sort_by_key(|d| d.updated.unwrap_or_else(epoch));
     let mut spans = HashMap::new();
     let mut entries = Vec::new();

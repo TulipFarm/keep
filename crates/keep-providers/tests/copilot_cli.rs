@@ -1,5 +1,3 @@
-//! The Copilot CLI provider against a fake `copilot` executable: no real
-//! model is called.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -19,8 +17,6 @@ fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/copilot-cli-sample.jsonl")
 }
 
-/// A fake CLI that records its stdin, arguments, working directory and call
-/// count, then runs `body`.
 fn fake_cli(dir: &Path, body: &str) -> PathBuf {
     let d = dir.display();
     let script = format!(
@@ -119,7 +115,6 @@ async fn prompts_with_shell_metacharacters_and_large_size_arrive_verbatim_on_std
     let args = std::fs::read_to_string(dir.path().join("args.txt")).unwrap();
     assert!(!args.contains("HOME") && !args.contains("filler"));
     assert!(args.lines().any(|a| a == "--available-tools=none"));
-    // Ran in an empty directory under the configured root, removed afterwards.
     let cwd = std::fs::read_to_string(dir.path().join("cwd.txt")).unwrap();
     let cwd = PathBuf::from(cwd.trim());
     assert!(cwd.starts_with(dir.path().join("work").canonicalize().unwrap()));
@@ -141,12 +136,10 @@ async fn prompts_with_shell_metacharacters_and_large_size_arrive_verbatim_on_std
 async fn stops_dispatching_once_the_credit_cap_would_be_crossed() {
     let dir = tempfile::tempdir().unwrap();
     let cli = fake_cli(dir.path(), &format!("cat \"{}\"", fixture().display()));
-    // Worst case per call: (1000 + 2000) * 0.1/1k + 200 * 0.5/1k = 0.4.
     let model = chat(dir.path(), cli, 0.9);
     let req = request("s", "u");
     model.complete(&req).await.unwrap();
     model.complete(&req).await.unwrap();
-    // 2 * 0.2672 charged; another 0.4 would cross 0.9.
     let err = model.complete(&req).await.unwrap_err();
     assert!(
         matches!(err, ProviderError::BudgetExhausted { .. }),
@@ -178,7 +171,6 @@ async fn systematic_failures_stop_the_provider_without_further_spawns() {
     let again = model.complete(&request("s", "u")).await.unwrap_err();
     assert!(matches!(again, ProviderError::DispatchRefused { .. }));
     assert_eq!(calls(dir.path()), 1);
-    // The CLI never reached a model, so nothing stays charged.
     assert_eq!(model.ledger().usage().charged(), 0.0);
 }
 
@@ -192,7 +184,6 @@ async fn an_empty_answer_is_an_explicit_error_and_a_hung_cli_times_out() {
     let model = chat(dir.path(), cli, 10.0);
     let err = model.complete(&request("s", "u")).await.unwrap_err();
     assert!(matches!(err, ProviderError::Malformed { .. }), "{err}");
-    // The model was called but reported no charge: the worst case is kept.
     assert!((model.ledger().usage().unsettled - 0.4).abs() < 1e-9);
 
     let dir = tempfile::tempdir().unwrap();

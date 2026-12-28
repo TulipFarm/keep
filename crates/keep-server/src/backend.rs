@@ -1,7 +1,3 @@
-//! Where tool calls run: in this process ([`KeepService`]) or on a shared
-//! `keep serve` daemon ([`HttpBackend`]). The MCP front end talks to either
-//! through [`Backend`], so both expose the same tools and error codes.
-
 use std::path::Path;
 use std::time::Duration;
 
@@ -11,16 +7,20 @@ use serde_json::{Value, json};
 
 use crate::api::{tool, unknown_tool};
 use crate::error::{ApiError, ErrorCode};
+use crate::recovery::{LocalKeep, Trigger};
 use crate::service::KeepService;
 
-/// Header carrying a random id per client process, so a daemon can tell
-/// sessions apart (for example for per-session evidence budgets).
 pub const SESSION_HEADER: &str = "x-keep-session";
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
+pub const INIT_TOOL: &str = "keep_init";
 
 #[async_trait]
 pub trait Backend: Send + Sync {
-    /// Run one tool. `args` is the tool's JSON arguments, or `null`.
     async fn call(&self, tool: &str, args: Value) -> Result<Value, ApiError>;
+
+    fn can_init(&self) -> bool {
+        false
+    }
 }
 
 #[async_trait]
@@ -30,8 +30,6 @@ impl Backend for KeepService {
     }
 }
 
-/// Default scope fields a client fills in when a call leaves them out.
-/// Unset fields fall through to the daemon's own defaults.
 #[derive(Clone, Debug, Default)]
 pub struct ScopeDefaults {
     pub user: Option<String>,
@@ -59,20 +57,16 @@ impl ScopeDefaults {
     }
 }
 
-/// Forwards every call to `POST {base}/v1/{area}/{op}` on a `keep serve`
-/// daemon, and turns its error bodies back into [`ApiError`]s.
 pub struct HttpBackend {
     client: reqwest::Client,
     base: String,
     token: Option<String>,
     session: String,
     defaults: ScopeDefaults,
+    local: Option<LocalKeep>,
 }
 
 impl HttpBackend {
-    /// `base` is the daemon's URL, such as `http://127.0.0.1:7357`.
-    /// `ca_pem` adds a trusted root, for a daemon with a private
-    /// certificate.
     pub fn new(
         base: &str,
         token: Option<String>,
@@ -97,11 +91,17 @@ impl HttpBackend {
         }
         Ok(Self {
             client: builder.build()?,
+            local: LocalKeep::serving(&base),
             base,
             token,
             session: uuid::Uuid::new_v4().simple().to_string(),
             defaults,
         })
+    }
+
+    pub fn without_recovery(mut self) -> Self {
+        self.local = None;
+        self
     }
 
     pub fn base(&self) -> &str {
@@ -119,14 +119,41 @@ impl HttpBackend {
         req
     }
 
-    /// `GET /v1/health`: the daemon's storage, scope defaults and version.
     pub async fn health(&self) -> Result<Value, ApiError> {
         let res = self
             .request(reqwest::Method::GET, "/v1/health")
+            .timeout(HEALTH_TIMEOUT)
             .send()
             .await
             .map_err(|e| self.unreachable(&e))?;
         decode(res).await
+    }
+
+    async fn init(&self, local: &LocalKeep) -> Result<Value, ApiError> {
+        let actions = local.recover(Trigger::Init { fresh: false }).await?;
+        let checked = self.request(reqwest::Method::GET, "/v1/tools").send().await;
+        decode(checked.map_err(|e| self.unreachable(&e))?).await?;
+        let health = self.health().await?;
+        Ok(json!({
+            "status": "ready",
+            "actions": actions,
+            "url": self.base,
+            "storage": health["storage"],
+            "version": health["version"],
+        }))
+    }
+
+    async fn forward(&self, path: &str, args: &Value) -> Result<Value, Failure> {
+        let sent = self
+            .request(reqwest::Method::POST, path)
+            .json(args)
+            .send()
+            .await;
+        match sent {
+            Ok(res) => decode(res).await.map_err(Failure::Answered),
+            Err(e) if e.is_connect() => Err(Failure::NotSent(self.unreachable(&e))),
+            Err(e) => Err(Failure::Answered(self.unreachable(&e))),
+        }
     }
 
     fn unreachable(&self, e: &reqwest::Error) -> ApiError {
@@ -145,9 +172,21 @@ impl HttpBackend {
     }
 }
 
+enum Failure {
+    NotSent(ApiError),
+    Answered(ApiError),
+}
+
 #[async_trait]
 impl Backend for HttpBackend {
+    fn can_init(&self) -> bool {
+        self.local.is_some()
+    }
+
     async fn call(&self, name: &str, mut args: Value) -> Result<Value, ApiError> {
+        if let (INIT_TOOL, Some(local)) = (name, &self.local) {
+            return self.init(local).await;
+        }
         let Some(spec) = tool(name) else {
             return Err(unknown_tool(name));
         };
@@ -155,13 +194,30 @@ impl Backend for HttpBackend {
             args = json!({});
         }
         self.defaults.apply(&mut args);
-        let res = self
-            .request(reqwest::Method::POST, &spec.http_path())
-            .json(&args)
-            .send()
-            .await
-            .map_err(|e| self.unreachable(&e))?;
-        decode(res).await
+        let path = spec.http_path();
+        let (error, safe_to_repeat) = match self.forward(&path, &args).await {
+            Ok(v) => return Ok(v),
+            Err(Failure::NotSent(e)) => (e, true),
+            Err(Failure::Answered(e)) => (e, spec.read_only),
+        };
+        let Some(local) = &self.local else {
+            return Err(error);
+        };
+        if error.code != ErrorCode::Unavailable {
+            return Err(error);
+        }
+        let repaired = !local.recover(Trigger::Call).await?.is_empty();
+        if !safe_to_repeat {
+            return Err(if repaired {
+                error.with_reason("RECOVERED_RETRY")
+            } else {
+                error
+            });
+        }
+        match self.forward(&path, &args).await {
+            Ok(v) => Ok(v),
+            Err(Failure::NotSent(e) | Failure::Answered(e)) => Err(e),
+        }
     }
 }
 

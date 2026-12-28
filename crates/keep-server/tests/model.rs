@@ -1,7 +1,3 @@
-//! Model-backed extraction and `knowledge_summarize`, with offline models:
-//! an in-process mock, and a local OpenAI-compatible HTTP stub reached
-//! through the server's own model configuration.
-
 use std::sync::{Arc, Mutex};
 
 use axum::Json;
@@ -25,8 +21,6 @@ fn with_model(model: Option<ModelSetup>) -> KeepService {
     KeepService::in_memory(opts)
 }
 
-/// Answers a fact-extraction prompt with [`FACTS`] and anything else with
-/// [`SUMMARY`].
 fn reply_for(system: &str) -> String {
     if system.contains("summary") {
         SUMMARY.into()
@@ -111,7 +105,6 @@ async fn a_configured_model_extracts_facts_and_summarizes() {
         .unwrap();
     assert_eq!(s["summary"], SUMMARY);
 
-    // A source the scope cannot read looks exactly like a missing one.
     let other = json!({ "user": "alex", "project": "other" });
     for id in ["runbook", "missing"] {
         let e = svc
@@ -125,7 +118,6 @@ async fn a_configured_model_extracts_facts_and_summarizes() {
         assert_eq!(e.message, format!("source {id:?}"));
     }
 
-    // So does a source outside the request's allowlists.
     for allow in [
         json!({ "source_ids": ["other"] }),
         json!({ "source_ids": [] }),
@@ -195,7 +187,6 @@ async fn model_failures_are_explicit_enrichment_states() {
     let svc = with_model(Some(broken));
     let ingested = ingest_runbook(&svc).await;
     assert_eq!(ingested["enrichment"]["state"], "failed", "{ingested}");
-    // The text itself stays searchable.
     let found = svc
         .call(
             "knowledge_search",
@@ -272,7 +263,6 @@ async fn the_server_reaches_an_openai_compatible_endpoint_with_a_budget() {
         model_timeout_secs: 5,
         model_concurrency: 2,
         model_reply_tokens: 256,
-        // One extraction and one summary, then the budget is spent.
         model_budget_calls: 2,
         model_budget_input_tokens: 100_000,
         model_budget_output_tokens: 100_000,

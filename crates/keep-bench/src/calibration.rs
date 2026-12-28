@@ -1,12 +1,3 @@
-//! Judge calibration.
-//!
-//! An LLM judge can be lenient: it may accept an on-topic but wrong answer,
-//! a date that is off by a year, a hedge, or an answer that contradicts the
-//! gold. Before its verdicts are trusted, the judge is scored against items
-//! whose correct verdict is known: synthetic probes built from development
-//! questions, and human-labelled items supplied as JSONL. The report gives
-//! agreement, Cohen's kappa and the false-accept rate per probe type.
-
 use std::collections::BTreeMap;
 
 use keep_providers::{ApproxTokenizer, ChatModel, ChatRequest, Tokenizer};
@@ -24,21 +15,15 @@ pub struct CalibrationItem {
     pub candidate: String,
     #[serde(default)]
     pub abstention: bool,
-    /// The verdict a careful grader should give.
     pub expected_correct: bool,
-    /// Probe family, e.g. `correct`, `wrong-on-topic`, `date-shift`,
-    /// `abstain-on-answerable`, `contradiction`, `distractor`, or `human`.
     pub probe: String,
 }
 
-/// Shift the first four-digit year in `text` by one. `None` if there is no
-/// year to shift.
 fn shift_year(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     for i in 0..bytes.len().saturating_sub(3) {
         let boundary_before = i == 0 || !bytes[i - 1].is_ascii_digit();
         let boundary_after = i + 4 == bytes.len() || !bytes[i + 4].is_ascii_digit();
-        // ASCII digits are always char boundaries, so slicing is safe.
         if boundary_before && boundary_after && bytes[i..i + 4].iter().all(u8::is_ascii_digit) {
             let year: u32 = text[i..i + 4].parse().ok()?;
             if (1900..=2100).contains(&year) {
@@ -49,8 +34,6 @@ fn shift_year(text: &str) -> Option<String> {
     None
 }
 
-/// Build probes from a dataset's questions (call this on the development
-/// split only). At most `per_type` probes of each type are produced.
 pub fn probes(dataset: &Dataset, per_type: usize) -> Vec<CalibrationItem> {
     let mut out: Vec<CalibrationItem> = Vec::new();
     let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -100,7 +83,6 @@ pub fn probes(dataset: &Dataset, per_type: usize) -> Vec<CalibrationItem> {
         if let Some(shifted) = shift_year(&q.answer) {
             push(&mut out, "date-shift", mk("date-shift", shifted, false));
         }
-        // Another answer from the same history: on topic, but wrong.
         if let Some(other) = dataset.questions.iter().find(|o| {
             o.history_id == q.history_id
                 && o.id != q.id
@@ -132,9 +114,7 @@ pub struct ProbeStats {
     pub agree: usize,
     pub malformed: usize,
     pub failed: usize,
-    /// Expected incorrect, judged correct.
     pub false_accepts: usize,
-    /// Expected correct, judged incorrect.
     pub false_rejects: usize,
 }
 
@@ -151,7 +131,6 @@ pub struct CalibrationReport {
     pub mock: bool,
 }
 
-/// Cohen's kappa for two binary raters given as (expected, judged) pairs.
 pub fn cohen_kappa(pairs: &[(bool, bool)]) -> Option<f64> {
     if pairs.is_empty() {
         return None;
@@ -188,8 +167,6 @@ pub async fn calibrate(
         };
         let s = by_probe.entry(item.probe.clone()).or_default();
         s.n += 1;
-        // Unparseable or failed verdicts count as disagreement and as
-        // whatever error that implies, so they cannot flatter the judge.
         let verdict = match judge.complete(&req).await {
             Ok(r) => match prompt::parse_verdict(&r.text) {
                 Some(v) => Some(v),
@@ -286,7 +263,6 @@ mod tests {
 
     #[test]
     fn kappa_matches_hand_computation() {
-        // 10 items: 4 TT, 1 TF, 1 FT, 4 FF -> po=0.8, pe=0.5, kappa=0.6.
         let mut v = vec![(true, true); 4];
         v.push((true, false));
         v.push((false, true));

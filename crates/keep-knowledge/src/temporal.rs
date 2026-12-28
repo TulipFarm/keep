@@ -1,22 +1,10 @@
-//! Bi-temporal reads.
-//!
-//! Two clocks are kept apart. *World time* (`valid_from`/`valid_to`) says when
-//! a statement was true. *System time* (`recorded_at`/`invalidated_at`) says
-//! when the ledger believed it. "What did we know on 1 March?" fixes system
-//! time; "where did Mira live on 1 March?" fixes world time. Both bounds are
-//! half-open: `from <= t < to`.
-
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Chunk, Evidence, Fact, FactVersion, Time, TimeBasis};
 
-/// A point-in-time read. `None` means "now" for `known_at` and "any time"
-/// for `valid_at`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AsOf {
-    /// System time: only what the ledger had recorded by then.
     pub known_at: Option<Time>,
-    /// World time: only statements true at that instant.
     pub valid_at: Option<Time>,
 }
 
@@ -44,7 +32,6 @@ impl AsOf {
     }
 }
 
-/// The version of a fact the ledger held at `known_at`.
 pub fn version_known_at(fact: &Fact, known_at: Option<Time>) -> Option<&FactVersion> {
     match known_at {
         None => fact.current(),
@@ -56,13 +43,10 @@ pub fn version_known_at(fact: &Fact, known_at: Option<Time>) -> Option<&FactVers
     }
 }
 
-/// Whether a version's world-time window contains `t`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ValidMatch {
     Inside,
-    /// Not closed before `t`, but the start is unknown or only observed
-    /// later than `t`. Returned with a label rather than hidden.
     StartUnknown,
     Outside,
 }
@@ -74,19 +58,15 @@ pub fn valid_match(v: &FactVersion, t: Time) -> ValidMatch {
     match (v.valid_from, v.valid_from_basis) {
         (None, _) | (_, TimeBasis::Unknown) => ValidMatch::StartUnknown,
         (Some(from), _) if from <= t => ValidMatch::Inside,
-        // Explicit start after t: definitely not yet true.
         (Some(_), TimeBasis::Explicit) => ValidMatch::Outside,
-        // Observed later than t: we only know it was true by then.
         (Some(_), _) => ValidMatch::Outside,
     }
 }
 
-/// A fact as seen by one read.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FactAsOf {
     pub version: FactVersion,
     pub valid: Option<ValidMatch>,
-    /// Evidence the ledger had recorded by `known_at`.
     pub evidence: Vec<Evidence>,
 }
 
@@ -115,8 +95,6 @@ pub fn fact_as_of(fact: &Fact, as_of: AsOf) -> Option<FactAsOf> {
     })
 }
 
-/// Whether a raw chunk is visible to a read. Chunks are observations, so
-/// world time filters out ones that happened after `valid_at`.
 pub fn chunk_visible(chunk: &Chunk, as_of: AsOf) -> bool {
     as_of.known_at.is_none_or(|t| chunk.recorded_at <= t)
         && as_of
@@ -180,7 +158,6 @@ mod tests {
 
     #[test]
     fn system_time_selects_the_version_believed_then() {
-        // Recorded day 2 as open; on day 10 we learned it ended on day 8.
         let f = fact(vec![
             version(1, 2, None, 2, Some(10)),
             version(2, 2, Some(8), 10, None),
@@ -190,11 +167,9 @@ mod tests {
         assert_eq!(version_known_at(&f, Some(t(10))).unwrap().version, 2);
         assert_eq!(version_known_at(&f, None).unwrap().version, 2);
 
-        // On day 9 we still believed it held on day 9; today we know it did not.
         assert!(fact_as_of(&f, AsOf::both(t(9), t(9))).is_some());
         assert!(fact_as_of(&f, AsOf::both(t(11), t(9))).is_none());
         assert!(fact_as_of(&f, AsOf::valid_at(t(5))).is_some());
-        // Before the observation the fact is not asserted.
         assert!(fact_as_of(&f, AsOf::valid_at(t(1))).is_none());
     }
 
@@ -210,7 +185,6 @@ mod tests {
     #[test]
     fn evidence_recorded_later_is_invisible_to_earlier_reads() {
         let f = fact(vec![version(1, 1, None, 1, None)]);
-        // Version recorded day 1 but its only evidence day 2.
         assert!(fact_as_of(&f, AsOf::known_at(t(1))).is_none());
         assert!(fact_as_of(&f, AsOf::known_at(t(2))).is_some());
     }

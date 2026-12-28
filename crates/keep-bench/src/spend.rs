@@ -1,18 +1,3 @@
-//! A persistent spend ledger shared by every USD-metered run.
-//!
-//! Each run's own [`keep_providers::BudgetLedger`] stops it at its cost cap:
-//! the manifest's `max_cost_usd`, or `--max-run-usd` when that is lower. This
-//! ledger bounds the total across runs: before any call, a run reserves its
-//! full cost cap here, and is refused if settled spend plus every open
-//! reservation plus this one would cross the cap. When
-//! the run ends, the reservation is settled to what its budget ledger
-//! actually charged.
-//!
-//! The file is append-only JSON lines, so it doubles as a per-run spend
-//! report. A run that dies without settling (a killed process) leaves its
-//! full reservation open, which keeps the cap safe; `keep-bench spend settle`
-//! closes it by hand once the real charge is known.
-
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -50,7 +35,6 @@ pub struct RunSpend {
     pub kind: String,
     pub manifest_id: String,
     pub reserved_usd: f64,
-    /// `None` while the reservation is open.
     pub spent_usd: Option<f64>,
 }
 
@@ -63,7 +47,6 @@ pub struct SpendStatus {
 }
 
 impl SpendStatus {
-    /// Settled spend plus every open reservation.
     pub fn committed_usd(&self) -> f64 {
         self.settled_usd + self.open_reserved_usd
     }
@@ -76,7 +59,6 @@ pub struct SpendLedger {
     run_cap_usd: Option<f64>,
 }
 
-/// Holds the ledger's lock file for one read-modify-append.
 struct Lock(PathBuf);
 
 impl Lock {
@@ -131,8 +113,6 @@ impl SpendLedger {
         })
     }
 
-    /// Lower every run's cost cap to `usd` when it is below the manifest's
-    /// `max_cost_usd`. It never raises a manifest's cap.
     pub fn with_run_cap(mut self, usd: Option<f64>) -> anyhow::Result<Self> {
         if let Some(usd) = usd {
             anyhow::ensure!(
@@ -144,7 +124,6 @@ impl SpendLedger {
         Ok(self)
     }
 
-    /// The cost cap a run with this manifest cap is held to.
     pub fn run_cap(&self, manifest_max_cost_usd: f64) -> f64 {
         self.run_cap_usd
             .map_or(manifest_max_cost_usd, |c| c.min(manifest_max_cost_usd))
@@ -210,7 +189,6 @@ impl SpendLedger {
         }
         Ok(SpendStatus {
             cap_usd: self.cap_usd,
-            // An empty f64 sum is -0.0; adding 0.0 keeps reports at "$0.00".
             settled_usd: runs.iter().filter_map(|r| r.spent_usd).sum::<f64>() + 0.0,
             open_reserved_usd: runs
                 .iter()
@@ -226,7 +204,6 @@ impl SpendLedger {
         self.status_of(&self.read()?)
     }
 
-    /// Reserve `amount_usd` for a run, or refuse if the cap would be crossed.
     pub fn reserve(
         &self,
         id: &str,
@@ -264,7 +241,6 @@ impl SpendLedger {
         })
     }
 
-    /// Close an open reservation at the actual spend.
     pub fn settle(&self, id: &str, spent_usd: f64, note: Option<String>) -> anyhow::Result<()> {
         anyhow::ensure!(
             spent_usd.is_finite() && spent_usd >= 0.0,
@@ -287,8 +263,6 @@ impl SpendLedger {
         })
     }
 
-    /// Reserve, and settle automatically from `budget` when the guard drops,
-    /// on success, error or panic alike.
     pub fn guard(
         &self,
         id: &str,
@@ -307,9 +281,6 @@ impl SpendLedger {
     }
 }
 
-/// Settles its reservation to the budget ledger's charged cost on drop. The
-/// budget ledger counts in-flight and failed calls at their worst case, so
-/// the settled figure never under-reports spend.
 pub struct SpendGuard {
     ledger: SpendLedger,
     id: String,
@@ -382,7 +353,6 @@ mod tests {
         ledger.reserve("b", "run", "m", "h", 50.0).unwrap();
         let s = ledger.status().unwrap();
         assert_eq!((s.settled_usd, s.open_reserved_usd), (12.5, 50.0));
-        // Exactly reaching the cap is allowed; one cent over is not.
         ledger.reserve("c", "run", "m", "h", 37.5).unwrap();
         assert!(ledger.reserve("d", "run", "m", "h", 0.01).is_err());
         assert!(ledger.settle("a", 1.0, None).is_err(), "settles once");

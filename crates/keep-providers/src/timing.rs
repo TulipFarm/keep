@@ -1,12 +1,6 @@
-//! Opt-in phase timings for finding slow paths.
-//!
-//! Off unless `KEEP_TIMINGS=1` is set or [`set_enabled`] is called. Only
-//! phase names, call counts, item counts and durations are kept; never any
-//! text. When off, a [`span`] costs one relaxed atomic load.
-
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const UNKNOWN: u8 = 0;
@@ -14,7 +8,10 @@ const OFF: u8 = 1;
 const ON: u8 = 2;
 
 static STATE: AtomicU8 = AtomicU8::new(UNKNOWN);
+static SINK: OnceLock<Sink> = OnceLock::new();
 static STATS: Mutex<BTreeMap<&'static str, Stat>> = Mutex::new(BTreeMap::new());
+
+pub type Sink = Box<dyn Fn(&'static str, Duration, u64) + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stat {
@@ -39,7 +36,14 @@ pub fn set_enabled(on: bool) {
     STATE.store(if on { ON } else { OFF }, Ordering::Relaxed);
 }
 
+pub fn set_sink(sink: Sink) -> bool {
+    SINK.set(sink).is_ok()
+}
+
 pub fn record(phase: &'static str, elapsed: Duration, items: u64) {
+    if let Some(sink) = SINK.get() {
+        sink(phase, elapsed, items);
+    }
     if !enabled() {
         return;
     }
@@ -50,7 +54,6 @@ pub fn record(phase: &'static str, elapsed: Duration, items: u64) {
     s.total += elapsed;
 }
 
-/// Times from creation to drop and records under `phase`.
 #[must_use = "a span records when it is dropped"]
 pub struct Span {
     phase: &'static str,
@@ -59,7 +62,6 @@ pub struct Span {
 }
 
 impl Span {
-    /// Number of items (texts, rows, points) this call handled.
     pub fn items(mut self, n: usize) -> Self {
         self.items = n as u64;
         self
@@ -77,18 +79,16 @@ impl Drop for Span {
 pub fn span(phase: &'static str) -> Span {
     Span {
         phase,
-        start: enabled().then(Instant::now),
+        start: (enabled() || SINK.get().is_some()).then(Instant::now),
         items: 0,
     }
 }
 
-/// Every phase recorded since the last [`take`], sorted by name.
 pub fn take() -> Vec<(&'static str, Stat)> {
     let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
     std::mem::take(&mut *stats).into_iter().collect()
 }
 
-/// One line per phase: calls, items, total and per-item time.
 pub fn render(stats: &[(&'static str, Stat)]) -> String {
     let mut out = String::new();
     for (phase, s) in stats {

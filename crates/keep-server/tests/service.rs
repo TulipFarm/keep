@@ -1,7 +1,3 @@
-//! The service layer, end to end: in memory always, and against Postgres
-//! (pgvector) and Postgres + Qdrant when `KEEP_TEST_POSTGRES_URL` and
-//! `KEEP_TEST_QDRANT_URL` are set.
-
 use keep_server::budget::BudgetPer;
 use keep_server::config::{EmbedderKind, ServiceArgs, StorageProfile};
 use keep_server::{ErrorCode, KeepService, Scope, ServiceOptions};
@@ -37,10 +33,7 @@ async fn err(svc: &KeepService, tool: &str, args: Value) -> keep_server::ApiErro
     }
 }
 
-/// Two agents sharing a project scope, a second project, and the user's
-/// personal scope, through every tool.
 async fn shared_memory_scenario(svc: &KeepService) {
-    // Agent A creates a file; agent B, in the same scope, reads it.
     let created = ok(
         svc,
         "memory_write",
@@ -61,7 +54,6 @@ async fn shared_memory_scenario(svc: &KeepService) {
     assert_eq!(rev1, created["revisionId"]);
     assert!(!read["entries"].as_array().unwrap().is_empty());
 
-    // Overwriting without a revision is a conflict that carries the head.
     let e = err(
         svc,
         "memory_write",
@@ -72,7 +64,6 @@ async fn shared_memory_scenario(svc: &KeepService) {
     assert_eq!(e.reason.as_deref(), Some("EXPECTED_REVISION_REQUIRED"));
     assert_eq!(e.details.as_ref().unwrap()["current"]["revisionId"], rev1);
 
-    // Compare-and-swap: the first writer wins, the stale one conflicts.
     let second = ok(
         svc,
         "memory_write",
@@ -92,7 +83,6 @@ async fn shared_memory_scenario(svc: &KeepService) {
     assert_eq!(e.reason.as_deref(), Some("VERSION_CONFLICT"));
     assert_eq!(e.details.as_ref().unwrap()["current"]["revisionId"], rev2);
 
-    // History, then undo back to the first text.
     let history = ok(
         svc,
         "memory_history",
@@ -114,7 +104,6 @@ async fn shared_memory_scenario(svc: &KeepService) {
     .await;
     assert!(read["text"].as_str().unwrap().contains("Tuesdays"));
 
-    // The project's context shows the file; another project's does not.
     let ctx = ok(svc, "memory_context", json!({ "scope": api() })).await;
     assert!(ctx["text"].as_str().unwrap().contains("Tuesdays"));
     assert!(ctx["tokens"].as_u64().unwrap() <= 4096);
@@ -131,14 +120,12 @@ async fn shared_memory_scenario(svc: &KeepService) {
             .contains("/topics/deploys.md")
     );
 
-    // Knowledge: each project writes its own partition; the personal
-    // partition is visible from every project of the user.
     let billing = ok(
         svc,
         "knowledge_ingest",
         json!({ "scope": api(), "source_id": "billing-runbook", "collection": "runbooks",
                 "title": "Billing runbook",
-                "text": "The billing service is deployed with Argo CD. Invoices are retried three times.",
+                "text": "The billing service is deployed with Argo CD. Bills are retried three times.",
                 "occurred_at": "2025-01-10" }),
     )
     .await;
@@ -146,7 +133,6 @@ async fn shared_memory_scenario(svc: &KeepService) {
     assert!(billing["report"]["chunks_added"].as_u64().unwrap() > 0);
     assert_eq!(billing["captured"], true);
     assert_eq!(billing["enrichment"]["state"], "complete", "{billing}");
-    // A write skips finished jobs, so it reports no `succeeded` count.
     assert!(
         billing["enrichment"]["jobs"].get("succeeded").is_none(),
         "{billing}"
@@ -206,14 +192,12 @@ async fn shared_memory_scenario(svc: &KeepService) {
         "personal knowledge is visible from a project: {tabs}"
     );
 
-    // Fetch a hit's evidence; the other project cannot.
     let id = found["hits"][0]["item"]["id"].as_str().unwrap().to_owned();
     let fetched = ok(svc, "knowledge_fetch", json!({ "scope": api(), "id": id })).await;
     assert!(!fetched["text"].as_str().unwrap().is_empty());
     let e = err(svc, "knowledge_fetch", json!({ "scope": web(), "id": id })).await;
     assert_eq!(e.code, ErrorCode::NotFound);
 
-    // Citations resolve a hit to its quoted span, within the scope only.
     let cited = ok(svc, "knowledge_cite", json!({ "scope": api(), "id": id })).await;
     let citation = &cited["citations"][0];
     assert_eq!(citation["source_id"], "billing-runbook", "{cited}");
@@ -221,7 +205,6 @@ async fn shared_memory_scenario(svc: &KeepService) {
     let e = err(svc, "knowledge_cite", json!({ "scope": web(), "id": id })).await;
     assert_eq!(e.code, ErrorCode::NotFound);
 
-    // The graph around the user, from the personal fact.
     let walked = ok(
         svc,
         "knowledge_traverse",
@@ -238,7 +221,6 @@ async fn shared_memory_scenario(svc: &KeepService) {
     .await;
     assert_eq!(e.code, ErrorCode::Invalid);
 
-    // Rebuilding the projection re-indexes everything and search still works.
     let rebuilt = ok(
         svc,
         "knowledge_rebuild_projection",
@@ -255,14 +237,12 @@ async fn shared_memory_scenario(svc: &KeepService) {
     .await;
     assert!(hits(&again).contains(&"billing-runbook".to_owned()));
 
-    // The index lists this project's and the personal collections.
     let index = ok(svc, "knowledge_index", json!({ "scope": api() })).await;
     assert_eq!(index["coverage"]["sources"], 2, "{index}");
     assert!(index["text"].as_str().unwrap().contains("runbooks"));
     let ctx = ok(svc, "memory_context", json!({ "scope": api() })).await;
     assert_eq!(ctx["knowledgeIncluded"], true, "{ctx}");
 
-    // Enrichment status counts only the scope's own jobs.
     let api_status = ok(svc, "knowledge_status", json!({ "scope": api() })).await;
     assert_eq!(
         api_status["enrichment"]["state"], "complete",
@@ -279,7 +259,6 @@ async fn shared_memory_scenario(svc: &KeepService) {
     .await;
     assert_eq!(done(&other), 0, "{other}");
 
-    // Export returns the scope's live files with a manifest.
     let export = ok(svc, "memory_export", json!({ "scope": api() })).await;
     assert_eq!(export["files"].as_array().unwrap().len(), 1, "{export}");
     assert!(
@@ -295,7 +274,6 @@ async fn shared_memory_scenario(svc: &KeepService) {
     let export = ok(svc, "memory_export", json!({ "scope": web() })).await;
     assert!(export["files"].as_array().unwrap().is_empty(), "{export}");
 
-    // Only the owning scope may erase a source.
     let e = err(
         svc,
         "knowledge_forget_source",
@@ -317,7 +295,6 @@ async fn shared_memory_scenario(svc: &KeepService) {
     )
     .await;
     assert!(forgot["receipt"]["chunks"].as_i64().unwrap() > 0);
-    // A rebuilt projection does not bring the forgotten source back.
     ok(
         svc,
         "knowledge_rebuild_projection",
@@ -338,7 +315,6 @@ async fn shared_memory_scenario(svc: &KeepService) {
     );
     assert_eq!(index["coverage"]["sources"], 1, "personal only: {index}");
 
-    // Forgetting a memory file erases it everywhere and returns a receipt.
     let receipt = ok(
         svc,
         "memory_forget",
@@ -356,7 +332,6 @@ async fn shared_memory_scenario(svc: &KeepService) {
     )
     .await;
     assert_eq!(e.code, ErrorCode::NotFound);
-    // Nothing of it survives in history, context or export.
     let e = err(
         svc,
         "memory_history",
@@ -370,8 +345,6 @@ async fn shared_memory_scenario(svc: &KeepService) {
     assert!(export["files"].as_array().unwrap().is_empty(), "{export}");
 }
 
-/// A host application: long composite scope ids, per-read source
-/// allowlists, source metadata and replacing a source with a new revision.
 async fn host_scenario(svc: &KeepService) {
     let ws = "ws-3f2b9c1e-8d4a-4f6b-9e2d-1a7c5b3e9f00";
     let member = format!("{ws}-m-0b8e6d4c-2a1f-4e3d-8c5b-7a9f1e2d3c4b");
@@ -427,7 +400,6 @@ async fn host_scenario(svc: &KeepService) {
     .await;
     assert_eq!(sources(&all), ["doc-a", "doc-b"], "{all}");
 
-    // The allowlist narrows retrieval; metadata rides on the citation.
     let only_a = ok(
         svc,
         "knowledge_search",
@@ -454,7 +426,6 @@ async fn host_scenario(svc: &KeepService) {
     .await;
     assert!(none["hits"].as_array().unwrap().is_empty(), "{none}");
 
-    // A hit outside the allowlist reads exactly like a missing id.
     let b_hit = all["hits"]
         .as_array()
         .unwrap()
@@ -507,12 +478,11 @@ async fn host_scenario(svc: &KeepService) {
         svc,
         "knowledge_search",
         json!({ "scope": scope, "query": query,
-                "source_ids": vec!["x"; 1001] }),
+                "source_ids": vec!["x"; 20_001] }),
     )
     .await;
     assert_eq!(e.code, ErrorCode::Invalid);
 
-    // A new revision of the same source replaces the old text.
     let changed = "The quarterly offsite moved to Porto this year.";
     let e = err(
         svc,
@@ -581,6 +551,87 @@ async fn host_scenario(svc: &KeepService) {
     assert_eq!(e.code, ErrorCode::Invalid);
 }
 
+async fn batch_forget_scenario(svc: &KeepService) {
+    let mine = json!({ "user": "sam", "project": "batch" });
+    let theirs = json!({ "user": "sam", "project": "batch-other" });
+    for (scope, id, text) in [
+        (&mine, "doc-1", "The quarterly offsite is held in Lisbon."),
+        (&mine, "doc-2", "Parking passes come from the front desk."),
+        (&mine, "doc-3", "Lisbon hotels are booked early."),
+        (
+            &theirs,
+            "doc-4",
+            "The offsite budget is approved by finance.",
+        ),
+    ] {
+        ok(
+            svc,
+            "knowledge_ingest",
+            json!({ "scope": scope, "source_id": id, "title": id, "text": text }),
+        )
+        .await;
+    }
+    let forgot = ok(
+        svc,
+        "knowledge_forget_sources",
+        json!({ "scope": mine, "source_ids": ["doc-2", "doc-1", "doc-4", "nope", "doc-1"] }),
+    )
+    .await;
+    let ids: Vec<&str> = forgot["forgotten"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["sourceId"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["doc-2", "doc-1"], "{forgot}");
+    assert!(
+        forgot["forgotten"][0]["receipt"]["chunks"]
+            .as_i64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(forgot["missing"], json!(["doc-4", "nope"]), "{forgot}");
+    let found = |v: &Value| -> Vec<String> {
+        let mut s: Vec<String> = v["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["source_id"].as_str().unwrap().to_owned())
+            .collect();
+        s.sort();
+        s.dedup();
+        s
+    };
+    let left = ok(
+        svc,
+        "knowledge_search",
+        json!({ "scope": mine, "query": "Lisbon" }),
+    )
+    .await;
+    assert_eq!(found(&left), ["doc-3"], "{left}");
+    let other = ok(
+        svc,
+        "knowledge_search",
+        json!({ "scope": theirs, "query": "offsite" }),
+    )
+    .await;
+    assert_eq!(found(&other), ["doc-4"], "{other}");
+    for ids in [json!([]), json!(vec!["x"; 1001])] {
+        let e = err(
+            svc,
+            "knowledge_forget_sources",
+            json!({ "scope": mine, "source_ids": ids }),
+        )
+        .await;
+        assert_eq!(e.code, ErrorCode::Invalid);
+    }
+}
+
+#[tokio::test]
+async fn in_memory_batch_forget_scenario() {
+    batch_forget_scenario(&in_memory()).await;
+}
+
 #[tokio::test]
 async fn in_memory_host_scenario() {
     host_scenario(&in_memory()).await;
@@ -639,7 +690,6 @@ async fn description_update_is_a_revision_and_undoable() {
     .await;
     assert_eq!(u["description"], "How CI is set up");
     assert_ne!(u["revisionId"], w["revisionId"]);
-    // A stale revision conflicts and carries the current head.
     let e = err(
         &svc,
         "memory_update_metadata",
@@ -782,9 +832,6 @@ async fn errors_have_stable_codes() {
     }
 }
 
-// ---------------------------------------------------------------- databases
-
-/// Tests in one binary share a process id and may read the same clock tick.
 fn unique(prefix: &str) -> String {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -798,6 +845,7 @@ fn unique(prefix: &str) -> String {
 fn args(storage: StorageProfile, pg: &str, qdrant: Option<&str>, name: &str) -> ServiceArgs {
     ServiceArgs {
         storage,
+        sqlite_path: None,
         postgres_url: Some(pg.to_owned()),
         postgres_schema: Some(name.to_owned()),
         qdrant_url: qdrant.map(str::to_owned),
@@ -811,14 +859,28 @@ fn args(storage: StorageProfile, pg: &str, qdrant: Option<&str>, name: &str) -> 
         tokenizer: "approx-v1".into(),
         no_profile_writes: false,
         embedder: Some(EmbedderKind::Hash),
+        embed_endpoint: None,
+        embed_model: None,
+        embed_dimensions: None,
+        embed_api_key: None,
+        embed_api_key_file: None,
+        embed_timeout_secs: 60,
+        reranker: keep_server::config::RerankerKind::None,
+        reranker_top_n: 20,
+        auto_curate: false,
+        relevance_cutoff: None,
         data_dir: None,
         evidence_budget_tokens: None,
         evidence_budget_window_secs: 3600,
         evidence_budget_per: BudgetPer::Token,
         ingest_job_budget_ms: 5000,
         job_pause_ms: 0,
+        succeeded_job_retention_days: 7,
+        failed_job_retention_days: 30,
+        operation_retention_days: 30,
         onnx_sessions: None,
         onnx_threads: None,
+        lexical: keep_server::config::LexicalKind::Auto,
         model: Default::default(),
     }
 }
@@ -831,7 +893,6 @@ async fn drop_schema(pg: &str, schema: &str) {
         .unwrap();
 }
 
-/// The test Postgres URL with `KEEP_TEST_POSTGRES_CA`, if set, as its root.
 fn test_pg_url(pg: &str) -> String {
     match std::env::var("KEEP_TEST_POSTGRES_CA") {
         Ok(ca) if !pg.contains("sslrootcert") => {
@@ -863,8 +924,8 @@ async fn run_db(storage: StorageProfile, pg: &str, qdrant: Option<&str>) {
             let svc = KeepService::open(&a).await.unwrap();
             shared_memory_scenario(&svc).await;
             host_scenario(&svc).await;
+            batch_forget_scenario(&svc).await;
             drop(svc);
-            // A second process sees what the first one wrote.
             let first = KeepService::open(&a).await.unwrap();
             ok(
                 &first,
@@ -893,6 +954,165 @@ async fn run_db(storage: StorageProfile, pg: &str, qdrant: Option<&str>) {
 }
 
 #[tokio::test]
+async fn auto_curate_writes_reviewable_learned_facts_and_respects_no_profile_writes() {
+    let mut opts = ServiceOptions::new(Scope::new("alex", None).unwrap());
+    opts.auto_curate = true;
+    let svc = KeepService::in_memory(opts);
+    let ingest = ok(
+        &svc,
+        "knowledge_ingest",
+        json!({
+            "source_id": "chat-1",
+            "episodes": [{
+                "speaker": "Priya",
+                "text": "Priya works at Northwind and lives in Lisbon."
+            }]
+        }),
+    )
+    .await;
+    assert!(ingest["autoCurated"].as_u64().unwrap_or(0) >= 1);
+
+    let learned = ok(&svc, "memory_read", json!({ "path": "/you/learned.md" })).await;
+    let text = learned["text"].as_str().unwrap();
+    assert!(text.contains("Northwind") || text.contains("Lisbon"));
+    assert!(text.contains("(source: chat-1)"));
+
+    let mut no_profile = ServiceOptions::new(Scope::new("alex", None).unwrap());
+    no_profile.auto_curate = true;
+    no_profile.profile_writes = false;
+    let blocked = KeepService::in_memory(no_profile);
+    let ingest2 = ok(
+        &blocked,
+        "knowledge_ingest",
+        json!({
+            "source_id": "chat-2",
+            "episodes": [{
+                "speaker": "Priya",
+                "text": "Priya works at Northwind."
+            }]
+        }),
+    )
+    .await;
+    assert!(ingest2.get("autoCurated").is_none());
+
+    let mut deferred_opts = ServiceOptions::new(Scope::new("alex", None).unwrap());
+    deferred_opts.auto_curate = true;
+    deferred_opts.ingest_job_budget = std::time::Duration::ZERO;
+    let deferred = KeepService::in_memory(deferred_opts);
+    let ingest3 = ok(
+        &deferred,
+        "knowledge_ingest",
+        json!({
+            "source_id": "chat-3",
+            "episodes": [{
+                "speaker": "Priya",
+                "text": "Priya lives in Lisbon."
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(ingest3["autoCuratePending"], true);
+    deferred.run_due_jobs().await.unwrap();
+    let learned3 = ok(
+        &deferred,
+        "memory_read",
+        json!({ "path": "/you/learned.md" }),
+    )
+    .await;
+    assert!(learned3["text"].as_str().unwrap().contains("Lisbon"));
+}
+
+#[tokio::test]
+async fn auto_curate_reconciles_superseded_and_forgotten_facts_while_preserving_manual_notes() {
+    let mut opts = ServiceOptions::new(Scope::new("alex", None).unwrap());
+    opts.auto_curate = true;
+    let svc = KeepService::in_memory(opts);
+    ok(
+        &svc,
+        "knowledge_ingest",
+        json!({
+            "source_id": "s1",
+            "episodes": [{
+                "speaker": "Priya",
+                "occurred_at": "2026-01-10T00:00:00Z",
+                "text": "Priya lives in Lisbon."
+            }]
+        }),
+    )
+    .await;
+    let learned = ok(&svc, "memory_read", json!({ "path": "/you/learned.md" })).await;
+    let rev = learned["revisionId"].as_str().unwrap().to_owned();
+    let with_note = format!(
+        "{}Manual note: keep this line.\n",
+        learned["text"].as_str().unwrap()
+    );
+    ok(
+        &svc,
+        "memory_write",
+        json!({
+            "path": "/you/learned.md",
+            "expected_revision_id": rev,
+            "text": with_note
+        }),
+    )
+    .await;
+
+    ok(
+        &svc,
+        "knowledge_ingest",
+        json!({
+            "source_id": "s2",
+            "episodes": [{
+                "speaker": "Priya",
+                "occurred_at": "2026-05-10T00:00:00Z",
+                "text": "Priya moved to Berlin."
+            }]
+        }),
+    )
+    .await;
+    let after_supersede = ok(&svc, "memory_read", json!({ "path": "/you/learned.md" })).await;
+    let text = after_supersede["text"].as_str().unwrap();
+    assert!(text.contains("Berlin"), "expected Berlin in {text}");
+    assert!(
+        !text.contains("Lisbon"),
+        "superseded Lisbon should be pruned from {text}"
+    );
+    assert!(
+        text.contains("Manual note: keep this line."),
+        "manual note lost in {text}"
+    );
+
+    ok(
+        &svc,
+        "knowledge_forget_source",
+        json!({ "source_id": "s2" }),
+    )
+    .await;
+    let after_forget = ok(&svc, "memory_read", json!({ "path": "/you/learned.md" })).await;
+    let text2 = after_forget["text"].as_str().unwrap();
+    assert!(
+        !text2.contains("Berlin"),
+        "forgotten Berlin should be pruned from {text2}"
+    );
+    assert!(text2.contains("Manual note: keep this line."));
+}
+
+#[test]
+fn openai_embedder_record_validates_required_args() {
+    let mut a = args(StorageProfile::InMemory, "", None, "test");
+    a.embedder = Some(EmbedderKind::Openai);
+    assert!(keep_server::embedder::record(&a).is_err());
+
+    a.embed_endpoint = Some("https://api.openai.com/v1".into());
+    a.embed_model = Some("text-embedding-3-small".into());
+    a.embed_dimensions = Some(1536);
+    let rec = keep_server::embedder::record(&a).unwrap();
+    assert_eq!(rec.provider, "openai-compatible");
+    assert_eq!(rec.model, "text-embedding-3-small");
+    assert_eq!(rec.dimensions, 1536);
+}
+
+#[tokio::test]
 async fn postgres_vector_profile() {
     let Ok(pg) = std::env::var("KEEP_TEST_POSTGRES_URL") else {
         eprintln!("skipping: KEEP_TEST_POSTGRES_URL is not set");
@@ -913,8 +1133,6 @@ async fn postgres_qdrant_profile() {
     run_db(StorageProfile::PostgresQdrant, &pg, Some(&q)).await;
 }
 
-/// A TCP forwarder a test can cut, to simulate a dependency outage without
-/// touching the shared database containers.
 struct Cuttable {
     addr: std::net::SocketAddr,
     up: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -936,7 +1154,7 @@ impl Cuttable {
                     return;
                 };
                 if !u.load(std::sync::atomic::Ordering::SeqCst) {
-                    continue; // dropped: the client sees a reset
+                    continue;
                 }
                 let target = target.clone();
                 let task = tokio::spawn(async move {
@@ -974,17 +1192,12 @@ impl Drop for Cuttable {
     }
 }
 
-/// `host:port` of a `scheme://[user@]host:port/...` URL.
 fn host_port(url: &str) -> String {
     let rest = url.split("://").nth(1).unwrap();
     let rest = rest.rsplit_once('@').map_or(rest, |(_, r)| r);
     rest.split(['/', '?']).next().unwrap().to_owned()
 }
 
-/// Outages are reported, never answered with success, and recovered from:
-/// a cut ledger makes calls fail as `unavailable` and the service unready;
-/// a cut vector store leaves ingest captured with enrichment `pending`,
-/// search lexical, and the background worker finishes the work afterwards.
 async fn outage_scenario(storage: StorageProfile, pg: &str, qdrant: Option<&str>) {
     let local = |u: &str| {
         let h = host_port(u);
@@ -1127,7 +1340,6 @@ async fn embedder_mismatch_is_refused() {
         let (pg, name) = (pg.clone(), name.clone());
         tokio::spawn(async move {
             let a = args(StorageProfile::PostgresVector, &pg, None, &name);
-            // The first start records the hash embedder; a restart agrees.
             KeepService::open(&a).await.unwrap();
             KeepService::open(&a).await.unwrap();
 
@@ -1148,7 +1360,6 @@ async fn embedder_mismatch_is_refused() {
                 .to_string();
             assert!(e.contains("built with hash-embedder-v1"), "{e}");
             assert!(e.contains("knowledge_rebuild_projection"), "{e}");
-            // Same size, different model: still refused.
             let same_size = EmbedderRecord {
                 dimensions: 256,
                 ..other.clone()
@@ -1159,7 +1370,6 @@ async fn embedder_mismatch_is_refused() {
                     .is_err()
             );
 
-            // A collection from before the record existed is checked by size.
             let client = keep_postgres::connect(&url).await.unwrap();
             client
                 .execute("DELETE FROM keep_server_settings", &[])
@@ -1171,7 +1381,6 @@ async fn embedder_mismatch_is_refused() {
                 .to_string();
             assert!(e.contains("256-dimensional"), "{e}");
             assert!(e.contains("rebuild"), "{e}");
-            // A new collection takes the new embedder.
             let fresh = format!("{name}_v2");
             check_embedder(&settings, knowledge.vectors(), &fresh, &other)
                 .await
@@ -1204,7 +1413,6 @@ async fn evidence_budget_is_per_caller_and_runs_out() {
     use keep_server::budget::BudgetConfig;
     let mut opts = ServiceOptions::new(Scope::new("alex", None).unwrap());
     opts.evidence_budget = Some(BudgetConfig {
-        // Each search below returns one 27-token hit.
         tokens: 54,
         window: std::time::Duration::from_secs(3600),
         per: BudgetPer::Token,
@@ -1214,7 +1422,7 @@ async fn evidence_budget_is_per_caller_and_runs_out() {
         &svc,
         "knowledge_ingest",
         json!({ "scope": api(), "source_id": "notes",
-                "text": "The billing service is deployed with Argo CD. Invoices are retried three times." }),
+                "text": "The billing service is deployed with Argo CD. Bills are retried three times." }),
     )
     .await;
     let search = json!({ "scope": api(), "query": "billing deploy", "budget_tokens": 1000 });
@@ -1239,7 +1447,6 @@ async fn evidence_budget_is_per_caller_and_runs_out() {
     let e = exhausted.expect("the budget runs out");
     assert_eq!(e.code, ErrorCode::BudgetExceeded);
     assert_eq!(spent, 54);
-    // Another caller has its own budget.
     svc.call_as("knowledge_search", search, "b", None)
         .await
         .unwrap();
@@ -1311,7 +1518,6 @@ async fn idempotent_retries_replay_after_a_restart() {
     }
 }
 
-/// The hash embedder, `delay` slower per call, as a busy local model is.
 struct SlowEmbedder {
     inner: keep_providers::HashEmbedder,
     delay: std::time::Duration,
@@ -1349,8 +1555,6 @@ fn slow_service(budget: std::time::Duration) -> KeepService {
     KeepService::new(memory, knowledge, "in-memory", opts)
 }
 
-/// A long document on a slow embedder: the ingest answers soon after its
-/// job budget, says enrichment is pending, and the worker finishes it.
 #[tokio::test]
 async fn ingest_answers_within_its_job_budget() {
     let text = (0..400)
@@ -1387,9 +1591,6 @@ async fn ingest_answers_within_its_job_budget() {
     }
 }
 
-/// A client sends a document in batches, times out, and resumes: a stored
-/// batch sent again changes nothing, and a retried first batch with
-/// `replace` drops the later batches until they are appended again.
 #[tokio::test]
 async fn batched_ingest_resumes_and_retries() {
     let svc = in_memory();

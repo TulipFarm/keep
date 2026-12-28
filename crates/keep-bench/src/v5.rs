@@ -1,30 +1,10 @@
-//! Opt-in retrieval helpers; no dataset labels or scorer data are inputs.
-
 use std::collections::{BTreeSet, HashMap};
 
 use crate::dataset::History;
-use crate::facts::{FactGroup, FactLine};
+use keep_knowledge::assembly::FactLine;
 
-pub fn other_fact_ids(
-    lines: &[FactLine],
-    grounding: &keep_knowledge::subject::Grounding,
-) -> BTreeSet<String> {
-    use keep_knowledge::subject::About;
-    lines
-        .iter()
-        .filter(|line| {
-            grounding.about(&line.subject) == About::Other
-                && grounding.about(&line.text) != About::Asked
-        })
-        .map(|line| line.id.clone())
-        .collect()
-}
-
-/// Bound the extra searches. Each facet retains the original named subject.
 pub fn facets(question: &str, people: &[String]) -> Vec<String> {
     let mut out = vec![question.to_owned()];
-    // Grounding deliberately returns None when all people are named, so
-    // use whole-token names for facets rather than its contrast rule.
     let words: BTreeSet<_> = question
         .split(|c: char| !c.is_alphanumeric())
         .map(str::to_lowercase)
@@ -54,7 +34,6 @@ pub fn facets(question: &str, people: &[String]) -> Vec<String> {
         for person in &subjects {
             let mut facet = question.to_owned();
             for other in subjects.iter().filter(|p| *p != person) {
-                // Replace whole tokens only, preserving names embedded in other words.
                 facet = facet
                     .split_whitespace()
                     .filter(|w| {
@@ -73,8 +52,6 @@ pub fn facets(question: &str, people: &[String]) -> Vec<String> {
     out
 }
 
-/// Built once per history at fact ingestion, retaining the source date
-/// separately from the event date attached to an extracted claim.
 #[derive(Clone, Debug)]
 pub struct SourceSnippet {
     position: usize,
@@ -158,38 +135,10 @@ pub fn attach_sources(
     }
 }
 
-/// Rank individual facts rather than spending a whole group's budget on
-/// its newest entries. Duplicate restatements never displace another fact.
-pub fn individual_groups(lines: Vec<FactLine>, order: &[String]) -> Vec<FactGroup> {
-    let mut by_id: HashMap<_, _> = lines.into_iter().map(|l| (l.id.clone(), l)).collect();
-    let mut seen = BTreeSet::new();
-    order
-        .iter()
-        .filter_map(|id| {
-            let l = by_id.remove(id)?;
-            let key = (
-                l.subject.to_lowercase(),
-                l.predicate.clone(),
-                l.value.to_lowercase(),
-                l.valid_from,
-                l.valid_to,
-                format!("{:?}", l.status),
-            );
-            if !seen.insert(key) {
-                return None;
-            }
-            Some(FactGroup {
-                subject: l.subject.clone(),
-                predicate: l.predicate.clone(),
-                lines: vec![l],
-            })
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use keep_knowledge::assembly::{assemble_grounded, individual_groups, other_fact_ids};
     use keep_knowledge::model::{FactStatus, TimeBasis};
 
     fn line(id: &str, value: &str) -> FactLine {
@@ -206,19 +155,6 @@ mod tests {
             turns: vec!["t1".into()],
             age_days: None,
         }
-    }
-
-    #[test]
-    fn relevant_old_fact_is_kept_instead_of_newest_in_group() {
-        let old = line("old", "studied pottery");
-        let recent = line("recent", "visited a park");
-        let duplicate = line("duplicate", "studied pottery");
-        let groups = individual_groups(
-            vec![recent, duplicate, old],
-            &["old".into(), "duplicate".into(), "recent".into()],
-        );
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].lines[0].id, "old");
     }
 
     #[test]
@@ -266,7 +202,7 @@ mod tests {
         fact.text
             .push_str("\n  Source [t1; session 2024-06-01] Mira: Lena, I studied pottery.");
         let group = individual_groups(vec![fact], &["mira-study".into()]);
-        let block = crate::facts::assemble_grounded(
+        let block = assemble_grounded(
             &group,
             |group| group.lines.iter().all(|l| others.contains(&l.id)),
             "Facts about Mira, not about Lena:",

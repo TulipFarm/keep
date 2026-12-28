@@ -1,29 +1,13 @@
-//! Who a question is about.
-//!
-//! In a conversation between several people, a question about one of them
-//! ("What is Ada's favourite film?") must not be answered with something
-//! another person said about themselves. [`Grounding::of`] finds the named
-//! participants a question asks about, and [`Grounding::about`] tells
-//! whether a fact's subject is one of them, another participant, or
-//! neither, so a context can keep the two apart. Matching is deterministic
-//! and word based; a question naming no participant, or every participant,
-//! has no grounding.
-
-/// The participants a question asks about, and the others.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Grounding {
     pub asked: Vec<String>,
     pub others: Vec<String>,
 }
 
-/// Whose a fact is, relative to a [`Grounding`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum About {
-    /// Names one of the people asked about.
     Asked,
-    /// Names another participant and none of the people asked about.
     Other,
-    /// Names no participant.
     Unknown,
 }
 
@@ -34,7 +18,6 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The word a participant is known by: the first word of the name.
 fn key(name: &str) -> Option<String> {
     words(name).into_iter().next().filter(|w| w.len() > 1)
 }
@@ -44,8 +27,6 @@ fn names(text: &str, person: &str) -> bool {
 }
 
 impl Grounding {
-    /// The grounding of `question` among `participants` (speaker names).
-    /// `None` when it names none of them, or all of them.
     pub fn of(question: &str, participants: &[String]) -> Option<Self> {
         let mut asked = Vec::new();
         let mut others = Vec::new();
@@ -62,8 +43,6 @@ impl Grounding {
         (!asked.is_empty() && !others.is_empty()).then_some(Self { asked, others })
     }
 
-    /// Whose `subject` is. A subject naming an asked person counts as
-    /// theirs even if it also names someone else ("Ada's brother Ben").
     pub fn about(&self, subject: &str) -> About {
         if self.asked.iter().any(|p| names(subject, p)) {
             About::Asked
@@ -74,7 +53,6 @@ impl Grounding {
         }
     }
 
-    /// The people asked about, joined for display ("Ada and Ben").
     pub fn asked_label(&self) -> String {
         join(&self.asked)
     }
@@ -106,7 +84,6 @@ mod tests {
         assert_eq!(g.asked, vec!["Ilse".to_string()]);
         assert_eq!(g.others, vec!["Bram".to_string()]);
         assert_eq!(g.asked_label(), "Ilse");
-        // Case and punctuation do not matter; substrings do not match.
         let g = Grounding::of("did BRAM, or not?", &people()).unwrap();
         assert_eq!(g.asked, vec!["Bram".to_string()]);
         assert!(Grounding::of("Who bought the Bramley apples?", &people()).is_none());

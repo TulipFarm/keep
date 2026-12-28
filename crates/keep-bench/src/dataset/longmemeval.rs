@@ -1,10 +1,3 @@
-//! LongMemEval loader (S, M and oracle files share one shape).
-//!
-//! Each entry is one question with its own haystack of sessions, so each
-//! question is its own independent history. Turn-level `has_answer` flags are
-//! evidence labels: they are moved onto the question and removed from the
-//! visible history. Abstention questions have ids ending in `_abs`.
-
 use keep_core::ContentHash;
 use keep_core::knowledge::Role;
 use serde_json::Value;
@@ -55,8 +48,6 @@ pub fn parse(value: &Value) -> anyhow::Result<Dataset> {
         let mut sessions = Vec::with_capacity(raw_sessions.len());
         let mut evidence_turn_ids = Vec::new();
         for (si, turns_json) in raw_sessions.iter().enumerate() {
-            // Session ids can repeat inside a haystack; the position keeps
-            // ids unique and deterministic.
             let session_id = format!("{qid}:{si}:{}", session_ids[si]);
             let date_raw = dates.get(si).cloned().flatten();
             let date = date_raw.as_deref().and_then(parse_timestamp);

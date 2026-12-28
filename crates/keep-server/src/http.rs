@@ -1,20 +1,12 @@
-//! The JSON API over HTTP: a thin adapter from routes to
-//! [`KeepService::call`].
-//!
-//! - `GET  /v1/health`: liveness and configuration, never needs a token.
-//! - `GET  /v1/health/ready`: 200 when storage answers, else 503; no token.
-//! - `GET  /v1/tools`: every operation with its route and input schema.
-//! - `POST /v1/{area}/{op}`: run tool `{area}_{op}` with the JSON body as
-//!   its arguments, such as `POST /v1/memory/write`.
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::{Value, json};
@@ -25,48 +17,98 @@ use crate::backend::SESSION_HEADER;
 use crate::config::check_bind;
 use crate::error::{ApiError, ErrorCode};
 use crate::service::KeepService;
+use crate::telemetry::Telemetry;
 use crate::tls::TlsListener;
 
 pub const DEFAULT_MAX_BODY_BYTES: usize = 1 << 20;
+
+const LARGE_MAX_BODY_BYTES: usize = 4 << 20;
 
 struct AppState {
     service: Arc<KeepService>,
     auth: Auth,
 }
 
-/// The API's routes. `auth` is an [`Auth`], or an `Option<String>` for a
-/// single administrator token.
 pub fn router(service: Arc<KeepService>, auth: impl Into<Auth>, max_body_bytes: usize) -> Router {
     let state = Arc::new(AppState {
         service,
         auth: auth.into(),
     });
+    let large = DefaultBodyLimit::max(max_body_bytes.max(LARGE_MAX_BODY_BYTES));
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/health/live", get(health))
         .route("/v1/health/ready", get(ready))
         .route("/v1/tools", get(tools))
         .route("/v1/{area}/{op}", post(call))
+        .route("/v1/knowledge/search", post(search).layer(large))
+        .route("/v1/knowledge/context", post(context).layer(large))
+        .route(
+            "/v1/knowledge/ingest_batch",
+            post(ingest_batch).layer(large),
+        )
         .fallback(fallback)
         .layer(DefaultBodyLimit::max(max_body_bytes))
+        .layer(middleware::from_fn_with_state(state.clone(), count))
         .with_state(state)
 }
 
-/// How `keep serve` listens.
+async fn count(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+    if let Some(t) = state.service.telemetry() {
+        t.http_response(response.status().as_u16());
+    }
+    response
+}
+
+async fn serve_metrics(bind: SocketAddr, telemetry: Arc<Telemetry>) -> anyhow::Result<()> {
+    let tcp = tokio::net::TcpListener::bind(bind)
+        .await
+        .map_err(|e| anyhow::anyhow!("binding the metrics address {bind}: {e}"))?;
+    eprintln!("keep: metrics on http://{}/metrics", tcp.local_addr()?);
+    let app = Router::new().route(
+        "/metrics",
+        get(move || async move {
+            (
+                [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+                telemetry.render(),
+            )
+        }),
+    );
+    tokio::spawn(async move {
+        if let Err(e) = axum::serve(tcp, app).await {
+            eprintln!("keep: metrics stopped: {e}");
+        }
+    });
+    Ok(())
+}
+
+async fn stopped() {
+    let interrupt = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = interrupt => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = interrupt.await;
+}
+
 pub struct ServeConfig {
     pub bind: SocketAddr,
     pub auth: Auth,
     pub max_body_bytes: usize,
-    /// Serve HTTPS with this configuration, from [`crate::tls::server_config`].
     pub tls: Option<Arc<rustls::ServerConfig>>,
-    /// Allow plain HTTP on a non-loopback address.
     pub insecure_http: bool,
-    /// Also serve the graph view under `/dev`; see [`crate::dev`].
     pub dev: bool,
+    pub metrics_bind: Option<SocketAddr>,
 }
 
-/// Listen until Ctrl-C. Refuses non-loopback addresses without a token, and
-/// without TLS unless `insecure_http` is set.
 pub async fn serve(service: Arc<KeepService>, config: ServeConfig) -> anyhow::Result<()> {
     let ServeConfig {
         bind,
@@ -75,6 +117,7 @@ pub async fn serve(service: Arc<KeepService>, config: ServeConfig) -> anyhow::Re
         tls,
         insecure_http,
         dev,
+        metrics_bind,
     } = config;
     if let Some(warning) = check_bind(&bind, !auth.is_open(), tls.is_some(), insecure_http)
         .map_err(anyhow::Error::msg)?
@@ -83,6 +126,10 @@ pub async fn serve(service: Arc<KeepService>, config: ServeConfig) -> anyhow::Re
     }
     if dev {
         crate::config::check_dev(&bind, auth.is_open()).map_err(anyhow::Error::msg)?;
+    }
+    let telemetry = service.telemetry().cloned();
+    if let (Some(bind), Some(t)) = (metrics_bind, &telemetry) {
+        serve_metrics(bind, t.clone()).await?;
     }
     let tcp = tokio::net::TcpListener::bind(bind).await?;
     eprintln!(
@@ -104,20 +151,20 @@ pub async fn serve(service: Arc<KeepService>, config: ServeConfig) -> anyhow::Re
             tcp.local_addr()?
         );
     }
-    let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
     match tls {
         Some(config) => {
             axum::serve(TlsListener::new(tcp, config)?, app)
-                .with_graceful_shutdown(shutdown)
+                .with_graceful_shutdown(stopped())
                 .await?
         }
         None => {
             axum::serve(tcp, app)
-                .with_graceful_shutdown(shutdown)
+                .with_graceful_shutdown(stopped())
                 .await?
         }
+    }
+    if let Some(t) = telemetry {
+        t.shutdown().await;
     }
     Ok(())
 }
@@ -149,8 +196,6 @@ async fn health(State(state): State<Arc<AppState>>) -> axum::Json<Value> {
     axum::Json(info)
 }
 
-/// 200 when the ledger answers, 503 when it does not. No authentication,
-/// like `/v1/health`, and the same content-free detail.
 async fn ready(State(state): State<Arc<AppState>>) -> Response {
     let (ok, body) = state.service.readiness().await;
     let status = if ok {
@@ -190,6 +235,40 @@ async fn call(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<axum::Json<Value>, ErrorResponse> {
+    run(state, &area, &op, headers, body).await
+}
+
+async fn search(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<axum::Json<Value>, ErrorResponse> {
+    run(state, "knowledge", "search", headers, body).await
+}
+
+async fn context(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<axum::Json<Value>, ErrorResponse> {
+    run(state, "knowledge", "context", headers, body).await
+}
+
+async fn ingest_batch(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<axum::Json<Value>, ErrorResponse> {
+    run(state, "knowledge", "ingest_batch", headers, body).await
+}
+
+async fn run(
+    state: Arc<AppState>,
+    area: &str,
+    op: &str,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<axum::Json<Value>, ErrorResponse> {
     guard_open(&state, &headers)?;
     let principal = authorize(&state, &headers)?;
     let name = format!("{area}_{op}");
@@ -225,7 +304,7 @@ async fn call(
     Ok(axum::Json(
         state
             .service
-            .call_as(spec.name, args, principal.label(), session)
+            .call_traced(spec.name, args, principal.label(), session, Some(&headers))
             .await?,
     ))
 }
@@ -236,10 +315,6 @@ async fn fallback() -> ErrorResponse {
         .into()
 }
 
-/// A server without a token trusts every caller that can reach it, so it
-/// refuses what only a web browser would send: a cross-site page posting to
-/// it (`Origin`), or a DNS-rebound name that resolves to this machine
-/// (`Host`). Requests without a `Host` header come from in-process callers.
 fn guard_open(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
     if !state.auth.is_open() {
         return Ok(());
@@ -262,8 +337,6 @@ fn guard_open(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
     }
 }
 
-/// `localhost`, a loopback IP literal or a bracketed IPv6 one, with an
-/// optional port.
 pub(crate) fn is_loopback_host(host: &str) -> bool {
     let name = if let Some(rest) = host.strip_prefix('[') {
         match rest.split_once(']') {
@@ -279,8 +352,6 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// A body must be declared as JSON. Browsers cannot send that content type
-/// to another site without a CORS preflight, which this server never grants.
 fn require_json(headers: &HeaderMap) -> Result<(), ApiError> {
     let json = headers
         .get(header::CONTENT_TYPE)

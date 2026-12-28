@@ -45,8 +45,6 @@ fn opts(mode: Mode, root: Option<&std::path::Path>, allow: bool) -> RunOptions {
     }
 }
 
-/// The fixture switched to a fully pinned remote endpoint with positive caps:
-/// only the two dispatch switches stand between it and the network.
 fn remote_manifest(allow_in_manifest: bool) -> String {
     let remote = |model: &str| {
         format!(
@@ -92,7 +90,6 @@ async fn remote_dispatch_is_refused_unless_manifest_and_flag_both_allow_it() {
         for needle in expect {
             assert!(err.contains(needle), "{needle} missing from {err}");
         }
-        // Refusal happens before anything is written.
         assert!(!results.exists());
     }
 }
@@ -105,7 +102,6 @@ async fn dry_run_estimates_without_dispatch_or_artifacts() {
     assert_eq!(r.seeds, 3);
     assert!(!r.remote_models);
     assert!(r.dispatch_blockers.is_empty());
-    // Every manifest arm appears, including ones that cannot run yet.
     let arms: Vec<&str> = r.arms.iter().map(|a| a.arm.as_str()).collect();
     assert_eq!(arms.len(), lm.manifest.arms.len());
     let agent = r.arms.iter().find(|a| a.arm == "filesystem-agent").unwrap();
@@ -118,12 +114,10 @@ async fn dry_run_estimates_without_dispatch_or_artifacts() {
         "the long synthetic history does not fit 4096 tokens"
     );
     assert!(full.answer_input_tokens > 0);
-    // Worst-case output assumes every call uses its full output allowance.
     let bm25 = r.arms.iter().find(|a| a.arm == "bm25").unwrap();
     assert_eq!(bm25.answer_output_tokens_max, 24 * 64);
     assert!((r.full_context_fit_fraction - 11.0 / 12.0).abs() < 1e-9);
 
-    // Estimate mode is the same code path as `run`, with no providers.
     let out = run(&lm, &opts(Mode::Estimate, None, false)).await.unwrap();
     assert!(out.dir.is_none());
     assert!(
@@ -161,7 +155,6 @@ async fn mock_run_writes_complete_artifacts_and_accounts_tokens() {
         lm.raw
     );
     assert!(out.meta.mock);
-    // 9 arms x 8 questions x 3 seeds: one record per cell, none dropped.
     assert_eq!(out.records.len(), 9 * 8 * 3);
 
     let tok = ApproxTokenizer;
@@ -196,7 +189,6 @@ async fn mock_run_writes_complete_artifacts_and_accounts_tokens() {
         }
     }
 
-    // Retrieval arms report when ranked evidence had to be dropped.
     let truncated = out
         .records
         .iter()
@@ -204,7 +196,6 @@ async fn mock_run_writes_complete_artifacts_and_accounts_tokens() {
         .filter_map(|r| r.context.as_ref()?.truncation.as_ref())
         .count();
     assert!(truncated > 0);
-    // Full context is never truncated: it is either complete or unavailable.
     assert!(
         out.records
             .iter()
@@ -234,7 +225,6 @@ async fn mock_run_writes_complete_artifacts_and_accounts_tokens() {
     assert!(md.contains("Mock providers"));
     assert!(md.contains(&lm.hash.to_string()));
 
-    // The directory reloads, and tampering with the stored manifest is caught.
     let loaded = compare::load_run(&run_dir).unwrap();
     assert_eq!(loaded.records.len(), out.records.len());
     let mj = run_dir.join("manifest.json");
@@ -294,7 +284,6 @@ async fn mock_runs_never_pass_the_gate() {
     }
     let p = &g.profiles[0];
     assert_eq!(p.comparisons.len(), 3);
-    // Each comparison pairs the same questions across arms.
     for c in &p.comparisons {
         let b = &c.bootstrap;
         assert_eq!((b.questions, b.clusters), (26, 5));
@@ -324,7 +313,6 @@ async fn gate_adjusts_every_profile_and_comparator_as_one_holm_family() {
         &profiles,
     )
     .unwrap();
-    // 2 comparators x 2 storage profiles = one family of 4 tests.
     let decisions: Vec<_> = g
         .profiles
         .iter()
@@ -341,8 +329,6 @@ async fn gate_adjusts_every_profile_and_comparator_as_one_holm_family() {
     assert!(compare::markdown(&g).contains("one Holm family of 4 tests"));
 }
 
-/// Run the binary on a mock manifest with judge consistency, in `cwd` so
-/// the verdict cache lands in `cwd/.keep-cache/judgments`.
 fn consistent_run(cwd: &std::path::Path) -> Vec<keep_bench::artifacts::QuestionRecord> {
     let text = fixture_manifest(LME)
         + "\n[judge_consistency]\ncache = true\nvotes = 3\nvote_on = \"all\"\n";
@@ -387,7 +373,6 @@ fn judge_consistency_reuses_verdicts_for_identical_answers_across_runs() {
     let mut judged = 0;
     for r in &answered {
         let jc = r.judge_consistency.as_ref().unwrap();
-        // One verdict per key, whichever record judged it.
         assert_eq!(
             *verdicts.entry(jc.key.clone()).or_insert(r.correct()),
             r.correct()
@@ -396,7 +381,6 @@ fn judge_consistency_reuses_verdicts_for_identical_answers_across_runs() {
             VerdictSource::Judged => {
                 judged += 1;
                 assert!(r.judge_call.is_some());
-                // The deterministic mock agrees with itself: two votes settle it.
                 assert_eq!(jc.votes.len(), 2);
                 assert_eq!(jc.extra_calls.len(), 1);
             }
@@ -405,12 +389,9 @@ fn judge_consistency_reuses_verdicts_for_identical_answers_across_runs() {
             }
         }
     }
-    // Three seeds give the mock's identical answers three times: only the
-    // first is judged.
     assert!(judged < answered.len(), "{judged} of {}", answered.len());
     assert_eq!(judged, verdicts.len());
 
-    // A second run judges nothing and scores every answer the same way.
     let second = consistent_run(dir.path());
     for (a, b) in first.iter().zip(&second) {
         assert_eq!(

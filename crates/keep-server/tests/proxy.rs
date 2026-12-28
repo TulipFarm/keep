@@ -1,6 +1,3 @@
-//! Proxy mode: `keep mcp --server URL` forwards every call to one shared
-//! `keep serve`, so separate agent processes share its Memory.
-
 mod common;
 
 use std::sync::Arc;
@@ -12,7 +9,6 @@ use serde_json::json;
 
 const TOKEN: &str = "proxy-test-token";
 
-/// A daemon on a free loopback port, serving until the runtime is dropped.
 fn daemon(rt: &tokio::runtime::Runtime) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -42,7 +38,6 @@ fn two_agents_share_one_daemon() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let url = daemon(&rt);
 
-    // Agent A names its scope; agent B relies on the daemon's defaults.
     let mut a = proxy(&url, &["--user", "alex", "--project", "api"], Some(TOKEN));
     let mut b = proxy(&url, &[], Some(TOKEN));
     let w = a.call(
@@ -54,7 +49,6 @@ fn two_agents_share_one_daemon() {
     let ctx = b.call("memory_context", json!({}));
     assert!(ctx["text"].as_str().unwrap().contains("Thursdays"), "{ctx}");
 
-    // The daemon's compare-and-swap errors come back unchanged.
     let e = b.call_err(
         "memory_write",
         json!({ "path": "/topics/release.md", "text": "- clobber\n" }),
@@ -63,7 +57,6 @@ fn two_agents_share_one_daemon() {
     assert_eq!(e["reason"], "EXPECTED_REVISION_REQUIRED");
     assert_eq!(e["details"]["current"]["revisionId"], w["revisionId"]);
 
-    // A different explicit scope on A is isolated from B's default scope.
     let mut c = proxy(&url, &["--project", "web"], Some(TOKEN));
     let other = c.call("memory_context", json!({ "include_personal": false }));
     assert!(!other["text"].as_str().unwrap().contains("Thursdays"));
@@ -116,7 +109,6 @@ fn proxy_reports_auth_and_connection_failures() {
     let e = anonymous.call_err("memory_context", json!({}));
     assert_eq!(e["code"], "unauthorized");
 
-    // Nothing listens on a port we just released.
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()

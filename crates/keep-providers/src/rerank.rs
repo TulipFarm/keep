@@ -1,6 +1,3 @@
-//! Reranking contract: a model that scores how well each passage answers a
-//! query, read jointly (a cross-encoder), plus an offline stand-in.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -13,14 +10,9 @@ use crate::chat::ProviderError;
 #[async_trait]
 pub trait Reranker: Send + Sync {
     fn descriptor(&self) -> &ProviderDescriptor;
-    /// One relevance score per text, in order; higher is more relevant.
-    /// A text's score depends only on the query, the text and the model.
     async fn score(&self, query: &str, texts: &[String]) -> Result<Vec<f32>, ProviderError>;
 }
 
-/// Offline stand-in: the share of distinct query words (two or more
-/// characters, case-folded) that occur in the text. Deterministic and free;
-/// it exercises reranking plumbing but is not a relevance model.
 #[derive(Clone, Debug)]
 pub struct OverlapReranker {
     descriptor: ProviderDescriptor,
@@ -67,9 +59,6 @@ impl Reranker for OverlapReranker {
     }
 }
 
-/// Remembers scores in memory, so the same query and passage are scored by
-/// the model once per process. Bounded: the memo is cleared when it reaches
-/// `capacity` entries.
 pub struct MemoReranker {
     inner: Arc<dyn Reranker>,
     capacity: usize,

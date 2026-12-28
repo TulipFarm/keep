@@ -1,10 +1,3 @@
-//! Offline cost and capacity estimate for a manifest.
-//!
-//! A dry run builds every context exactly as a real run would (with the
-//! in-memory index and, if needed, the hash embedder), counts tokens, and
-//! prices the worst case: every answer uses its full output allowance and
-//! every judge call sees a maximum-length answer. Nothing is dispatched.
-
 use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
@@ -33,11 +26,9 @@ pub struct ArmEstimate {
     pub judge_input_tokens: u64,
     pub judge_output_tokens_max: u64,
     pub context_tokens_max: usize,
-    /// Mean context tokens over the calls this arm would make.
     #[serde(default)]
     pub context_tokens_mean: f64,
     pub cost_usd_max: f64,
-    /// Worst-case Copilot CLI credits, hidden harness overhead included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credits_max: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,19 +46,14 @@ fn credits_max(spec: &ModelSpec, calls: u64, input: u64, output: u64) -> Option<
     )
 }
 
-/// Session fact extraction for the k3 and mk3 arms: one call per distinct
-/// session not already in the cache.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ExtractionEstimate {
     pub model: String,
-    /// Distinct sessions (by extraction key) of the run's histories.
     pub sessions: usize,
     pub cached: usize,
     pub calls: u64,
     pub input_tokens: u64,
-    /// At the manifest's `extraction.expected_output_tokens` per call.
     pub output_tokens_expected: u64,
-    /// At the extract model's `max_output_tokens` per call.
     pub output_tokens_max: u64,
     pub cost_usd_expected: f64,
     pub cost_usd_max: f64,
@@ -75,8 +61,6 @@ pub struct ExtractionEstimate {
     pub credits_expected: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credits_max: Option<f64>,
-    /// Of `calls`, session summaries to write, for arms with `summaries`;
-    /// expected at [`SUMMARY_EXPECTED_OUTPUT_TOKENS`] each.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub summary_calls: u64,
 }
@@ -85,7 +69,6 @@ fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 
-/// Typical summary reply length, for estimates.
 pub const SUMMARY_EXPECTED_OUTPUT_TOKENS: u64 = 150;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -96,21 +79,15 @@ pub struct CapCheck {
     pub within: bool,
 }
 
-/// Wall-clock floor under the manifest's TPM/RPM pacing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ThroughputEstimate {
     pub tokens_per_minute: u64,
     pub requests_per_minute: u64,
-    /// Tokens counted against the quota: every remote prompt (with its
-    /// reservation margin) plus its whole output allowance.
     pub quota_tokens: u64,
     pub requests: u64,
     pub minutes_by_tokens: f64,
     pub minutes_by_requests: f64,
-    /// The larger of the two: no run can finish faster under this quota.
     pub minutes_min: f64,
-    /// Requests whose prompt plus output allowance exceeds the whole TPM
-    /// quota; the provider may refuse these outright.
     pub oversized_requests: u64,
 }
 
@@ -134,26 +111,19 @@ pub struct DryRunReport {
     pub total_output_tokens_max: u64,
     pub total_cost_usd_max: f64,
     pub caps: Vec<CapCheck>,
-    /// Full-context fit over the whole dataset (holdout included), from
-    /// lengths only.
     pub full_context_fit_fraction: f64,
     pub full_context_gate_eligible: bool,
-    /// Why `run` would refuse remote dispatch as configured; empty when it
-    /// would be allowed (given the CLI flag).
     pub dispatch_blockers: Vec<String>,
     pub remote_models: bool,
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub non_canonical: Option<String>,
-    /// The parity protocol and split, when not Keep's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
-    /// True when the run would score the sealed holdout (`split = "full"`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub consumes_holdout: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub throughput: Option<ThroughputEstimate>,
-    /// True when a confirmation manifest was estimated on its sealed holdout.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sealed_holdout: bool,
 }
@@ -162,8 +132,6 @@ pub async fn dry_run(lm: &LoadedManifest) -> anyhow::Result<DryRunReport> {
     dry_run_with(lm, false).await
 }
 
-/// `unseal` lets a confirmation manifest be estimated on the sealed holdout
-/// it would score. Nothing is called or scored; only lengths are counted.
 pub async fn dry_run_with(lm: &LoadedManifest, unseal: bool) -> anyhow::Result<DryRunReport> {
     let m = &lm.manifest;
     let out = run(
@@ -186,7 +154,6 @@ pub async fn dry_run_with(lm: &LoadedManifest, unseal: bool) -> anyhow::Result<D
             .map(|x| tok.count(&x.content) as u64)
             .sum()
     } else {
-        // The longest of the protocol's judge templates.
         let types = crate::protocol::LONGMEMEVAL_TYPES;
         types
             .iter()
@@ -210,7 +177,6 @@ pub async fn dry_run_with(lm: &LoadedManifest, unseal: bool) -> anyhow::Result<D
             .unwrap_or_default()
     };
 
-    // Remote calls reserve a margin over the counted prompt; price that too.
     let reserve = |spec: &ModelSpec, tokens: u64| {
         if spec.provider == ProviderKind::OpenaiCompatible {
             keep_providers::openai::reserved_input_tokens(tokens)
@@ -218,8 +184,6 @@ pub async fn dry_run_with(lm: &LoadedManifest, unseal: bool) -> anyhow::Result<D
             tokens
         }
     };
-    // Majority voting can take up to `votes` judge calls per answer; cached
-    // verdicts can take none. Estimate the worst case.
     let judge_votes = m
         .judge_consistency
         .as_ref()
@@ -299,7 +263,6 @@ pub async fn dry_run_with(lm: &LoadedManifest, unseal: bool) -> anyhow::Result<D
         arms.push(e);
     }
 
-    // Embedding volume: every chunk of every history once plus each query.
     let (mut embedding_calls, mut embedding_input_tokens) = (0u64, 0u64);
     if m.arms
         .iter()
@@ -370,7 +333,6 @@ pub async fn dry_run_with(lm: &LoadedManifest, unseal: bool) -> anyhow::Result<D
     let remote_judge = m.models.judge.provider == ProviderKind::OpenaiCompatible;
     let remote_embed = m.embedding.provider == EmbeddingProvider::OpenaiCompatible;
     let sum = |f: fn(&ArmEstimate) -> u64| arms.iter().map(f).sum::<u64>();
-    // Caps apply to remote calls only.
     let total_calls = if remote_answer {
         sum(|a| a.answer_calls)
     } else {
@@ -439,7 +401,6 @@ pub async fn dry_run_with(lm: &LoadedManifest, unseal: bool) -> anyhow::Result<D
         })
         .collect();
 
-    // Length-only fit over the full dataset, independent of the split.
     let mask = crate::prepare::compute_fit_mask(lm)?;
 
     let remote = m.uses_remote_models();
@@ -520,8 +481,6 @@ pub async fn dry_run_with(lm: &LoadedManifest, unseal: bool) -> anyhow::Result<D
     })
 }
 
-/// Price the extraction calls a run would still make: the distinct sessions
-/// of the run's histories that the cache does not hold.
 fn extraction_estimate(
     lm: &LoadedManifest,
     records: &[crate::artifacts::QuestionRecord],

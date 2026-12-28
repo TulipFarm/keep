@@ -1,17 +1,3 @@
-//! A development-only chat provider that drives the local GitHub Copilot CLI.
-//!
-//! Each call spawns `copilot` in a fresh empty working directory, writes the
-//! rendered prompt to its standard input (never through a shell or the
-//! argument list, so quoting and `ARG_MAX` cannot corrupt it), and parses the
-//! JSONL event stream for the answer, the model that answered, token usage
-//! and AI credits.
-//!
-//! Results produced this way are **not canonical**: the CLI wraps every
-//! prompt in its own hidden system prompt and resolves model names to
-//! whatever upstream deployment it chooses. Callers must stamp every artifact
-//! with [`NON_CANONICAL_BANNER`] and keep these runs out of any comparison
-//! that claims a result.
-
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -29,25 +15,19 @@ use crate::chat::{
 use crate::credits::{CreditLedger, CreditReservation};
 use crate::dispatch::DispatchPermit;
 
-/// Stamped on every artifact of a run that used this provider.
 pub const NON_CANONICAL_BANNER: &str = "NON-CANONICAL: Copilot CLI development run (hidden harness system prompt, unpinned upstream model)";
 
-/// The descriptor revision: the CLI does not expose a deployment pin.
 pub const UNPINNED_REVISION: &str = "unpinned-upstream";
 
 pub const OVERHEAD_REPORTED: &str = "reported-system-segments";
 pub const OVERHEAD_DERIVED: &str = "input-minus-keep-estimate";
 
-/// The CLI's per-process credit ceiling cannot go below this.
 pub const MIN_PROCESS_CREDITS: u32 = 30;
 
-/// Credit prices used only to size worst-case reservations against the
-/// run's cap. Settled spend always comes from the CLI's own report.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CreditRates {
     pub input_per_1k: f64,
     pub output_per_1k: f64,
-    /// Expected hidden harness tokens added to every prompt.
     pub overhead_tokens: u64,
 }
 
@@ -61,26 +41,17 @@ impl CreditRates {
 
 #[derive(Clone, Debug)]
 pub struct CopilotConfig {
-    /// The CLI binary; `copilot` on `PATH` unless overridden.
     pub program: PathBuf,
     pub model: String,
-    /// Passed as `--reasoning-effort` only when set; some models reject it.
     pub reasoning_effort: Option<String>,
     pub timeout: Duration,
-    /// Parent of the per-call empty working directories.
     pub workdir_root: PathBuf,
     pub rates: CreditRates,
-    /// `--max-ai-credits` for each CLI process (at least 30).
     pub process_credit_ceiling: u32,
-    /// Consecutive failed calls after which the provider stops spawning the
-    /// CLI for the rest of the run, so a systematic failure (auth, rate
-    /// limit) cannot burn the budget.
     pub breaker_threshold: u32,
 }
 
 impl CopilotConfig {
-    /// Defaults: `KEEP_COPILOT_BIN` or `copilot`; `KEEP_COPILOT_WORKDIR` or
-    /// the OS temporary directory.
     pub fn new(model: impl Into<String>) -> Self {
         Self {
             program: std::env::var_os("KEEP_COPILOT_BIN")
@@ -99,7 +70,6 @@ impl CopilotConfig {
     }
 }
 
-/// The CLI's argument list. The prompt is never part of it.
 pub fn cli_args(config: &CopilotConfig) -> Vec<String> {
     let mut args = vec![
         "--model".to_owned(),
@@ -108,7 +78,6 @@ pub fn cli_args(config: &CopilotConfig) -> Vec<String> {
         "json".into(),
         "--no-custom-instructions".into(),
         "--disable-builtin-mcps".into(),
-        // An unknown name disables every tool; an empty list does not.
         "--available-tools=none".into(),
         "--max-ai-credits".into(),
         config
@@ -126,7 +95,6 @@ pub fn cli_args(config: &CopilotConfig) -> Vec<String> {
     args
 }
 
-/// Flatten chat messages into the single prompt the CLI accepts.
 pub fn render_prompt(messages: &[Message]) -> String {
     messages
         .iter()
@@ -138,8 +106,6 @@ pub fn render_prompt(messages: &[Message]) -> String {
         .join("\n\n")
 }
 
-/// Everything Keep reads from one CLI event stream. Identifiers (session,
-/// request and message ids) are deliberately not kept.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParsedOutput {
     pub text: Option<String>,
@@ -151,9 +117,7 @@ pub struct ParsedOutput {
     pub reasoning_tokens: u64,
     pub nano_credits: Option<u64>,
     pub premium_requests: Option<f64>,
-    /// Hidden system-prompt segments plus tool definitions, as reported.
     pub overhead_tokens: Option<u64>,
-    /// Whether the stream shows a model call was started (and so may be billed).
     pub model_called: bool,
     pub exit_code: Option<i64>,
     pub errors: Vec<String>,
@@ -170,8 +134,6 @@ fn u(v: &Value) -> u64 {
     v.as_u64().unwrap_or(0)
 }
 
-/// Parse the CLI's `--output-format json` stream. Non-JSON lines are counted
-/// and skipped; usage comes from the last usage checkpoint.
 pub fn parse_jsonl(stdout: &str) -> ParsedOutput {
     let mut p = ParsedOutput::default();
     for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
@@ -254,9 +216,6 @@ pub fn parse_jsonl(stdout: &str) -> ParsedOutput {
     p
 }
 
-/// Map a failed CLI run to an error. Configuration problems (sign-in, an
-/// unavailable model, a rejected flag) are not retryable; rate limits,
-/// crashes and unknown failures are.
 pub fn classify_failure(exit: Option<i32>, stderr: &str, parsed: &ParsedOutput) -> ProviderError {
     let mut detail: Vec<&str> = parsed.errors.iter().map(String::as_str).collect();
     let stderr = stderr.trim();
@@ -309,7 +268,6 @@ pub fn classify_failure(exit: Option<i32>, stderr: &str, parsed: &ParsedOutput) 
     }
 }
 
-/// Build a response from a parsed stream that contains an answer.
 pub fn response_from(parsed: &ParsedOutput, keep_input_tokens: u64) -> Option<ChatResponse> {
     let text = parsed.text.clone()?;
     let reported = parsed.input_tokens.is_some();
@@ -355,17 +313,13 @@ pub struct CopilotCliChat {
     descriptor: ProviderDescriptor,
 }
 
-/// The outcome of one CLI process, before ledger settlement.
 struct Attempt {
     result: Result<ChatResponse, ProviderError>,
     credits: Option<f64>,
-    /// Whether the model may have been reached (and so billed).
     may_have_billed: bool,
 }
 
 impl CopilotCliChat {
-    /// `gate` bounds concurrent CLI processes and may be shared between the
-    /// answer and judge models; `ledger` holds the run's credit cap.
     pub fn new(
         config: CopilotConfig,
         _permit: &DispatchPermit,
@@ -452,9 +406,6 @@ impl CopilotCliChat {
         };
         let prompt = render_prompt(&req.messages);
         let mut stdin = child.stdin.take().expect("stdin is piped");
-        // Write concurrently with reading output so a large prompt cannot
-        // deadlock against a full stdout pipe. A CLI that exits before
-        // reading its input surfaces through its exit status instead.
         let writer = tokio::spawn(async move {
             let _ = stdin.write_all(prompt.as_bytes()).await;
             let _ = stdin.shutdown().await;
@@ -471,7 +422,6 @@ impl CopilotCliChat {
                     true,
                 );
             }
-            // Dropping the child kills it.
             Err(_) => {
                 writer.abort();
                 return fail(ProviderError::Timeout, true);

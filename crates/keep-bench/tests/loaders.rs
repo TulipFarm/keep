@@ -34,7 +34,6 @@ fn locomo_normalises_conversations_sessions_and_questions() {
     assert!(s1.date < h.sessions[1].date && h.sessions[1].date < h.sessions[2].date);
     assert_eq!(s1.turns[0].id, "synth-1:D1:1");
     assert_eq!(s1.turns[0].role, Role::Speaker("Mira".into()));
-    // Image captions are kept as text, since they carry answers.
     assert!(
         s1.turns[3]
             .text
@@ -44,10 +43,8 @@ fn locomo_normalises_conversations_sessions_and_questions() {
     let q = ds.questions.iter().find(|q| q.id == "synth-1:q3").unwrap();
     assert_eq!(q.answer, "cello; Lisbon");
     assert_eq!(q.category, "cat-3");
-    // "D2:4; D2:1" lists two evidence turns in one string.
     assert_eq!(q.evidence_turn_ids, ["synth-1:D2:4", "synth-1:D2:1"]);
     assert_eq!(q.evidence_session_ids, ["synth-1:session_2"]);
-    // LoCoMo questions carry no question date.
     assert!(q.query.asked_at.is_none());
 }
 
@@ -96,7 +93,6 @@ fn longmemeval_one_history_per_question_with_dated_query() {
     assert_eq!(h.sessions[2].id, "q000:2:sess_0_2");
     assert_eq!(h.sessions[0].turns[0].role, Role::User);
     assert_eq!(h.sessions[0].turns[1].role, Role::Assistant);
-    // has_answer marks evidence turns; answer_session_ids marks sessions.
     assert_eq!(q.evidence_turn_ids, ["q000:2:sess_0_2:0"]);
     assert_eq!(q.evidence_session_ids, ["q000:2:sess_0_2"]);
 }
@@ -115,8 +111,6 @@ fn longmemeval_abstention_comes_from_the_id_suffix() {
 
 #[test]
 fn baselines_see_only_the_query_never_scorer_fields() {
-    // The query is the only question data a baseline receives. Its
-    // serialised form must not contain the gold answer, evidence or labels.
     for ds in [locomo(), longmemeval()] {
         for q in &ds.questions {
             let v = serde_json::to_value(&q.query).unwrap();

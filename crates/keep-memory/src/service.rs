@@ -1,5 +1,4 @@
-//! The MEMORY service: every operation, with compare-and-swap, limits,
-//! retention, idempotency and forget.
+pub mod entries;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -7,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Duration, Utc};
 use keep_core::memory::{BehaviorHint, Category, MemoryLimits};
+use keep_core::metadata::check_metadata;
 use keep_core::{canonical_json, sha256_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,12 +17,10 @@ use crate::digest::hmac_sha256_hex;
 use crate::error::{LimitKind, MemoryError, Result};
 use crate::ledger::{ErasureJournal, LedgerTx, MemoryLedger};
 use crate::model::{
-    Annotation, ChangeKind, Entry, ErasureRecord, FileMeta, FileRecord, Head, Receipt,
-    ReceiptOutcome, Revision, TreeRecord,
+    Annotation, ChangeKind, Entry, EntryChange, ErasureRecord, FileMeta, FileRecord, Head,
+    MAX_SOURCES, Receipt, ReceiptOutcome, Revision, TreeRecord,
 };
 use crate::path;
-
-// ---------------------------------------------------------------- plumbing
 
 pub trait Clock: Send + Sync {
     fn now(&self) -> DateTime<Utc>;
@@ -37,7 +35,6 @@ impl Clock for SystemClock {
     }
 }
 
-/// A clock tests and benchmarks move by hand.
 #[derive(Debug)]
 pub struct ManualClock(std::sync::Mutex<DateTime<Utc>>);
 
@@ -63,7 +60,6 @@ impl Clock for ManualClock {
 }
 
 pub trait IdSource: Send + Sync {
-    /// A fresh identifier such as `mem_…`, `rev_…` or `ent_…`.
     fn next(&self, prefix: &str) -> String;
 }
 
@@ -76,7 +72,6 @@ impl IdSource for RandomIds {
     }
 }
 
-/// Deterministic identifiers for reproducible benchmarks and tests.
 #[derive(Debug, Default)]
 pub struct SequentialIds(AtomicU64);
 
@@ -87,15 +82,12 @@ impl IdSource for SequentialIds {
     }
 }
 
-/// Stored times keep microsecond precision so every backend agrees.
 pub fn micros(t: DateTime<Utc>) -> DateTime<Utc> {
     DateTime::from_timestamp_micros(t.timestamp_micros()).unwrap_or(t)
 }
 
-/// How long history and trash are kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Retention {
-    /// Prior revisions kept per file; the current head is not counted.
     pub max_revisions: usize,
     pub max_revision_age: Duration,
     pub trash: Duration,
@@ -111,23 +103,17 @@ impl Default for Retention {
     }
 }
 
-/// Who is acting.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Actor {
     pub principal: String,
     pub harness: Option<String>,
 }
 
-/// Per-operation context.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpCtx {
     pub actor: Actor,
     pub idempotency_key: Option<String>,
-    /// Whether this caller may place files in a profile category, which is
-    /// considered for every context bundle.
     pub can_pin_profile: bool,
-    /// Sources the written text derives from. They become protected lineage
-    /// on the entries this operation writes.
     pub dependencies: BTreeSet<String>,
 }
 
@@ -165,8 +151,6 @@ impl OpCtx {
     }
 }
 
-// ---------------------------------------------------------------- requests
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateFile {
@@ -177,7 +161,6 @@ pub struct CreateFile {
     pub description: String,
     #[serde(default)]
     pub entry_mode: EntryMode,
-    /// Fail unless the tree is still at this revision.
     pub expected_tree_revision: Option<u64>,
 }
 
@@ -208,23 +191,25 @@ pub struct Hunk {
     pub new: String,
 }
 
-/// A text edit. All of them operate on the visible Markdown.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Edit {
-    /// Replace `old` with `new`; `old` must match once unless `replace_all`.
     StrReplace {
         old: String,
         new: String,
         #[serde(default)]
         replace_all: bool,
     },
-    /// Insert `text` before 0-based `line`; the line count appends.
-    Insert { line: usize, text: String },
-    /// Apply hunks in order; each `old` must match exactly once at its turn.
-    Patch { hunks: Vec<Hunk> },
-    /// Replace the whole file.
-    Write { text: String },
+    Insert {
+        line: usize,
+        text: String,
+    },
+    Patch {
+        hunks: Vec<Hunk>,
+    },
+    Write {
+        text: String,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,11 +222,8 @@ pub struct MetadataPatch {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ListQuery {
-    /// `None` lists all; `Some(None)` lists uncategorised files.
     pub category: Option<Option<String>>,
-    /// Return files with paths after this one.
     pub after: Option<String>,
-    /// Page size; 0 means 100.
     pub limit: usize,
     pub include_trashed: bool,
 }
@@ -249,11 +231,13 @@ pub struct ListQuery {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ForgetSelector {
-    /// The whole file, all its history and its trash copy.
-    File { memory_id: String },
-    /// One entry across every revision of its file.
-    Entry { memory_id: String, entry_id: String },
-    /// Every occurrence of exact text, in one file or the whole tree.
+    File {
+        memory_id: String,
+    },
+    Entry {
+        memory_id: String,
+        entry_id: String,
+    },
     Text {
         memory_id: Option<String>,
         text: String,
@@ -270,8 +254,6 @@ impl ForgetSelector {
     }
 }
 
-// ---------------------------------------------------------------- results
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WriteOutcome {
@@ -279,10 +261,10 @@ pub struct WriteOutcome {
     pub head: Head,
     pub seq: u64,
     pub tree_revision: u64,
-    /// False when the request changed nothing.
     pub changed: bool,
-    /// True when this is a replayed idempotent request.
     pub replayed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<EntryChange>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -305,7 +287,6 @@ impl FileView {
 pub struct ListPage {
     pub files: Vec<FileRecord>,
     pub next_after: Option<String>,
-    /// Files matching the filter across all pages.
     pub total: usize,
     pub tree_revision: u64,
 }
@@ -334,8 +315,6 @@ pub struct ForgetOutcome {
     pub files_purged: Vec<String>,
     pub revisions_purged: usize,
     pub receipts_retired: usize,
-    /// `journaled` when the erasure journal survives a ledger restore,
-    /// otherwise `single_store`.
     pub recovery: String,
 }
 
@@ -344,8 +323,6 @@ pub struct MaintenanceOutcome {
     pub files_purged: usize,
     pub revisions_purged: usize,
 }
-
-// ---------------------------------------------------------------- service
 
 pub struct MemoryService {
     ledger: Arc<dyn MemoryLedger>,
@@ -357,18 +334,17 @@ pub struct MemoryService {
     receipt_key: Vec<u8>,
 }
 
-/// What an operation produces before the common commit path.
 enum Content {
     Same,
     Text(String),
     Entries(Vec<Entry>),
-    /// New text aligned against these entries instead of the head's.
+    Confirmed(Vec<Entry>),
     Realign(Vec<Entry>, String),
 }
 
 enum ReceiptCheck {
     Replay(WriteOutcome),
-    Fresh(Option<(String, String)>), // (key, digest)
+    Fresh(Option<(String, String)>),
 }
 
 impl MemoryService {
@@ -405,8 +381,6 @@ impl MemoryService {
         self
     }
 
-    /// The server secret used for receipt digests. Keep it stable across
-    /// restarts so idempotent retries keep working.
     pub fn with_receipt_key(mut self, key: impl Into<Vec<u8>>) -> Self {
         self.receipt_key = key.into();
         self
@@ -416,13 +390,10 @@ impl MemoryService {
         &self.limits
     }
 
-    fn now(&self) -> DateTime<Utc> {
+    pub(crate) fn now(&self) -> DateTime<Utc> {
         micros(self.clock.now())
     }
 
-    // ------------------------------------------------------------ trees
-
-    /// Create the tree if it does not exist and return it.
     pub async fn ensure_tree(&self, tree_id: &str, scope: &str) -> Result<TreeRecord> {
         let mut tx = self.ledger.begin().await?;
         if let Some(t) = tx.tree(tree_id).await? {
@@ -445,8 +416,6 @@ impl MemoryService {
         let mut tx = self.ledger.begin().await?;
         load_tree(tx.as_mut(), tree_id).await
     }
-
-    // ------------------------------------------------------------ reads
 
     pub async fn view(&self, tree_id: &str, memory_id: &str) -> Result<FileView> {
         let mut tx = self.ledger.begin().await?;
@@ -505,7 +474,6 @@ impl MemoryService {
         })
     }
 
-    /// Every live file with its head revision, ordered by path.
     pub async fn snapshot(&self, tree_id: &str) -> Result<(TreeRecord, Vec<FileView>)> {
         let mut tx = self.ledger.begin().await?;
         let tree = load_tree(tx.as_mut(), tree_id).await?;
@@ -517,7 +485,6 @@ impl MemoryService {
         Ok((tree, out))
     }
 
-    /// Revision summaries, newest first, including the head.
     pub async fn history(&self, tree_id: &str, memory_id: &str) -> Result<Vec<RevisionSummary>> {
         let mut tx = self.ledger.begin().await?;
         let file = self.any_file(tx.as_mut(), tree_id, memory_id).await?;
@@ -555,8 +522,6 @@ impl MemoryService {
             _ => Err(MemoryError::RevisionNotRetained(revision_id.to_owned())),
         }
     }
-
-    // ------------------------------------------------------------ writes
 
     pub async fn create(
         &self,
@@ -652,11 +617,6 @@ impl MemoryService {
         .await
     }
 
-    /// Like [`Self::edit`], but when `expected` is stale and the edit touches
-    /// only entries the newer saves left alone, replay it onto the current
-    /// head as a merge instead of failing. Overlapping changes return
-    /// [`MemoryError::MergeConflict`]; an unretained base returns the
-    /// original version conflict.
     pub async fn edit_merging(
         &self,
         ctx: &OpCtx,
@@ -665,7 +625,6 @@ impl MemoryService {
         expected: &Head,
         edit: &Edit,
     ) -> Result<WriteOutcome> {
-        // Both attempts share one request, so a retried key replays either.
         let request = json!({"op": "edit", "memory": memory_id, "expected": expected,
             "edit": edit, "merge": true});
         let current = match self
@@ -707,7 +666,6 @@ impl MemoryService {
         .await
     }
 
-    /// Replace a file's text with imported text, recorded as an import.
     pub async fn import_write(
         &self,
         ctx: &OpCtx,
@@ -725,7 +683,6 @@ impl MemoryService {
         .await
     }
 
-    /// Replace the descriptive annotation of one entry.
     pub async fn annotate(
         &self,
         ctx: &OpCtx,
@@ -823,8 +780,6 @@ impl MemoryService {
         .await
     }
 
-    /// Restore a retained revision as a new revision. Defaults to the head's
-    /// parent. History is never rewritten.
     pub async fn undo(
         &self,
         ctx: &OpCtx,
@@ -864,8 +819,6 @@ impl MemoryService {
         .await
     }
 
-    /// Move a file to the trash. Its path is freed immediately; it can be
-    /// restored for the trash retention period.
     pub async fn delete(
         &self,
         ctx: &OpCtx,
@@ -898,7 +851,6 @@ impl MemoryService {
         Ok(outcome)
     }
 
-    /// Bring a trashed file back. Its old path must be free.
     pub async fn restore(
         &self,
         ctx: &OpCtx,
@@ -959,11 +911,6 @@ impl MemoryService {
         Ok(outcome)
     }
 
-    // ------------------------------------------------------------ forget
-
-    /// Permanently erase content from every revision, the trash, annotations,
-    /// descriptions and idempotency receipts. There is no undo. A
-    /// content-free record is written to the erasure journal first.
     pub async fn forget(
         &self,
         ctx: &OpCtx,
@@ -1016,8 +963,6 @@ impl MemoryService {
                 ForgetSelector::Text { text, .. } => {
                     let hit: Vec<&Revision> =
                         revisions.iter().filter(|r| r.mentions(text)).collect();
-                    // Text inside the path cannot be removed without renaming
-                    // the file, so the whole file goes.
                     let whole = revisions
                         .iter()
                         .any(|r| r.meta.path.contains(text.as_str()));
@@ -1062,24 +1007,22 @@ impl MemoryService {
 
         tree.erasure_generation += 1;
         tree.tree_revision += 1;
-        let erasure_seq = self
-            .journal
-            .append(ErasureRecord {
-                seq: 0,
-                tree_id: tree_id.to_owned(),
-                memory_id: match selector {
-                    ForgetSelector::File { memory_id }
-                    | ForgetSelector::Entry { memory_id, .. } => Some(memory_id.clone()),
-                    ForgetSelector::Text { memory_id, .. } => memory_id.clone(),
-                },
-                selector: selector.kind().to_owned(),
-                generation: tree.erasure_generation,
-                purged_revisions: purged_revisions.clone(),
-                recorded_at: now,
-            })
-            .await?;
+        let record = ErasureRecord {
+            seq: 0,
+            tree_id: tree_id.to_owned(),
+            memory_id: match selector {
+                ForgetSelector::File { memory_id } | ForgetSelector::Entry { memory_id, .. } => {
+                    Some(memory_id.clone())
+                }
+                ForgetSelector::Text { memory_id, .. } => memory_id.clone(),
+            },
+            selector: selector.kind().to_owned(),
+            generation: tree.erasure_generation,
+            purged_revisions: purged_revisions.clone(),
+            recorded_at: now,
+        };
+        let erasure_seq = self.record_erasure(tx.as_mut(), record).await?;
 
-        // Write replacement heads first, then delete the purged revisions.
         let forget_ctx = OpCtx {
             dependencies: BTreeSet::new(),
             can_pin_profile: true,
@@ -1123,9 +1066,59 @@ impl MemoryService {
         })
     }
 
-    /// Re-apply every journaled erasure, for example after restoring the
-    /// ledger from a backup. If a purged revision is a file's head, the whole
-    /// file is purged, because the replacement head may not exist anymore.
+    async fn record_erasure(&self, tx: &mut dyn LedgerTx, record: ErasureRecord) -> Result<u64> {
+        if !self.journal.independent()
+            && let Some(seq) = tx.journal(&record).await?
+        {
+            return Ok(seq);
+        }
+        self.journal.append(record).await
+    }
+
+    pub async fn tree_ids(&self, prefix: &str) -> Result<Vec<String>> {
+        self.ledger.begin().await?.tree_ids(prefix).await
+    }
+
+    pub async fn forget_tree(&self, tree_id: &str) -> Result<MaintenanceOutcome> {
+        let mut tx = self.ledger.begin().await?;
+        let mut out = MaintenanceOutcome::default();
+        let Some(mut tree) = tx.tree(tree_id).await? else {
+            return Ok(out);
+        };
+        let now = self.now();
+        tree.erasure_generation += 1;
+        tree.tree_revision += 1;
+        for file in tx.files(tree_id, true).await? {
+            let purged_revisions: Vec<String> = tx
+                .revisions(&file.memory_id)
+                .await?
+                .into_iter()
+                .map(|r| r.revision_id)
+                .collect();
+            out.files_purged += 1;
+            out.revisions_purged += purged_revisions.len();
+            let record = ErasureRecord {
+                seq: 0,
+                tree_id: tree_id.to_owned(),
+                memory_id: Some(file.memory_id.clone()),
+                selector: "file".to_owned(),
+                generation: tree.erasure_generation,
+                purged_revisions,
+                recorded_at: now,
+            };
+            self.record_erasure(tx.as_mut(), record).await?;
+            tx.purge_file(&file.memory_id).await?;
+            for mut r in tx.receipts_for_file(&file.memory_id).await? {
+                r.digest = None;
+                r.outcome = None;
+                tx.put_receipt(&r).await?;
+            }
+        }
+        tx.put_tree(&tree).await?;
+        tx.commit().await?;
+        Ok(out)
+    }
+
     pub async fn replay_erasure_journal(&self, tree_id: &str) -> Result<MaintenanceOutcome> {
         let records = self.journal.records(tree_id).await?;
         let mut tx = self.ledger.begin().await?;
@@ -1180,7 +1173,6 @@ impl MemoryService {
         Ok(out)
     }
 
-    /// Purge trash past retention and history past the revision limits.
     pub async fn sweep(&self, tree_id: &str) -> Result<MaintenanceOutcome> {
         let mut tx = self.ledger.begin().await?;
         let mut tree = load_tree(tx.as_mut(), tree_id).await?;
@@ -1207,8 +1199,6 @@ impl MemoryService {
         tx.commit().await?;
         Ok(out)
     }
-
-    // ------------------------------------------------------------ internals
 
     fn trash_expired(&self, file: &FileRecord, now: DateTime<Utc>) -> bool {
         file.deleted_at
@@ -1241,7 +1231,6 @@ impl MemoryService {
         Ok(f)
     }
 
-    /// The shared read-check-write path for single-file revisions.
     async fn mutate<F>(
         &self,
         ctx: &OpCtx,
@@ -1294,7 +1283,6 @@ impl MemoryService {
         Ok(outcome)
     }
 
-    /// Validate path, permissions and limits, then write.
     async fn commit_change(
         &self,
         tx: &mut dyn LedgerTx,
@@ -1347,8 +1335,6 @@ impl MemoryService {
         Ok((file, rev))
     }
 
-    /// Build the revision, check per-file limits and persist it. Returns no
-    /// revision when nothing changed.
     async fn commit_change_unchecked(
         &self,
         tx: &mut dyn LedgerTx,
@@ -1367,14 +1353,16 @@ impl MemoryService {
             parents,
         } = draft;
         let old_entries: &[Entry] = head.as_ref().map(|h| h.entries.as_slice()).unwrap_or(&[]);
+        let confirmed = matches!(content, Content::Confirmed(_));
         let entries = match content {
             Content::Same => old_entries.to_vec(),
-            Content::Entries(e) => e,
+            Content::Entries(e) | Content::Confirmed(e) => e,
             Content::Text(text) => self.align_text(old_entries, &text, &meta, ctx, now)?,
             Content::Realign(base, text) => self.align_text(&base, &text, &meta, ctx, now)?,
         };
         let version = version_hash(&meta, &entries);
         if let (Some(file), Some(h)) = (&current, &head)
+            && !confirmed
             && h.version == version
             && h.meta == meta
         {
@@ -1515,7 +1503,6 @@ impl MemoryService {
         Ok(())
     }
 
-    /// Drop revisions beyond the history limits. The head never counts.
     async fn prune(
         &self,
         tx: &mut dyn LedgerTx,
@@ -1565,6 +1552,7 @@ impl MemoryService {
                     tree_revision: o.tree_revision,
                     changed: false,
                     replayed: true,
+                    entry: o.entry.clone(),
                 })),
                 (None, _) | (_, None) => Err(MemoryError::IdempotencyKeyRetired),
                 _ => Err(MemoryError::IdempotencyConflict),
@@ -1599,6 +1587,7 @@ impl MemoryService {
                 version: Some(outcome.head.version.clone()),
                 seq: Some(outcome.seq),
                 tree_revision: outcome.tree_revision,
+                entry: outcome.entry.clone(),
             }),
             created_at: now,
         })
@@ -1624,6 +1613,7 @@ fn outcome(file: &FileRecord, tree: &TreeRecord, changed: bool) -> WriteOutcome 
         tree_revision: tree.tree_revision,
         changed,
         replayed: false,
+        entry: None,
     }
 }
 
@@ -1648,8 +1638,6 @@ async fn load_revision(tx: &mut dyn LedgerTx, revision_id: &str) -> Result<Revis
         .ok_or_else(|| MemoryError::Storage(format!("revision {revision_id} is missing")))
 }
 
-/// The version hash covers visible text, file metadata and descriptive
-/// annotations, so any user-visible change produces a new version.
 pub fn version_hash(meta: &FileMeta, entries: &[Entry]) -> String {
     let annotations: Vec<Value> = entries
         .iter()
@@ -1731,11 +1719,20 @@ fn validate_display_name(name: &str) -> Result<()> {
 }
 
 fn validate_annotation(a: &Annotation) -> Result<()> {
-    if a.sources.len() > 16 || a.sources.iter().any(|s| s.len() > 512) {
+    if a.sources.len() > MAX_SOURCES || a.sources.iter().any(|s| s.len() > 512) {
+        return Err(MemoryError::InvalidRequest(format!(
+            "at most {MAX_SOURCES} sources of up to 512 bytes"
+        )));
+    }
+    if a.kind
+        .as_ref()
+        .is_some_and(|k| k.trim().is_empty() || k.len() > 64 || k.chars().any(char::is_control))
+    {
         return Err(MemoryError::InvalidRequest(
-            "at most 16 sources of up to 512 bytes".into(),
+            "a kind is 1 to 64 bytes on one line".into(),
         ));
     }
+    check_metadata("fields", &a.fields).map_err(MemoryError::InvalidRequest)?;
     if a.note.as_ref().is_some_and(|n| n.len() > 1024) {
         return Err(MemoryError::InvalidRequest(
             "notes are at most 1 KiB".into(),
@@ -1751,7 +1748,6 @@ fn validate_annotation(a: &Annotation) -> Result<()> {
     Ok(())
 }
 
-/// Remove forgotten content from a head revision.
 fn scrub(head: &Revision, selector: &ForgetSelector) -> (FileMeta, Content) {
     match selector {
         ForgetSelector::File { .. } => (head.meta.clone(), Content::Same),
@@ -1772,8 +1768,6 @@ fn scrub(head: &Revision, selector: &ForgetSelector) -> (FileMeta, Content) {
                     .map(|p| path::default_display_name(&p))
                     .unwrap_or_default();
             }
-            // Scrub entries one by one first so identities survive, then cut
-            // any occurrence that spans entry boundaries.
             let entries: Vec<Entry> = head
                 .entries
                 .iter()
@@ -1788,6 +1782,10 @@ fn scrub(head: &Revision, selector: &ForgetSelector) -> (FileMeta, Content) {
                     {
                         e.annotation.note = None;
                     }
+                    e.annotation.kind.take_if(|k| k.contains(text.as_str()));
+                    e.annotation
+                        .fields
+                        .retain(|k, v| !k.contains(text.as_str()) && !v.contains(text.as_str()));
                     e
                 })
                 .filter(|e| !e.text.is_empty())

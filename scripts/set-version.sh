@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Set the workspace version, and the keep-* entries in Cargo.lock, to X.Y.Z.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

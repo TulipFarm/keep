@@ -1,5 +1,3 @@
-//! Typed errors. Every failure a caller can act on has its own variant.
-
 use serde::{Deserialize, Serialize};
 
 use crate::model::Head;
@@ -78,7 +76,6 @@ impl MemoryError {
         MemoryError::NotFound { what: what.into() }
     }
 
-    /// A stable machine-readable code.
     pub fn code(&self) -> &'static str {
         match self {
             MemoryError::NotFound { .. } => "NOT_FOUND",

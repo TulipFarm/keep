@@ -1,28 +1,19 @@
-//! Structured errors with stable codes, shared by MCP and HTTP.
-
 use keep_knowledge::KnowledgeError;
 use keep_memory::MemoryError;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-/// Stable, lowercase error codes. Clients may match on these.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
-    /// The request is malformed or names something impossible.
     Invalid,
-    /// Missing or wrong bearer token.
     Unauthorized,
     PermissionDenied,
     NotFound,
-    /// The state changed underneath the caller; re-read and retry.
     Conflict,
     PayloadTooLarge,
-    /// A size or count limit of the Memory tree would be broken.
     LimitExceeded,
-    /// A token budget is above its cap, or required context does not fit.
     BudgetExceeded,
-    /// Storage or a vector backend failed; the request may be retried.
     Unavailable,
     Internal,
 }
@@ -79,13 +70,18 @@ impl ErrorCode {
     }
 }
 
+const NEEDS_A_PERSON: [&str; 4] = [
+    "KEEP_PAUSED",
+    "DATABASE_MISSING",
+    "DOCKER_NOT_RUNNING",
+    "PORT_IN_USE",
+];
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ApiError {
     pub code: ErrorCode,
     pub message: String,
-    /// The engine's own, finer-grained code, such as `VERSION_CONFLICT`.
     pub reason: Option<String>,
-    /// Machine-readable context, such as the current head on a conflict.
     pub details: Option<Value>,
 }
 
@@ -105,6 +101,14 @@ impl ApiError {
             reason: None,
             details: None,
         }
+    }
+
+    pub fn retryable(&self) -> bool {
+        let blocked = self
+            .reason
+            .as_deref()
+            .is_some_and(|r| NEEDS_A_PERSON.contains(&r));
+        self.code.retryable() && !blocked
     }
 
     pub fn invalid(message: impl Into<String>) -> Self {
@@ -129,12 +133,11 @@ impl ApiError {
         self
     }
 
-    /// The JSON body both transports return.
     pub fn to_json(&self) -> Value {
         let mut e = json!({
             "code": self.code.as_str(),
             "message": self.message,
-            "retryable": self.code.retryable(),
+            "retryable": self.retryable(),
         });
         if let Some(r) = &self.reason {
             e["reason"] = json!(r);
@@ -145,7 +148,6 @@ impl ApiError {
         json!({ "error": e })
     }
 
-    /// Read back a body made by [`ApiError::to_json`].
     pub fn from_json(v: &Value) -> Option<Self> {
         let e = v.get("error")?;
         let code = ErrorCode::parse(e.get("code")?.as_str()?)?;
@@ -213,6 +215,7 @@ impl From<KnowledgeError> for ApiError {
         let (code, reason) = match &e {
             K::NotFound => (ErrorCode::NotFound, "NOT_FOUND"),
             K::Conflict(_) => (ErrorCode::Conflict, "CONFLICT"),
+            K::OperationClosed => (ErrorCode::Conflict, "OPERATION_CLOSED"),
             K::BudgetExhausted => (ErrorCode::BudgetExceeded, "BUDGET_EXHAUSTED"),
             K::Invalid(_) => (ErrorCode::Invalid, "INVALID"),
             K::Storage(_) => (ErrorCode::Unavailable, "STORAGE"),

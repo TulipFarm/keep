@@ -15,13 +15,11 @@ export async function loadDemo(): Promise<Demo> {
 }
 
 export function mount(el: HTMLElement, data: Demo, onSelect?: (n: GraphNode | null) => void): Viewer {
-  // The home page is light only.
-  return mountGraph(el, data, { dark: false, onSelect });
+  return mountGraph(el, data, { dark: matchMedia("(prefers-color-scheme: dark)").matches, onSelect });
 }
 
 const SINGULAR: Record<string, string> = { people: "person", places: "place", objects: "object", events: "event", groups: "group" };
 
-/** Mount when the element scrolls near the view, so the page loads without the graph file. */
 export function whenVisible(el: Element, fn: () => void) {
   const io = new IntersectionObserver((entries) => {
     if (entries.some((e) => e.isIntersecting)) {
@@ -41,13 +39,11 @@ export function counts(data: Demo) {
 
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
 
-/** HTML for a clicked dot: what Keep knows about it and where it read that. */
 export function card(viewer: Viewer, n: GraphNode): string {
   const near = viewer.neighbours(n.id);
   const attrs = ((n.data?.attributes as { predicate: string; object: string; status: string }[] | undefined) ?? []).filter((a) => a.status !== "superseded");
   const links = near.filter((x) => ["fact", "names", "mentions", "cites"].includes(x.edge.kind));
   const sources = near.filter((x) => x.node.kind === "source");
-  // Extraction from documents does not type entities well; the wiki page of the same name says what it is.
   const page = sources.find((x) => x.node.label.toLowerCase() === n.label.toLowerCase());
   const kind = n.kind === "entity" ? SINGULAR[page?.node.group ?? ""] : n.kind === "file" ? "Memory file" : n.kind === "source" ? "wiki page" : n.kind;
   const rows = [

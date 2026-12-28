@@ -70,8 +70,6 @@ def load(limit: int) -> list[dict]:
     return reqs
 
 
-# A reader's own notes, written for this demo. They show Memory beside
-# Knowledge: Keep links each file to the entities it names.
 MEMORY = {
     "/profile.md": """# Reader profile
 

@@ -1,22 +1,9 @@
-//! Token counting.
-//!
-//! Real runs must count tokens with the answer model's own tokenizer, because
-//! the full-context fit mask and every budget depend on it. Until a tokenizer
-//! is pinned, [`ApproxTokenizer`] gives a deterministic estimate that is
-//! labelled as such everywhere it is used.
-
 pub trait Tokenizer: Send + Sync {
-    /// Stable identifier recorded in artifacts, e.g. `approx-v1`.
     fn id(&self) -> &str;
-    /// Whether counts are exact for the pinned model.
     fn exact(&self) -> bool;
     fn count(&self, text: &str) -> usize;
 }
 
-/// A deterministic estimator: each run of letters or digits costs one token
-/// per started four characters, and every other non-space character costs one.
-/// It tends to land within a few tens of percent of BPE tokenizers on English
-/// chat text. It is an estimate, never a substitute for the pinned tokenizer.
 #[derive(Clone, Debug, Default)]
 pub struct ApproxTokenizer;
 
@@ -47,11 +34,6 @@ impl Tokenizer for ApproxTokenizer {
     }
 }
 
-/// An OpenAI BPE encoding from `tiktoken-rs`, used as a named stand-in when
-/// the answer model's own tokenizer is unavailable (for example a model
-/// reached through a harness that hides it). Counts are real BPE counts for
-/// that encoding but are never exact for a different model family, so
-/// `exact()` is always false.
 #[derive(Clone, Copy, Debug)]
 pub struct TiktokenTokenizer {
     encoding: TiktokenEncoding,
@@ -93,9 +75,6 @@ impl Tokenizer for TiktokenTokenizer {
     }
 }
 
-/// Resolve a manifest tokenizer id to an implementation. Returns `None` for
-/// ids this build cannot count with (callers fall back to [`ApproxTokenizer`]
-/// and say so).
 pub fn tokenizer_for(id: &str) -> Option<std::sync::Arc<dyn Tokenizer>> {
     match id {
         "approx-v1" => Some(std::sync::Arc::new(ApproxTokenizer)),

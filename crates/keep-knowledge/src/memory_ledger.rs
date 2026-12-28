@@ -1,7 +1,3 @@
-//! In-process ledger for tests, dry runs and small embedded uses. It follows
-//! exactly the same contract as the Postgres ledger (the conformance suite
-//! runs against both) but keeps nothing across restarts.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
@@ -15,10 +11,15 @@ use crate::ledger::{
 };
 use crate::model::{
     Chunk, Entity, Episode, ErasureEntry, Evidence, Fact, FactStatus, Job, JobCounts, JobKind,
-    JobState, NewJob, Source, Time, digest_hex,
+    JobQueue, JobState, Lane, NewJob, Source, Time, digest_hex,
 };
 
-/// How long a claimed job stays leased before another worker may take it.
+use crate::operation::{
+    DocumentError, DocumentResult, DocumentState, OperationCounts, OperationPage, OperationRef,
+    PageRequest, Recorded, writable,
+};
+use crate::summary::{StoredSummary, SummaryClaim, SummarySaved, content_digest};
+
 pub const LEASE_SECONDS: i64 = 300;
 
 type Key = (String, String);
@@ -33,7 +34,6 @@ struct State {
     episodes: BTreeMap<Key, Episode>,
     chunks: BTreeMap<Key, Chunk>,
     entities: BTreeMap<Key, Entity>,
-    /// (corpus, entity id) -> alias -> sources that stated it.
     aliases: BTreeMap<Key, BTreeMap<String, BTreeSet<String>>>,
     facts: BTreeMap<Key, Fact>,
     jobs: Vec<Job>,
@@ -42,8 +42,18 @@ struct State {
     generations: BTreeMap<Key, i64>,
     index_cache: BTreeMap<Key, (i64, String)>,
     journal: Vec<ErasureEntry>,
-    /// (corpus, chunk id) -> stored vector.
     vectors: BTreeMap<Key, Kept>,
+    operations: BTreeMap<Key, Operation>,
+    next_document: i64,
+    summaries: BTreeMap<Key, StoredSummary>,
+    summary_queue: BTreeMap<Key, (Time, i32)>,
+}
+
+struct Operation {
+    partition: String,
+    closed: bool,
+    updated_at: Time,
+    documents: BTreeMap<String, (i64, Recorded)>,
 }
 
 struct Kept {
@@ -54,6 +64,50 @@ struct Kept {
 }
 
 impl State {
+    fn writable(&self, corpus: &str, operation: &OperationRef) -> Result<()> {
+        let held = self.operations.get(&key(corpus, &operation.id));
+        writable(held.map(|o| o.closed))
+    }
+
+    fn record(&mut self, corpus: &str, operation: &OperationRef, result: &DocumentResult) {
+        self.next_document += 1;
+        let next = self.next_document;
+        let Some(held) = self.operations.get_mut(&key(corpus, &operation.id)) else {
+            return;
+        };
+        let recorded = Recorded {
+            digest: operation.digest.clone(),
+            result: result.clone(),
+        };
+        held.documents
+            .entry(result.source_id.clone())
+            .and_modify(|d| d.1 = recorded.clone())
+            .or_insert((next, recorded));
+    }
+
+    fn unrecord(&mut self, corpus: &str, partition: Option<&str>, source_id: &str) {
+        for ((c, _), op) in &mut self.operations {
+            if c == corpus && partition.is_none_or(|p| op.partition == p) {
+                op.documents.remove(source_id);
+            }
+        }
+    }
+
+    fn sources_of(&self, corpus: &str, target: &str) -> Vec<String> {
+        let k = key(corpus, target);
+        let mut out: Vec<String> = self
+            .episodes
+            .get(&k)
+            .map(|e| e.source_id.clone())
+            .into_iter()
+            .chain(self.chunks.get(&k).map(|c| c.source_id.clone()))
+            .collect();
+        if let Some(f) = self.facts.get(&k) {
+            out.extend(f.evidence.iter().map(|e| e.source_id.clone()));
+        }
+        out
+    }
+
     fn bump(&mut self, corpus: &str, partition: &str) {
         *self.generations.entry(key(corpus, partition)).or_insert(0) += 1;
     }
@@ -72,19 +126,17 @@ impl State {
                 next_attempt_at: now,
                 lease: None,
                 last_error: None,
+                lane: j.lane,
             });
         }
     }
 
-    /// Delete a source and everything derived only from it.
     fn purge(&mut self, corpus: &str, source_id: &str, now: Time) -> Option<PurgeReport> {
         let src = self.sources.remove(&key(corpus, source_id))?;
+        self.unrecord(corpus, Some(&src.partition), source_id);
         Some(self.purge_episodes(corpus, &src, None, true, now))
     }
 
-    /// Delete episodes of `src` (all of them with `None`) and everything
-    /// derived only from them. With `forget` the source's stored vectors go
-    /// at once; otherwise removed chunks' vectors wait out the grace period.
     fn purge_episodes(
         &mut self,
         corpus: &str,
@@ -95,6 +147,10 @@ impl State {
     ) -> PurgeReport {
         let s = self;
         let source_id = src.id.as_str();
+        if only.is_none() {
+            s.summaries.remove(&key(corpus, source_id));
+            s.summary_queue.remove(&key(corpus, source_id));
+        }
         let mut report = PurgeReport {
             partition: src.partition.clone(),
             ..Default::default()
@@ -159,8 +215,6 @@ impl State {
             splice_versions(f, &dead);
         }
 
-        // Aliases are recorded per source, not per episode: they stay while
-        // any episode of the source does.
         if !survivors {
             for (_, m) in s.aliases.iter_mut().filter(|((c, _), _)| c == corpus) {
                 for srcs in m.values_mut() {
@@ -211,7 +265,6 @@ impl State {
         self.entity_with_aliases_from(e, None)
     }
 
-    /// Aliases of `e`; with `sources`, only those stated by one of them.
     fn aliases_of(&self, e: &Entity, sources: Option<&[String]>) -> BTreeSet<String> {
         self.aliases
             .get(&key(&e.corpus, &e.id))
@@ -254,7 +307,6 @@ impl MemoryLedger {
     }
 }
 
-/// Whether a fact has evidence from one of `sources` (any fact without a filter).
 fn supported_by(f: &Fact, sources: Option<&[String]>) -> bool {
     sources.is_none_or(|ids| f.evidence.iter().any(|e| ids.contains(&e.source_id)))
 }
@@ -279,6 +331,15 @@ impl Ledger for MemoryLedger {
         let src = &batch.source;
         let corpus = src.corpus.as_str();
         let mut report = IngestReport::default();
+        if let Some(operation) = &batch.operation {
+            s.writable(corpus, operation)?;
+            let held = s.operations.get(&key(corpus, &operation.id));
+            let known = held.and_then(|o| o.documents.get(&src.id));
+            if let Some((_, known)) = known.filter(|(_, r)| r.answers(&operation.digest)) {
+                report.document = Some(known.result.clone());
+                return Ok(report);
+            }
+        }
         let plan = match s.sources.get(&key(corpus, &src.id)) {
             Some(existing) => {
                 let held: BTreeSet<(String, String)> = s
@@ -295,7 +356,6 @@ impl Ledger for MemoryLedger {
         let mut fresh = BTreeSet::new();
         for e in &batch.episodes {
             match s.episodes.get(&key(corpus, &e.id)) {
-                // Purged below before the new revision is inserted.
                 Some(old) if old.source_id == src.id && purging(&e.id) => {
                     fresh.insert(e.id.clone());
                 }
@@ -343,6 +403,7 @@ impl Ledger for MemoryLedger {
             jobs.push(NewJob {
                 kind: JobKind::Extract,
                 target: e.id.clone(),
+                lane: batch.lane,
             });
             report.episodes_added += 1;
         }
@@ -358,6 +419,7 @@ impl Ledger for MemoryLedger {
             jobs.push(NewJob {
                 kind: JobKind::Project,
                 target: c.id.clone(),
+                lane: batch.lane,
             });
             report.chunks_added += 1;
         }
@@ -365,6 +427,17 @@ impl Ledger for MemoryLedger {
         s.enqueue(corpus, &jobs, batch.now);
         if report.source_created || report.replaced || report.episodes_added > 0 {
             s.bump(corpus, &src.partition);
+        }
+        if report.changed_episodes() {
+            s.summaries.remove(&key(corpus, &src.id));
+            if let Some(due) = batch.summary_due {
+                s.summary_queue.insert(key(corpus, &src.id), (due, 0));
+            }
+        }
+        if let Some(operation) = &batch.operation {
+            let result = DocumentResult::of(&src.id, &report);
+            s.record(corpus, operation, &result);
+            report.document = Some(result);
         }
         Ok(report)
     }
@@ -541,10 +614,10 @@ impl Ledger for MemoryLedger {
                 _ => return Ok(ApplyOutcome::Conflict),
             }
         }
-        let new_ids: BTreeSet<&str> = c.new_facts.iter().map(|f| f.id.as_str()).collect();
-        if c.evidence.iter().any(|e| {
-            !new_ids.contains(e.fact_id.as_str()) && !s.facts.contains_key(&key(corpus, &e.fact_id))
-        }) {
+        if c.relied_on_facts()
+            .iter()
+            .any(|id| !s.facts.contains_key(&key(corpus, id)))
+        {
             return Ok(ApplyOutcome::Conflict);
         }
         for e in &c.entities {
@@ -574,7 +647,6 @@ impl Ledger for MemoryLedger {
             let f = s.facts.get_mut(&key(corpus, &e.fact_id)).expect("checked");
             if !f.evidence.iter().any(|x| x.id == e.id) {
                 f.evidence.push(e.clone());
-                // Same order as the Postgres ledger.
                 f.evidence
                     .sort_by(|a, b| (a.recorded_at, &a.id).cmp(&(b.recorded_at, &b.id)));
             }
@@ -665,7 +737,13 @@ impl Ledger for MemoryLedger {
         Ok(())
     }
 
-    async fn claim_jobs(&self, corpus: &str, now: Time, limit: usize) -> Result<Vec<Job>> {
+    async fn claim_jobs(
+        &self,
+        corpus: &str,
+        lane: Lane,
+        now: Time,
+        limit: usize,
+    ) -> Result<Vec<Job>> {
         let mut s = self.lock();
         let mut out = Vec::new();
         let mut lease = s.next_lease;
@@ -677,7 +755,7 @@ impl Ledger for MemoryLedger {
                 j.state,
                 JobState::Pending | JobState::RetryScheduled | JobState::Running
             ) && j.next_attempt_at <= now;
-            if j.corpus == corpus && due {
+            if j.corpus == corpus && j.lane == lane && due {
                 lease += 1;
                 j.state = JobState::Running;
                 j.attempts += 1;
@@ -792,7 +870,21 @@ impl Ledger for MemoryLedger {
         } else {
             j.state = JobState::Failed;
         }
-        Ok(j.state)
+        let state = j.state;
+        if state == JobState::Failed {
+            for source in s.sources_of(&job.corpus, &job.target) {
+                for ((c, _), op) in &mut s.operations {
+                    if *c == job.corpus
+                        && let Some((_, d)) = op.documents.get_mut(&source)
+                        && d.result.state == DocumentState::Stored
+                    {
+                        d.result.state = DocumentState::Failed;
+                        d.result.error = Some(DocumentError::indexing());
+                    }
+                }
+            }
+        }
+        Ok(state)
     }
 
     async fn job_counts(
@@ -825,18 +917,70 @@ impl Ledger for MemoryLedger {
         Ok(counts)
     }
 
-    async fn due_corpora(&self, now: Time, limit: usize) -> Result<Vec<String>> {
-        let mut out = std::collections::BTreeSet::new();
-        for j in &self.lock().jobs {
-            if matches!(
-                j.state,
-                JobState::Pending | JobState::RetryScheduled | JobState::Running
-            ) && j.next_attempt_at <= now
-            {
-                out.insert(j.corpus.clone());
-            }
+    async fn has_pending_jobs(&self, corpus: &str, partition: &str, ns: &str) -> Result<bool> {
+        Ok(self.job_counts(corpus, partition, ns, false).await?.pending > 0)
+    }
+
+    async fn job_queue(&self, now: Time) -> Result<JobQueue> {
+        let s = self.lock();
+        let mut queue = JobQueue::default();
+        for j in s.jobs.iter().filter(|j| j.state != JobState::Succeeded) {
+            let due = matches!(j.state, JobState::Pending | JobState::RetryScheduled)
+                && j.next_attempt_at <= now;
+            queue.add(j.lane, j.state, 1, due.then_some(j.next_attempt_at));
         }
-        Ok(out.into_iter().take(limit).collect())
+        Ok(queue)
+    }
+
+    async fn prune_jobs(&self, state: JobState, before: Time, limit: usize) -> Result<usize> {
+        if !matches!(state, JobState::Succeeded | JobState::Failed) {
+            return Ok(0);
+        }
+        let mut s = self.lock();
+        let mut old: Vec<(Time, i64)> = s
+            .jobs
+            .iter()
+            .filter(|j| j.state == state && j.next_attempt_at < before)
+            .map(|j| (j.next_attempt_at, j.id))
+            .collect();
+        old.sort();
+        let gone: BTreeSet<i64> = old.into_iter().take(limit).map(|(_, id)| id).collect();
+        s.jobs.retain(|j| !gone.contains(&j.id));
+        Ok(gone.len())
+    }
+
+    async fn drop_orphan_jobs(&self, corpus: &str) -> Result<usize> {
+        let mut guard = self.lock();
+        let s = &mut *guard;
+        let before = s.jobs.len();
+        s.jobs.retain(|j| {
+            let k = key(corpus, &j.target);
+            j.corpus != corpus
+                || j.kind == JobKind::Unproject
+                || s.episodes.contains_key(&k)
+                || s.chunks.contains_key(&k)
+                || s.facts.contains_key(&k)
+        });
+        Ok(before - s.jobs.len())
+    }
+
+    async fn next_due_corpus(&self, lane: Lane, after: &str, now: Time) -> Result<Option<String>> {
+        Ok(self
+            .lock()
+            .jobs
+            .iter()
+            .filter(|j| {
+                j.lane == lane
+                    && j.corpus.as_str() > after
+                    && j.next_attempt_at <= now
+                    && matches!(
+                        j.state,
+                        JobState::Pending | JobState::RetryScheduled | JobState::Running
+                    )
+            })
+            .map(|j| &j.corpus)
+            .min()
+            .cloned())
     }
 
     async fn jobs(&self, corpus: &str) -> Result<Vec<Job>> {
@@ -994,6 +1138,22 @@ impl Ledger for MemoryLedger {
         })
     }
 
+    async fn partition_sources(
+        &self,
+        corpus: &str,
+        partition: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        Ok(self
+            .lock()
+            .sources
+            .values()
+            .filter(|x| x.corpus == corpus && partition.is_none_or(|p| x.partition == p))
+            .map(|x| x.id.clone())
+            .take(limit)
+            .collect())
+    }
+
     async fn cached_index(&self, corpus: &str, partition: &str) -> Result<Option<(i64, String)>> {
         Ok(self
             .lock()
@@ -1081,6 +1241,225 @@ impl Ledger for MemoryLedger {
         Ok(self.lock().purge(corpus, source_id, now))
     }
 
+    async fn purge_sources(
+        &self,
+        corpus: &str,
+        partition: Option<&str>,
+        source_ids: &[String],
+        now: Time,
+    ) -> Result<Vec<(String, PurgeReport)>> {
+        let mut s = self.lock();
+        let mut out = Vec::new();
+        for id in source_ids {
+            let owned = s
+                .sources
+                .get(&key(corpus, id))
+                .is_some_and(|src| partition.is_none_or(|p| src.partition == p));
+            if owned && let Some(report) = s.purge(corpus, id, now) {
+                out.push((id.clone(), report));
+            }
+            s.unrecord(corpus, partition, id);
+        }
+        Ok(out)
+    }
+
+    async fn open_operation(
+        &self,
+        corpus: &str,
+        partition: &str,
+        id: &str,
+        create: bool,
+        now: Time,
+    ) -> Result<Option<bool>> {
+        let mut s = self.lock();
+        let k = key(corpus, id);
+        if create {
+            s.operations.entry(k.clone()).or_insert_with(|| Operation {
+                partition: partition.into(),
+                closed: false,
+                updated_at: now,
+                documents: BTreeMap::new(),
+            });
+        }
+        let held = s.operations.get_mut(&k);
+        Ok(held.filter(|o| o.partition == partition).map(|o| {
+            o.updated_at = now;
+            o.closed
+        }))
+    }
+
+    async fn recorded_documents(
+        &self,
+        corpus: &str,
+        operation: &str,
+        source_ids: &[String],
+    ) -> Result<Vec<Recorded>> {
+        let s = self.lock();
+        let Some(held) = s.operations.get(&key(corpus, operation)) else {
+            return Ok(vec![]);
+        };
+        let found = source_ids.iter().filter_map(|id| held.documents.get(id));
+        Ok(found.map(|(_, r)| r.clone()).collect())
+    }
+
+    async fn record_document(
+        &self,
+        corpus: &str,
+        operation: &OperationRef,
+        result: &DocumentResult,
+    ) -> Result<()> {
+        let mut s = self.lock();
+        s.writable(corpus, operation)?;
+        s.record(corpus, operation, result);
+        Ok(())
+    }
+
+    async fn close_operation(&self, corpus: &str, id: &str, now: Time) -> Result<()> {
+        let mut s = self.lock();
+        let Some(held) = s.operations.get_mut(&key(corpus, id)) else {
+            return Err(KnowledgeError::NotFound);
+        };
+        held.closed = true;
+        held.updated_at = now;
+        Ok(())
+    }
+
+    async fn operation_page(
+        &self,
+        corpus: &str,
+        partition: &str,
+        id: &str,
+        page: PageRequest,
+    ) -> Result<Option<OperationPage>> {
+        let mut s = self.lock();
+        let busy: BTreeSet<String> = s
+            .jobs
+            .iter()
+            .filter(|j| {
+                j.corpus == corpus && !matches!(j.state, JobState::Succeeded | JobState::Failed)
+            })
+            .flat_map(|j| s.sources_of(corpus, &j.target))
+            .collect();
+        let held = s.operations.get_mut(&key(corpus, id));
+        let Some(held) = held.filter(|o| o.partition == partition) else {
+            return Ok(None);
+        };
+        let mut counts = OperationCounts::default();
+        let mut rows = Vec::new();
+        for (source, (seq, d)) in &mut held.documents {
+            if d.result.state == DocumentState::Stored && !busy.contains(source) {
+                d.result.state = DocumentState::Indexed;
+            }
+            counts.add(d.result.state, 1);
+            if *seq > page.after && page.state.is_none_or(|w| w == d.result.state) {
+                rows.push((*seq, d.result.clone()));
+            }
+        }
+        rows.sort_by_key(|(seq, _)| *seq);
+        let page = OperationPage::new(held.closed, counts, rows, page.limit);
+        Ok(Some(page))
+    }
+
+    async fn drop_operations(&self, corpus: &str, partition: Option<&str>) -> Result<()> {
+        self.lock()
+            .operations
+            .retain(|(c, _), o| c != corpus || partition.is_some_and(|p| o.partition != p));
+        Ok(())
+    }
+
+    async fn prune_operations(&self, before: Time, limit: usize) -> Result<usize> {
+        let mut s = self.lock();
+        let old: Vec<Key> = s
+            .operations
+            .iter()
+            .filter(|(_, o)| o.updated_at < before)
+            .map(|(k, _)| k.clone())
+            .take(limit)
+            .collect();
+        for k in &old {
+            s.operations.remove(k);
+        }
+        Ok(old.len())
+    }
+
+    async fn summary(&self, corpus: &str, source_id: &str) -> Result<Option<StoredSummary>> {
+        Ok(self.lock().summaries.get(&key(corpus, source_id)).cloned())
+    }
+
+    async fn save_summary(
+        &self,
+        corpus: &str,
+        source_id: &str,
+        summary: &StoredSummary,
+    ) -> Result<SummarySaved> {
+        let mut s = self.lock();
+        let k = key(corpus, source_id);
+        if !s.sources.contains_key(&k) {
+            return Ok(SummarySaved::SourceMissing);
+        }
+        let held: Vec<Episode> = s
+            .episodes
+            .values()
+            .filter(|e| e.corpus == corpus && e.source_id == source_id)
+            .cloned()
+            .collect();
+        if content_digest(&held) != summary.digest {
+            return Ok(SummarySaved::Changed);
+        }
+        s.summaries.insert(k, summary.clone());
+        Ok(SummarySaved::Saved)
+    }
+
+    async fn claim_summary(
+        &self,
+        now: Time,
+        lease: chrono::Duration,
+    ) -> Result<Option<SummaryClaim>> {
+        let mut s = self.lock();
+        let next = s
+            .summary_queue
+            .iter_mut()
+            .filter(|(_, (due, _))| *due <= now)
+            .min_by_key(|(_, (due, _))| *due);
+        Ok(next.map(|((corpus, source_id), (due, attempts))| {
+            *due = now + lease;
+            SummaryClaim {
+                corpus: corpus.clone(),
+                source_id: source_id.clone(),
+                due_at: *due,
+                attempts: *attempts,
+            }
+        }))
+    }
+
+    async fn postpone_summary(
+        &self,
+        claim: &SummaryClaim,
+        until: Time,
+        attempts: i32,
+    ) -> Result<()> {
+        let mut s = self.lock();
+        let held = s
+            .summary_queue
+            .get_mut(&key(&claim.corpus, &claim.source_id));
+        if let Some(held) = held.filter(|(due, _)| *due == claim.due_at) {
+            *held = (until, attempts);
+        }
+        Ok(())
+    }
+
+    async fn finish_summary(&self, claim: &SummaryClaim) -> Result<()> {
+        let mut s = self.lock();
+        let k = key(&claim.corpus, &claim.source_id);
+        if s.summary_queue
+            .get(&k)
+            .is_some_and(|(due, _)| *due == claim.due_at)
+        {
+            s.summary_queue.remove(&k);
+        }
+        Ok(())
+    }
+
     async fn erasure_journal(&self) -> Result<Vec<ErasureEntry>> {
         Ok(self.lock().journal.clone())
     }
@@ -1096,6 +1475,9 @@ impl Ledger for MemoryLedger {
         s.facts.retain(|k, _| keep(k));
         s.index_cache.retain(|k, _| keep(k));
         s.vectors.retain(|k, _| keep(k));
+        s.operations.retain(|k, _| keep(k));
+        s.summaries.retain(|k, _| keep(k));
+        s.summary_queue.retain(|k, _| keep(k));
         s.jobs.retain(|j| j.corpus != corpus);
         let parts: Vec<String> = s
             .generations
@@ -1108,9 +1490,6 @@ impl Ledger for MemoryLedger {
     }
 }
 
-/// Remove the effects of deleted facts on surviving version chains. A
-/// version caused by a deleted fact is dropped and the version before it
-/// becomes current again; if it was the first version, it is reopened.
 pub fn splice_versions(f: &mut Fact, dead: &BTreeSet<String>) {
     let mut i = 0;
     while i < f.versions.len() {

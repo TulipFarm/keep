@@ -1,21 +1,7 @@
-//! The time a question refers to.
-//!
-//! [`question_window`] reads phrases such as "last month", "in the past
-//! three weeks", "two weeks ago", "in May" or "last Saturday" in a question
-//! and turns them into a calendar window, counted back from the date the
-//! question was asked. Retrieval uses the window to favour facts and
-//! evidence dated inside it; it never filters on it, because people are
-//! loose with time ("last month" said in early June can mean May or the
-//! past few weeks).
-//!
-//! Parsing is deterministic and conservative: a question without a phrase
-//! it recognises has no window.
-
 use chrono::{Datelike, Duration, Months, NaiveDate, Weekday};
 
 use crate::session_extract::{month_of, number_of, previous, weekday_of, year_of};
 
-/// An inclusive range of calendar dates and the phrase that set it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimeWindow {
     pub from: NaiveDate,
@@ -56,7 +42,6 @@ fn back(anchor: NaiveDate, n: i64, unit: Unit) -> Option<NaiveDate> {
     }
 }
 
-/// How far either side of "N units ago" still counts.
 fn slack(n: i64, unit: Unit) -> Duration {
     match unit {
         Unit::Day => Duration::days(1 + n / 7),
@@ -83,7 +68,6 @@ fn month_end(y: i32, m: u32) -> Option<NaiveDate> {
     next.pred_opt()
 }
 
-/// A count word at `w[i]`: digits, number words, "a", "a few", "a couple".
 fn count_at(w: &[&str], i: usize) -> Option<(i64, usize)> {
     match w.get(i)? {
         &"few" | &"several" => Some((3, i)),
@@ -107,22 +91,6 @@ const SEASONS: [(&str, u32, u32); 5] = [
     ("winter", 12, 2),
 ];
 
-/// The window `question` refers to, counted from `asked`, or `None` when
-/// it names no time this parser understands.
-///
-/// Understood, in order of precedence:
-/// - `[in|over|during|within] the last|past N days/weeks/months/years`,
-///   `last|past N ...`, `the past few months`: from N units back to `asked`;
-/// - `N days/weeks/months/years ago`, `a few weeks ago`: N units back, with
-///   slack either side (a day per week of distance, 4 days, 15 days, half a
-///   year);
-/// - `last|past week/month/year`: two units back to `asked`;
-///   `this week/month/year`: the start of the period to `asked`;
-/// - `yesterday`, `today`, `tonight`, `this morning`, `last weekend`,
-///   `last <weekday>`;
-/// - `last|this <season>`;
-/// - `<month> <day>[, <year>]`, `[in|on|during|since] <month> [<year>]`
-///   ("may" only after a preposition or before a number), `in <year>`.
 pub fn question_window(question: &str, asked: NaiveDate) -> Option<TimeWindow> {
     let lower = question.to_lowercase();
     let words: Vec<String> = lower
@@ -136,7 +104,6 @@ pub fn question_window(question: &str, asked: NaiveDate) -> Option<TimeWindow> {
         .collect();
     let w: Vec<&str> = words.iter().map(String::as_str).collect();
 
-    // last/past N units (to now).
     for i in 0..w.len() {
         if !matches!(w[i], "last" | "past" | "previous") {
             continue;
@@ -155,8 +122,6 @@ pub fn question_window(question: &str, asked: NaiveDate) -> Option<TimeWindow> {
             }
         }
     }
-    // N units ago.
-    // "how many days ago" asks for a distance; it names no time.
     if let Some(ago) = w.iter().position(|x| *x == "ago")
         && ago >= 1
         && let Some(unit) = unit_of(w[ago - 1])
@@ -216,7 +181,6 @@ pub fn question_window(question: &str, asked: NaiveDate) -> Option<TimeWindow> {
             }
             ("last" | "this", Some(season)) => {
                 if let Some(&(_, a, b)) = SEASONS.iter().find(|s| s.0 == season) {
-                    // The most recent such season that has started.
                     let mut y = asked.year();
                     let starts = |y: i32| NaiveDate::from_ymd_opt(y, a, 1);
                     while starts(y)? > asked {
@@ -232,12 +196,10 @@ pub fn question_window(question: &str, asked: NaiveDate) -> Option<TimeWindow> {
             _ => {}
         }
     }
-    // Calendar months and years.
     for i in 0..w.len() {
         let Some(month) = month_of(w[i]) else {
             continue;
         };
-        // Month words must be whole month names or common abbreviations.
         if w[i].len() < 3
             || ![
                 "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "sept", "oct",
@@ -267,7 +229,6 @@ pub fn question_window(question: &str, asked: NaiveDate) -> Option<TimeWindow> {
         let y = match year {
             Some(y) => y,
             None => {
-                // The latest such month that has started by `asked`.
                 if NaiveDate::from_ymd_opt(asked.year(), month, 1)? <= asked {
                     asked.year()
                 } else {
@@ -302,7 +263,6 @@ pub fn question_window(question: &str, asked: NaiveDate) -> Option<TimeWindow> {
     None
 }
 
-/// Whole days from `d` to `asked`; negative when `d` is later.
 pub fn days_before(d: NaiveDate, asked: NaiveDate) -> i64 {
     (asked - d).num_days()
 }
@@ -321,7 +281,6 @@ mod tests {
 
     #[test]
     fn reads_time_references_from_questions() {
-        // 2023-05-24 is a Wednesday.
         let a = d(2023, 5, 24);
         let cases = [
             (

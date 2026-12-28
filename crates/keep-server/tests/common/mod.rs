@@ -1,5 +1,9 @@
-//! Helpers shared by the integration tests.
 #![allow(dead_code)]
+
+#[cfg(unix)]
+pub mod install;
+pub mod live;
+pub mod model;
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -9,7 +13,6 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-/// A `keep mcp` child process driven over stdin/stdout.
 pub struct Session {
     child: Child,
     stdin: ChildStdin,
@@ -18,8 +21,6 @@ pub struct Session {
 }
 
 impl Session {
-    /// Run `keep` with `args` and extra environment, with every `KEEP_*`
-    /// variable of the test's own environment removed.
     pub fn spawn(args: &[&str], envs: &[(&str, &str)]) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_keep"));
         for (k, _) in std::env::vars() {
@@ -27,8 +28,11 @@ impl Session {
                 cmd.env_remove(k);
             }
         }
-        // Never download a model in tests.
         cmd.env("KEEP_EMBEDDER", "hash");
+        cmd.env(
+            "KEEP_HOME",
+            concat!(env!("CARGO_TARGET_TMPDIR"), "/no-keep"),
+        );
         cmd.env(
             "KEEP_DATA_DIR",
             concat!(env!("CARGO_TARGET_TMPDIR"), "/keep-data"),
@@ -88,7 +92,6 @@ impl Session {
         result["structuredContent"].clone()
     }
 
-    /// A tool call that should fail; returns its `error` object.
     pub fn call_err(&mut self, tool: &str, args: Value) -> Value {
         let result = self.call_raw(tool, args);
         assert_eq!(
@@ -103,7 +106,6 @@ impl Session {
         self.request("tools/call", json!({ "name": tool, "arguments": args }))
     }
 
-    /// The MCP handshake.
     pub fn initialize(&mut self) -> Value {
         let init = self.request(
             "initialize",

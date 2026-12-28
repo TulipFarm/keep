@@ -1,31 +1,13 @@
-//! Contradiction handling for single-valued predicates.
-//!
-//! When a new value arrives for a predicate like `lives_in`, nothing is
-//! deleted. Instead a new immutable version closes the older value's world
-//! time window, pointing at the fact whose evidence caused the change:
-//!
-//! - new value starts later: the old value is superseded at that instant;
-//! - new value starts earlier: the new value is the historical one and is
-//!   closed where the old one starts;
-//! - same start, or either start unknown: neither can win, so both are
-//!   marked disputed and remain visible.
-//!
-//! A read restricted to some sources sees each contested fact as if facts
-//! supported only by other sources had never been recorded: [`restrict`]
-//! replays the group's resolution among the facts it may see.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::{Fact, FactStatus, FactVersion, Time, TimeBasis};
 
-/// The current version of an existing competing fact.
 #[derive(Clone, Debug)]
 pub struct Rival {
     pub fact_id: String,
     pub current: FactVersion,
 }
 
-/// The incoming value.
 #[derive(Clone, Debug)]
 pub struct Incoming {
     pub fact_id: String,
@@ -35,9 +17,7 @@ pub struct Incoming {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plan {
-    /// First version of the incoming fact (version 1).
     pub incoming: FactVersion,
-    /// New versions for rivals: (fact id, expected current version, new version).
     pub rival_versions: Vec<(String, i32, FactVersion)>,
 }
 
@@ -60,7 +40,6 @@ pub fn plan(incoming: &Incoming, rivals: &[Rival], now: Time) -> Plan {
     let new_start = known_start(incoming.valid_from, incoming.basis);
     for r in rivals {
         let cur = &r.current;
-        // Windows already closed before the incoming value starts are history.
         if let (Some(end), Some(ns)) = (cur.valid_to, new_start)
             && end <= ns
         {
@@ -115,8 +94,6 @@ pub fn plan(incoming: &Incoming, rivals: &[Rival], now: Time) -> Plan {
     }
 }
 
-/// Version histories of one single-valued group, replayed in the order its
-/// facts were first recorded, as if no other fact existed.
 pub fn replay(facts: &[&Fact]) -> BTreeMap<String, Vec<FactVersion>> {
     let mut order: Vec<&Fact> = facts
         .iter()
@@ -161,11 +138,6 @@ pub fn replay(facts: &[&Fact]) -> BTreeMap<String, Vec<FactVersion>> {
     out
 }
 
-/// `f` as a read limited to `allowed` sources sees it: only allowed
-/// evidence, and, when facts it was resolved against have no allowed
-/// evidence, versions replayed among the facts of `group` (every fact with
-/// `f`'s partition, subject and predicate) that the read may see. `None`
-/// when no evidence is allowed.
 pub fn restrict(f: &Fact, allowed: &BTreeSet<String>, group: &[&Fact]) -> Option<Fact> {
     let visible = |x: &Fact| x.evidence.iter().any(|e| allowed.contains(&e.source_id));
     let mut out = f.clone();
@@ -174,7 +146,6 @@ pub fn restrict(f: &Fact, allowed: &BTreeSet<String>, group: &[&Fact]) -> Option
         return None;
     }
     let by_id: BTreeMap<&str, &Fact> = group.iter().map(|x| (x.id.as_str(), *x)).collect();
-    // Facts that took part in resolution: those with a cause, and the causes.
     let mut parts: BTreeSet<&str> = BTreeSet::new();
     for x in group.iter().copied().chain(std::iter::once(f)) {
         for v in &x.versions {

@@ -69,14 +69,12 @@ fn v6_manifests_preserve_old_arms_and_differ_only_in_the_answer_reservation() {
                 "{:?}",
                 new.validate()
             );
-            // G0 keeps every v5 arm; the dev manifests keep the v4/v5 Keep arms.
             for arm in old.arms.iter().filter(|a| {
                 folder == "g0"
                     || ["keep-k4", "keep-mk4", "keep-k5", "keep-mk5"].contains(&a.name.as_str())
             }) {
                 assert_eq!(new.arms.iter().find(|a| a.name == arm.name), Some(arm));
             }
-            // Only the answer's output reservation changes.
             let mut models = serde_json::to_value(&old.models).unwrap();
             models["answer"]["max_output_tokens"] = 1024.into();
             assert_eq!(models, serde_json::to_value(&new.models).unwrap());
@@ -87,7 +85,6 @@ fn v6_manifests_preserve_old_arms_and_differ_only_in_the_answer_reservation() {
             assert_eq!(new.phase, old.phase);
             assert_eq!(new.budget.max_ai_credits, old.budget.max_ai_credits);
             let jc = new.judge_consistency.expect("v6 judges consistently");
-            // G0 takes one vote so its worst case fits the credit cap.
             let votes = if folder == "g0" { 1 } else { 3 };
             assert!(jc.cache && jc.votes == votes && jc.vote_on == VoteOn::Borderline);
             assert!(old.judge_consistency.is_none());
@@ -120,7 +117,6 @@ fn v7_manifests_keep_v6_and_only_add_answer_v7_arms() {
                 "{:?}",
                 new.validate()
             );
-            // G0 keeps every v6 arm; dev keeps the paired v6 controls.
             for arm in old.arms.iter().filter(|a| {
                 folder == "g0" || ["keep-mk6", "full-context-v6"].contains(&a.name.as_str())
             }) {
@@ -139,7 +135,6 @@ fn v7_manifests_keep_v6_and_only_add_answer_v7_arms() {
                 serde_json::to_value(&new.judge_consistency).unwrap()
             );
             assert_eq!(new.phase, old.phase);
-            // keep-mk7 differs from keep-mk6 only in its prompt.
             let mk6 = new.arms.iter().find(|a| a.name == "keep-mk6").unwrap();
             let mut mk7 = new
                 .arms
@@ -242,7 +237,6 @@ fn offline_dry_run_and_validation_through_the_binary() {
     );
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["questions"], 8);
-    // A dry run writes nothing.
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
@@ -262,8 +256,6 @@ fn invalid_manifest_exits_non_zero() {
 
 #[test]
 fn template_manifests_refuse_to_dispatch() {
-    // The shipped templates point at real datasets that tests never fetch,
-    // so only check that they parse and that dispatch is blocked.
     for name in ["locomo-dev.toml", "longmemeval-s-dev.toml"] {
         let path = common::fixtures().join("../manifests").join(name);
         let lm = keep_bench::manifest::LoadedManifest::load(&path).unwrap();
@@ -363,7 +355,6 @@ fn copilot_g0_manifests_match_the_pinned_g0_except_models() {
             assert_eq!(model.model, dev_model.model, "{name}");
             assert_eq!(model.prompt_version, dev_model.prompt_version, "{name}");
             assert_eq!(model.copilot, dev_model.copilot, "{name}");
-            // Full context must fit the longest LongMemEval-S history.
             assert!(model.context_limit >= 110_000, "{name}");
         }
     }
@@ -435,7 +426,6 @@ fn judge_calibration_runs_offline_on_labels_and_probes() {
     let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(r["mock"], true);
     assert_eq!(r["by_probe"]["human"]["n"], 6);
-    // The lexical mock judge accepts a shifted year: calibration must show it.
     assert!(
         r["by_probe"]["date-shift"]["false_accepts"]
             .as_u64()
@@ -507,7 +497,6 @@ fn g2_confirmation_manifests_share_every_frozen_setting_with_development() {
             );
             assert!(m.track.is_canonical() && m.seeds == [1, 2, 3]);
             assert!(m.dispatch.tokens_per_minute.is_some());
-            // Answer, judge and extraction all use the one pinned deployment.
             let models = [
                 &m.models.answer,
                 &m.models.judge,
@@ -526,8 +515,6 @@ fn g2_confirmation_manifests_share_every_frozen_setting_with_development() {
             (Phase::Development, Phase::Confirmation)
         );
         let candidate = &conf.confirmation.as_ref().unwrap().frozen_candidate;
-        // Exactly the candidate, the two gate comparators and the reported
-        // keep-mk6, each unchanged from G0 v7.
         assert_eq!(candidate, "keep-mk7");
         let names: Vec<_> = dev.arms.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(
@@ -557,8 +544,6 @@ fn g2_confirmation_manifests_share_every_frozen_setting_with_development() {
             v
         };
         assert_eq!(frozen(&dev), frozen(&conf), "{dataset}");
-        // The gate needs both storage profiles: each manifest has a
-        // postgres-vector twin that differs only in storage.
         for (name, m) in [
             (dataset.to_string(), &dev),
             (format!("{dataset}-confirmation"), &conf),
@@ -582,8 +567,6 @@ fn g2_confirmation_manifests_share_every_frozen_setting_with_development() {
     }
 }
 
-/// `KEEP_DISPATCH_CONCURRENCY` changes how many calls are in flight, not
-/// the manifest hash or any record, and `run.json` records the value used.
 #[test]
 fn concurrency_override_changes_neither_records_nor_hash() {
     use keep_bench::manifest::CONCURRENCY_ENV;
@@ -611,7 +594,6 @@ fn concurrency_override_changes_neither_records_nor_hash() {
             .unwrap();
         let run: serde_json::Value =
             serde_json::from_slice(&std::fs::read(run_dir.join("run.json")).unwrap()).unwrap();
-        // Ids and timings differ between any two runs; nothing else may.
         fn strip(v: &mut serde_json::Value) {
             match v {
                 serde_json::Value::Object(o) => {
@@ -685,8 +667,6 @@ fn g2_v2_manifests_swap_only_the_candidate() {
             assert!(v2.dispatch_problems().is_empty(), "{name}");
             assert_eq!(v2.id, format!("{}-v2", v1.id));
             assert_eq!(v2.has_equal_context_baseline(), Some(true), "{name}");
-            // Everything else, including the holdout, seeds, models,
-            // budget and statistics, is version 1's.
             let keys = ["id", "description", "arms", "confirmation"];
             assert_eq!(without(&v1, &keys), without(&v2, &keys), "{name}");
             let names: Vec<_> = v2.arms.iter().map(|a| a.name.as_str()).collect();
@@ -700,7 +680,6 @@ fn g2_v2_manifests_swap_only_the_candidate() {
             for n in ["full-context-v7", "dense-6k-v7", "keep-mk7"] {
                 assert_eq!(arm(&v1, n), arm(&v2, n), "{name} {n}");
             }
-            // keep-mk8 is keep-mk7 with the two v8 options.
             let mut mk8 = arm(&v2, "keep-mk8");
             assert!(mk8.focus && mk8.verbatim_first, "{name}");
             mk8.name = "keep-mk7".into();

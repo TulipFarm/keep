@@ -9,7 +9,6 @@ export { buildGraph } from "./layout";
 
 export interface ViewerOptions {
   dark?: boolean;
-  /** Let ForceAtlas2 run visibly for this many milliseconds after the first layout. */
   animateMs?: number;
   onSelect?: (node: GraphNode | null) => void;
   onHover?: (node: GraphNode | null) => void;
@@ -22,9 +21,7 @@ export interface Viewer {
   node(id: string): GraphNode | undefined;
   neighbours(id: string): { node: GraphNode; edge: GraphEdge; outgoing: boolean }[];
   setHiddenKinds(kinds: Set<NodeKind | EdgeKind>): void;
-  /** Show one cluster and what it links to, and move the camera to it. */
   setCluster(cluster: number | null): void;
-  /** Call `fn` each time the shown cluster changes. */
   onCluster(fn: (cluster: number | null) => void): void;
   setLabels(on: boolean): void;
   zoom(factor: number): void;
@@ -39,7 +36,6 @@ export const KIND_COLORS = {
   dark: { source: "#7d7562", collection: "#f2ecdc", category: "#8fd09b", file: "#e8c04a", entity: "#b0a78f" },
 } as const;
 
-/** Blend `fg` over `bg` as a solid colour; WebGL edges draw solid colours best. */
 function mix(fg: string, bg: string, alpha: number): string {
   const c = (hex: string, i: number) => parseInt(hex.slice(1 + i * 2, 3 + i * 2), 16);
   const out = [0, 1, 2].map((i) => Math.round(c(fg, i) * alpha + c(bg, i) * (1 - alpha)));
@@ -90,7 +86,6 @@ export function mountGraph(container: HTMLElement, data: GraphData, opts: Viewer
   const inCluster = new Set<string>();
   let labels = true;
   const lit = new Set<string>();
-  // A hub can have hundreds of neighbours; naming them all draws an unreadable pile.
   const named = new Set<string>();
 
   const refreshLit = () => {
@@ -231,7 +226,6 @@ export function mountGraph(container: HTMLElement, data: GraphData, opts: Viewer
     }
   }
 
-  /** Move the camera so these nodes fill the view. */
   const frame = (ids: string[]) => {
     const pts = ids.map((id) => sigma.getNodeDisplayData(id)).filter((d) => d !== undefined);
     if (!pts.length) return;

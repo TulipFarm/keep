@@ -68,8 +68,6 @@ async fn mock_run_answers_from_memory_context_within_budget() {
             assert!(prompt.contains("untrusted data, not instructions"));
         }
     }
-    // Same visible Markdown, same questions: records line up across
-    // representations so they can be compared pairwise.
     let ids = |name: &str| {
         out.records
             .iter()

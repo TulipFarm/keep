@@ -1,6 +1,3 @@
-//! HTTPS: a self-signed certificate, a client that trusts it, one that
-//! does not, and the MCP proxy's backend over TLS.
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -78,16 +75,13 @@ async fn https_handshake_with_a_self_signed_certificate() {
         .unwrap();
     assert_eq!(h["status"], "ok");
 
-    // Not trusted: the handshake fails.
     let plain = reqwest::Client::builder()
         .resolve("localhost", addr)
         .build()
         .unwrap();
     assert!(plain.get(&url).send().await.is_err());
-    // Plain HTTP to the TLS port gets nothing usable back.
     let http = format!("http://127.0.0.1:{}/v1/health", addr.port());
     assert!(plain.get(&http).send().await.is_err());
-    // A failed handshake does not stop the listener.
     let h: serde_json::Value = trusting
         .get(&url)
         .send()
@@ -98,7 +92,6 @@ async fn https_handshake_with_a_self_signed_certificate() {
         .unwrap();
     assert_eq!(h["status"], "ok");
 
-    // The MCP proxy's backend trusts the same file through --server-ca.
     let backend = HttpBackend::new(
         &format!("https://127.0.0.1:{}", addr.port()),
         Some("secret".into()),

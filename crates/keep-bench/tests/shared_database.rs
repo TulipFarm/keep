@@ -1,8 +1,3 @@
-//! Memory (`keep-ledger`) and Knowledge (`keep-knowledge`) can share one
-//! Postgres schema: their tables and migration records are disjoint, so
-//! either may migrate first and reconnecting is a no-op. Opt-in through
-//! `KEEP_TEST_POSTGRES_URL`.
-
 use keep_knowledge::PgLedger;
 use keep_ledger::{PgErasureJournal, PgMemoryLedger};
 use tokio_postgres::{Client, NoTls};
@@ -107,7 +102,12 @@ async fn memory_and_knowledge_migrate_into_one_schema_in_either_order() {
                 "knowledge_0001_ledger",
                 "knowledge_0002_source_metadata",
                 "knowledge_0003_episode_cascade_indexes",
-                "knowledge_0004_stored_vectors"
+                "knowledge_0004_stored_vectors",
+                "knowledge_0005_job_indexes",
+                "knowledge_0006_orphan_facts",
+                "knowledge_0007_job_lanes",
+                "knowledge_0008_ingest_operations",
+                "knowledge_0009_summaries"
             ]
         );
     }

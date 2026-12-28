@@ -33,6 +33,6 @@ Project links: [website](https://keep.tulipfarm.ai), [GitHub](https://github.com
 
 ## Sign-off
 
-Contributions are accepted under the Apache-2.0 licence. Sign off each commit
+Contributions are accepted under the MIT licence. Sign off each commit
 (`git commit -s`) to certify the [Developer Certificate of
 Origin](https://developercertificate.org/).

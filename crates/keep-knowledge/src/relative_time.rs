@@ -1,5 +1,3 @@
-//! Conservative source-time annotations. Old extraction parsers stay unchanged.
-
 use chrono::{Datelike, Duration, Months, NaiveDate};
 use serde::{Deserialize, Serialize};
 

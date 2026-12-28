@@ -1,5 +1,3 @@
-//! Embedding contract and the offline hashing embedder.
-
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 
@@ -19,9 +17,6 @@ pub trait Embedder: Send + Sync {
     async fn embed(&self, texts: &[String]) -> Result<EmbedResponse, ProviderError>;
 }
 
-/// Feature-hashing bag-of-words embedder. Deterministic, offline and free; it
-/// exercises dense-retrieval plumbing but is not a semantic model, so it must
-/// never stand in for a pinned embedding model in a reported result.
 #[derive(Clone, Debug)]
 pub struct HashEmbedder {
     descriptor: ProviderDescriptor,

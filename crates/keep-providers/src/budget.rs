@@ -1,10 +1,3 @@
-//! Hard caps on remote calls, tokens and spend.
-//!
-//! A call reserves its worst case (estimated input plus the full output
-//! allowance) before dispatch and settles to the provider-reported usage
-//! afterwards. A reservation that would cross any cap is refused, so a run
-//! stops at its budget instead of overshooting it.
-
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 
@@ -61,7 +54,6 @@ pub struct BudgetLedger {
 }
 
 impl Reservation {
-    /// The input tokens reserved for the call.
     pub fn input_tokens(&self) -> u64 {
         self.input_tokens
     }
@@ -128,9 +120,6 @@ impl BudgetLedger {
         })
     }
 
-    /// Replace a reservation's worst case with actual usage. Actual usage is
-    /// recorded even if it exceeds the reservation, so the ledger never
-    /// under-reports spend.
     pub fn settle(
         &self,
         reservation: Reservation,

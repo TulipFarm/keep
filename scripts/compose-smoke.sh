@@ -1,11 +1,4 @@
 #!/bin/bash
-# Bring up the quick-start Compose stack for each storage profile under a
-# throwaway project name and port, check it end to end over REST, then
-# remove its containers and volumes.
-#
-#   scripts/compose-smoke.sh [postgres-vector] [postgres-qdrant]
-#
-# KEEP_SMOKE_PORT (default 17357) is the loopback port used for the test.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -30,7 +23,6 @@ check() {
     }
 
     curl -sS --fail "$base/v1/health/ready" | grep -q '"status":"ready"'
-    # Writes need the generated token.
     code=$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' \
         -d '{"path":"/topics/x.md","text":"x"}' "$base/v1/memory/write")
     [ "$code" = 401 ] || { echo "unauthenticated write got $code" >&2; return 1; }
@@ -39,12 +31,10 @@ check() {
     call knowledge/ingest '{"source_id":"smoke","text":"The quick start uses Compose profiles."}' \
         | grep -q '"state":"complete"'
     call knowledge/search '{"query":"Compose profiles"}' | grep -q '"source_id":"smoke"'
-    # Databases publish no host ports.
     if "${dc[@]}" ps --format '{{.Service}} {{.Ports}}' | grep -E '^(postgres|qdrant) .*->' >/dev/null; then
         echo "a database publishes a host port" >&2
         return 1
     fi
-    # A restart keeps the data and the generated secrets.
     "${dc[@]}" restart "$service" >/dev/null
     "${dc[@]}" up -d --no-build --wait --wait-timeout 120 >/dev/null
     call memory/read '{"path":"/topics/smoke.md"}' | grep -q 'smoke test ran'

@@ -1,20 +1,3 @@
-//! Judge consistency: one verdict per distinct answer, optionally by vote.
-//!
-//! The judge model is not deterministic. Without this, two arms (or two
-//! runs) that give the same answer to the same question can be scored
-//! differently, which adds noise to every paired comparison. With a
-//! `[judge_consistency]` section in the manifest:
-//!
-//! - every verdict is keyed on the judge configuration, the question, its
-//!   gold answer and the answer text after light normalisation, and stored
-//!   in a cache shared by every arm and run, so an answer that was judged
-//!   once is never judged again;
-//! - optionally, a borderline answer (or every answer) is judged by
-//!   majority of three: a second vote, and a third only when the first two
-//!   disagree.
-//!
-//! Manifests without the section judge exactly as before and hash as before.
-
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,17 +9,13 @@ use crate::artifacts::{CallRecord, JudgeOutcome};
 
 pub const DEFAULT_CACHE_DIR: &str = ".keep-cache/judgments";
 
-/// The `[judge_consistency]` manifest section.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JudgeConsistencySpec {
-    /// Reuse one verdict for every identical (question, gold, answer).
     #[serde(default = "yes")]
     pub cache: bool,
-    /// 1 judges once; 3 judges by majority of up to three calls.
     #[serde(default = "one")]
     pub votes: u32,
-    /// Which answers get the extra votes when `votes` is 3.
     #[serde(default)]
     pub vote_on: VoteOn,
 }
@@ -52,15 +31,11 @@ fn one() -> u32 {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VoteOn {
-    /// Answers that neither abstain nor clearly miss or match the gold
-    /// answer: token F1 strictly between 0 and 0.6. Identical answers with
-    /// conflicting single verdicts concentrate here.
     #[default]
     Borderline,
     All,
 }
 
-/// Token F1 at or above this is a near-verbatim match, not a borderline one.
 pub const BORDERLINE_F1_MAX: f64 = 0.6;
 
 impl JudgeConsistencySpec {
@@ -71,7 +46,6 @@ impl JudgeConsistencySpec {
         Ok(())
     }
 
-    /// Whether an answer with these metrics gets the extra votes.
     pub fn votes_for(&self, abstained: bool, f1: f64) -> bool {
         self.votes > 1
             && match self.vote_on {
@@ -81,8 +55,6 @@ impl JudgeConsistencySpec {
     }
 }
 
-/// Lowercase, collapse whitespace, and drop surrounding quotes, emphasis and
-/// trailing punctuation: changes that never alter what an answer says.
 pub fn normalize_answer(answer: &str) -> String {
     let collapsed = answer.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = collapsed
@@ -92,7 +64,6 @@ pub fn normalize_answer(answer: &str) -> String {
     trimmed.to_lowercase()
 }
 
-/// What a verdict depends on.
 #[derive(Serialize)]
 pub struct KeyInput<'a> {
     pub judge_provider: serde_json::Value,
@@ -119,36 +90,28 @@ impl KeyInput<'_> {
     }
 }
 
-/// One stored verdict.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CachedVerdict {
     pub correct: bool,
-    /// Each vote cast: `None` for a malformed or failed one.
     pub votes: Vec<Option<bool>>,
 }
 
-/// Where a record's verdict came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerdictSource {
-    /// Judged by this record's own calls.
     Judged,
-    /// Reused from an identical answer judged earlier, in this run or before.
     Cache,
 }
 
-/// How a record's verdict was reached, stored on the record.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JudgeConsistencyRecord {
     pub key: String,
     pub source: VerdictSource,
     pub votes: Vec<Option<bool>>,
-    /// Calls beyond the first (`judge_call`), billed like it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_calls: Vec<CallRecord>,
 }
 
-/// The outcome of judging one answer, possibly by vote.
 #[derive(Clone, Debug)]
 pub struct Judgement {
     pub judge: JudgeOutcome,
@@ -158,7 +121,6 @@ pub struct Judgement {
     pub fatal: Option<String>,
 }
 
-/// Combine votes: the side with more votes wins; a tie is no verdict.
 pub fn majority(votes: &[Option<bool>]) -> Option<bool> {
     let yes = votes.iter().filter(|v| **v == Some(true)).count();
     let no = votes.iter().filter(|v| **v == Some(false)).count();
@@ -169,27 +131,22 @@ pub fn majority(votes: &[Option<bool>]) -> Option<bool> {
     }
 }
 
-/// Whether more votes are needed after `votes`, aiming for `target` total.
 pub fn needs_another_vote(votes: &[Option<bool>], target: u32) -> bool {
     let n = votes.len() as u32;
     if n >= target {
         return false;
     }
-    // Two matching valid votes already settle a majority of three.
     !(n >= 2 && votes[0].is_some() && votes[0] == votes[1])
 }
 
 type Slot = Arc<tokio::sync::OnceCell<Option<CachedVerdict>>>;
 
-/// The verdict cache: on disk across runs, and single-flight within a run
-/// so concurrent identical answers make one set of calls.
 pub struct VerdictCache {
     dir: Option<PathBuf>,
     slots: std::sync::Mutex<HashMap<String, Slot>>,
 }
 
 impl VerdictCache {
-    /// `dir` of `None` keeps verdicts for this run only.
     pub fn new(dir: Option<PathBuf>) -> Self {
         Self {
             dir,
@@ -197,7 +154,6 @@ impl VerdictCache {
         }
     }
 
-    /// The cache directory: `KEEP_JUDGE_CACHE`, or `.keep-cache/judgments`.
     pub fn default_dir() -> PathBuf {
         std::env::var_os("KEEP_JUDGE_CACHE")
             .map(PathBuf::from)
@@ -238,11 +194,6 @@ impl VerdictCache {
             .clone()
     }
 
-    /// Judge through the cache. `judge` runs at most once per key across
-    /// concurrent callers; a caller that waited on another's verdict, or
-    /// found it on disk, gets `VerdictSource::Cache` and no calls. A
-    /// verdict-less judgement (failed or malformed) is not cached, so a
-    /// waiting caller then judges on its own.
     pub async fn judge<F, Fut>(&self, key: &str, judge: F) -> (Judgement, VerdictSource)
     where
         F: Fn() -> Fut,
@@ -364,7 +315,6 @@ mod tests {
         assert!(sources.contains(&VerdictSource::Cache));
         assert_eq!(a.0.judge, b.0.judge);
 
-        // A new run reads the verdict from disk without calling the judge.
         let again = VerdictCache::new(Some(dir.clone()));
         let (j, src) = again.judge("ab12", || async { judged(false) }).await;
         assert_eq!(src, VerdictSource::Cache);

@@ -1,10 +1,3 @@
-//! Per-run storage. An executed run against Postgres writes into its own
-//! schema, `keepbench_<run>`, and against Qdrant into its own collections,
-//! `keepbench_<run>` (dense) and `keepbench_k_<run>` (Knowledge). It drops
-//! them when it ends, so concurrent and interrupted runs never share or
-//! leave rows in the database's default schema. A Postgres URL that already
-//! sets `options` (for example its own `search_path`) is used as given.
-
 use crate::manifest::{LoadedManifest, StorageProfile};
 use crate::runner::Mode;
 
@@ -15,12 +8,9 @@ pub struct RunStorage {
     pub qdrant_api_key: Option<String>,
     pub dense_collection: String,
     pub knowledge_collection: String,
-    /// Admin URL and schema, when this run created the schema.
     schema: Option<(String, String)>,
 }
 
-/// Lowercase letters, digits and underscores, safe as a Postgres schema
-/// and a Qdrant collection name.
 pub fn run_tag(run_id: &str) -> String {
     run_id
         .chars()
@@ -34,16 +24,12 @@ pub fn run_tag(run_id: &str) -> String {
         .collect()
 }
 
-/// `url` with `search_path` set to `schema`, then `public` for extension
-/// types such as pgvector's.
 pub fn with_search_path(url: &str, schema: &str) -> String {
     let sep = if url.contains('?') { '&' } else { '?' };
     format!("{url}{sep}options=-csearch_path%3D{schema},public")
 }
 
 impl RunStorage {
-    /// Resolve the manifest's storage for one run, creating its schema when
-    /// the run executes against Postgres.
     pub async fn open(lm: &LoadedManifest, run_id: &str, mode: Mode) -> anyhow::Result<Self> {
         let s = &lm.manifest.storage;
         let tag = run_tag(run_id);
@@ -89,13 +75,10 @@ impl RunStorage {
         Ok(out)
     }
 
-    /// The schema this run created, if any.
     pub fn schema(&self) -> Option<&str> {
         self.schema.as_ref().map(|(_, s)| s.as_str())
     }
 
-    /// Whether [`Self::close`] removes everything the run stored, so
-    /// deleting its corpora and namespaces one by one is unnecessary.
     pub fn drops_everything(&self) -> bool {
         match self.profile {
             StorageProfile::InMemory => true,
@@ -103,7 +86,6 @@ impl RunStorage {
         }
     }
 
-    /// Drop the run's schema and Qdrant collections. Returns warnings.
     pub async fn close(&self) -> Vec<String> {
         let mut warnings = Vec::new();
         if let Some(url) = &self.qdrant_url {

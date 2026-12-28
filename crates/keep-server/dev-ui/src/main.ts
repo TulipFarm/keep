@@ -7,7 +7,6 @@ async function load(src: string | undefined): Promise<GraphData> {
   return res.json();
 }
 
-/** `data-src` on the root loads a saved graph file instead of the dev server's scope. */
 function render(root: HTMLElement, data: GraphData) {
   const saved = root.dataset.src !== undefined;
   const canvas = h("div", { class: "canvas" });

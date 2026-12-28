@@ -1,23 +1,11 @@
-//! The guard that stands between the harness and any remote model.
-//!
-//! Remote providers take a [`DispatchPermit`] in their constructors. The only
-//! way to obtain one is [`DispatchPolicy::permit`], which refuses unless the
-//! manifest enables dispatch, the operator passed the explicit CLI flag, and
-//! the caller reports no unresolved configuration problems (unpinned models,
-//! zero budgets and so on).
-
 use std::fmt;
 
 #[derive(Clone, Debug, Default)]
 pub struct DispatchPolicy {
-    /// `dispatch.allow_model_calls` in the run manifest.
     pub manifest_allows: bool,
-    /// `--allow-model-calls` on the command line.
     pub operator_allows: bool,
 }
 
-/// Proof that dispatch was explicitly authorised for one run. It cannot be
-/// constructed outside this module.
 #[derive(Debug)]
 pub struct DispatchPermit {
     run_label: String,
@@ -50,8 +38,6 @@ impl fmt::Display for DispatchRefused {
 }
 
 impl DispatchPolicy {
-    /// Grant a permit only if every condition holds. `config_problems` lists
-    /// anything else the caller found that must block dispatch.
     pub fn permit(
         &self,
         run_label: &str,

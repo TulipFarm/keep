@@ -1,16 +1,3 @@
-//! `keep serve --dev`: a page at `/dev/graph` that draws one scope's Memory
-//! and Knowledge as a graph, for people developing with Keep.
-//!
-//! - `GET /dev/graph`: the page. `?user=` and `?project=` pick the scope.
-//! - `GET /dev/graph.js`, `GET /dev/graph.css`: the page's script and
-//!   styles, built from `dev-ui/`.
-//! - `GET /dev/graph.json`: the graph, in the format of [`crate::graph`].
-//!
-//! Dev mode runs only on a loopback address with no token (see
-//! [`crate::config::check_dev`]), so these routes carry no authentication.
-//! Like the open API they refuse a `Host` that is not this machine and a
-//! page from another origin.
-
 use std::sync::Arc;
 
 use axum::Router;
@@ -103,7 +90,6 @@ async fn data(
     }
 }
 
-/// Returns a refusal when the request does not come from this machine.
 fn guard(headers: &HeaderMap) -> Option<Response> {
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
     let Some(host) = host.filter(|h| crate::http::is_loopback_host(h)) else {

@@ -118,7 +118,6 @@ const KIND_HINTS: Partial<Record<NodeKind | EdgeKind, string>> = {
   cites: "Memory entry cites a fact",
 };
 
-/** Facts between two entities plus facts whose value is text. */
 function factCount(data: GraphData) {
   const text = data.nodes.reduce((n, x) => n + ((x.data?.attributes as unknown[] | undefined)?.length ?? 0), 0);
   return data.edges.filter((e) => e.kind === "fact").length + text;
@@ -139,7 +138,6 @@ export function stats(data: GraphData, viewer: Viewer): HTMLElement {
   );
 }
 
-/** Layers, grouped as Knowledge and Memory. Each row is also the legend for that kind. */
 export function layerToggles(viewer: Viewer, data: GraphData): HTMLElement {
   const { nodes, edges } = counts(data);
   const hidden = new Set<NodeKind | EdgeKind>();
@@ -220,7 +218,6 @@ export function clusterList(viewer: Viewer): HTMLElement {
 
 type Link = { node: GraphNode; edge: GraphEdge; outgoing: boolean };
 
-/** Group fact links by direction and predicate: "works on: A, B". */
 function groupLinks(links: Link[]) {
   const groups = new Map<string, { label: string; outgoing: boolean; nodes: GraphNode[] }>();
   for (const x of links) {

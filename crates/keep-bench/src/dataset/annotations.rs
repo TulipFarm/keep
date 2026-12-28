@@ -1,12 +1,3 @@
-//! Known-bad gold answers and exclusions, recorded as data.
-//!
-//! Some public benchmarks contain wrong gold answers. The harness never edits
-//! a dataset in place. Instead an annotation file lists question ids with a
-//! kind, a source and a note. The `original` gold track scores every
-//! question with the dataset's own answers and only records annotations; the
-//! `corrected` track applies them and is always published alongside the
-//! original, never instead of it. No annotations ship by default.
-
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -14,9 +5,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AnnotationKind {
-    /// Gold answer believed wrong; `corrected_answer` must be given.
     WrongGold,
-    /// Question is ambiguous or unscorable; excluded in the corrected track.
     Exclude,
 }
 
@@ -26,7 +15,6 @@ pub struct Annotation {
     pub kind: AnnotationKind,
     #[serde(default)]
     pub corrected_answer: Option<String>,
-    /// Where the judgement comes from: an audit URL or a review record.
     pub source: String,
     #[serde(default)]
     pub note: String,
@@ -46,7 +34,6 @@ pub enum GoldTrack {
     Corrected,
 }
 
-/// What a gold track does to one question.
 #[derive(Clone, Debug, PartialEq)]
 pub enum GoldDecision {
     Score { answer: String, corrected: bool },
