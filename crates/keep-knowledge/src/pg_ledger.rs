@@ -1635,6 +1635,26 @@ impl Ledger for PgLedger {
         answered.map(|_| ()).map_err(db)
     }
 
+    async fn has_pending_jobs(&self, corpus: &str, partition: &str, ns: &str) -> Result<bool> {
+        let c = self.client().await?;
+        Ok(c.query_one(
+            "SELECT EXISTS (SELECT 1 FROM knowledge_jobs j
+                 WHERE j.corpus = $1 AND j.state = 'pending' AND CASE j.kind
+                   WHEN 'extract' THEN EXISTS (SELECT 1 FROM knowledge_episodes e
+                     WHERE e.corpus = j.corpus AND e.id = j.target AND e.partition_label = $2)
+                   WHEN 'project' THEN EXISTS (SELECT 1 FROM knowledge_chunks k
+                     WHERE k.corpus = j.corpus AND k.id = j.target AND k.partition_label = $2)
+                     OR EXISTS (SELECT 1 FROM knowledge_facts f
+                     WHERE f.corpus = j.corpus AND f.id = j.target AND f.partition_label = $2)
+                   WHEN 'unproject' THEN split_part(j.target, chr(31), 1) = $3
+                   ELSE false END)",
+            &[&corpus, &partition, &ns],
+        )
+        .await
+        .map_err(db)?
+        .get(0))
+    }
+
     async fn job_queue(&self, now: Time) -> Result<JobQueue> {
         let c = self.client().await?;
         let mut queue = JobQueue::default();

@@ -1694,6 +1694,28 @@ impl Ledger for SqliteLedger {
             .await
     }
 
+    async fn has_pending_jobs(&self, corpus: &str, partition: &str, ns: &str) -> Result<bool> {
+        self.db
+            .read(|c| {
+                let found: Vec<bool> = c.all(
+                    "SELECT EXISTS (SELECT 1 FROM knowledge_jobs j
+                     WHERE j.corpus = ?1 AND j.state = 'pending' AND CASE j.kind
+                       WHEN 'extract' THEN EXISTS (SELECT 1 FROM knowledge_episodes e
+                         WHERE e.corpus = j.corpus AND e.id = j.target AND e.partition_label = ?2)
+                       WHEN 'project' THEN EXISTS (SELECT 1 FROM knowledge_chunks k
+                         WHERE k.corpus = j.corpus AND k.id = j.target AND k.partition_label = ?2)
+                         OR EXISTS (SELECT 1 FROM knowledge_facts f
+                         WHERE f.corpus = j.corpus AND f.id = j.target AND f.partition_label = ?2)
+                       WHEN 'unproject' THEN substr(j.target, 1, length(?3) + 1) = ?3 || char(31)
+                       ELSE 0 END)",
+                    (corpus, partition, ns),
+                    |r| r.get(0),
+                )?;
+                Ok(found == [true])
+            })
+            .await
+    }
+
     async fn job_queue(&self, now: Time) -> Result<JobQueue> {
         self.db
             .read(|c| {

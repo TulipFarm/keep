@@ -2293,6 +2293,8 @@ async fn job_retries(env: Env) {
     .unwrap();
     let queued = k.job_counts(c, "team").await.unwrap();
     assert!(queued.pending >= 2, "extract and project: {queued:?}");
+    assert!(k.has_pending_jobs(c, "team").await.unwrap());
+    assert!(!k.has_pending_jobs(c, "private").await.unwrap());
     assert_eq!(
         k.job_counts(c, "private").await.unwrap().outstanding(),
         0,
@@ -2320,6 +2322,7 @@ async fn job_retries(env: Env) {
     assert_eq!(after.counts.succeeded, 0, "finished jobs are not counted");
     let waiting = k.job_counts(c, "team").await.unwrap();
     assert_eq!((waiting.retry_scheduled, waiting.outstanding()), (1, 1));
+    assert!(!k.has_pending_jobs(c, "team").await.unwrap());
     assert!(waiting.succeeded >= 1, "projection finished: {waiting:?}");
     let unfinished = k.unfinished_job_counts(c, "team").await.unwrap();
     assert_eq!(
