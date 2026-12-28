@@ -2172,6 +2172,7 @@ async fn graph(env: &Env) {
 
     let none = k.graph(c, &Access::to(["nobody"]), 100).await.unwrap();
     assert!(none.sources.is_empty() && none.facts.is_empty() && none.entities.is_empty());
+    k.delete_corpus(c).await.unwrap();
 }
 
 async fn table_of_contents(env: &Env) {
