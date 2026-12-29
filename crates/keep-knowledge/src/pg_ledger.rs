@@ -1579,30 +1579,13 @@ impl Ledger for PgLedger {
         out
     }
 
-    async fn job_counts(
-        &self,
-        corpus: &str,
-        partition: &str,
-        ns: &str,
-        succeeded: bool,
-    ) -> Result<JobCounts> {
+    async fn job_counts(&self, corpus: &str, partition: &str, ns: &str) -> Result<JobCounts> {
         let c = self.client().await?;
-        let states: &[&str] = if succeeded {
-            &[
-                "pending",
-                "running",
-                "retry_scheduled",
-                "succeeded",
-                "failed",
-            ]
-        } else {
-            &["pending", "running", "retry_scheduled", "failed"]
-        };
         let mut counts = JobCounts::default();
         for r in c
             .query(
                 "SELECT j.state, count(*) AS n FROM knowledge_jobs j
-                 WHERE j.corpus = $1 AND j.state = ANY($4) AND CASE j.kind
+                 WHERE j.corpus = $1 AND CASE j.kind
                    WHEN 'extract' THEN EXISTS (SELECT 1 FROM knowledge_episodes e
                      WHERE e.corpus = j.corpus AND e.id = j.target AND e.partition_label = $2)
                    WHEN 'project' THEN EXISTS (SELECT 1 FROM knowledge_chunks k
@@ -1612,7 +1595,7 @@ impl Ledger for PgLedger {
                    WHEN 'unproject' THEN split_part(j.target, chr(31), 1) = $3
                    ELSE false END
                  GROUP BY j.state",
-                &[&corpus, &partition, &ns, &states],
+                &[&corpus, &partition, &ns],
             )
             .await
             .map_err(db)?
@@ -1635,20 +1618,27 @@ impl Ledger for PgLedger {
         answered.map(|_| ()).map_err(db)
     }
 
-    async fn has_pending_jobs(&self, corpus: &str, partition: &str, ns: &str) -> Result<bool> {
+    async fn has_jobs(
+        &self,
+        corpus: &str,
+        partition: &str,
+        ns: &str,
+        states: &[JobState],
+    ) -> Result<bool> {
         let c = self.client().await?;
+        let states: Vec<&str> = states.iter().map(|s| s.as_str()).collect();
         Ok(c.query_one(
             "SELECT EXISTS (SELECT 1 FROM knowledge_jobs j
-                 WHERE j.corpus = $1 AND j.state = 'pending' AND CASE j.kind
-                   WHEN 'extract' THEN EXISTS (SELECT 1 FROM knowledge_episodes e
-                     WHERE e.corpus = j.corpus AND e.id = j.target AND e.partition_label = $2)
-                   WHEN 'project' THEN EXISTS (SELECT 1 FROM knowledge_chunks k
-                     WHERE k.corpus = j.corpus AND k.id = j.target AND k.partition_label = $2)
-                     OR EXISTS (SELECT 1 FROM knowledge_facts f
-                     WHERE f.corpus = j.corpus AND f.id = j.target AND f.partition_label = $2)
+                 WHERE j.corpus = $1 AND j.state = ANY($4) AND CASE j.kind
+                   WHEN 'extract' THEN (SELECT e.partition_label = $2 FROM knowledge_episodes e
+                     WHERE e.corpus = j.corpus AND e.id = j.target)
+                   WHEN 'project' THEN (SELECT k.partition_label = $2 FROM knowledge_chunks k
+                     WHERE k.corpus = j.corpus AND k.id = j.target)
+                     OR (SELECT f.partition_label = $2 FROM knowledge_facts f
+                     WHERE f.corpus = j.corpus AND f.id = j.target)
                    WHEN 'unproject' THEN split_part(j.target, chr(31), 1) = $3
                    ELSE false END)",
-            &[&corpus, &partition, &ns],
+            &[&corpus, &partition, &ns, &states],
         )
         .await
         .map_err(db)?

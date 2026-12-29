@@ -9,7 +9,7 @@ use keep_knowledge::engine::JobRetention;
 use keep_knowledge::engine::context::is_lasting;
 use keep_knowledge::ledger::MAX_JOB_ATTEMPTS;
 use keep_knowledge::memory_ledger::LEASE_SECONDS;
-use keep_knowledge::model::{FactStatus, JobCounts, Lane, digest_hex};
+use keep_knowledge::model::{FactStatus, JobCounts, JobState, Lane, digest_hex};
 use keep_knowledge::operation::{
     DocumentError, DocumentResult, DocumentState, OperationRef, PageRequest,
 };
@@ -441,7 +441,9 @@ impl KeepService {
         let count = pending.len();
         for ((corpus, partition), (scope, lane)) in pending {
             let done = matches!(
-                self.knowledge.has_pending_jobs(&corpus, &partition).await,
+                self.knowledge
+                    .has_jobs(&corpus, &partition, &[JobState::Pending])
+                    .await,
                 Ok(false)
             );
             if done || lane == Lane::Interactive {
@@ -1842,20 +1844,18 @@ impl KeepService {
     }
 
     async fn enrichment(&self, scope: &Scope) -> Value {
-        match self
-            .knowledge
-            .unfinished_job_counts(&scope.corpus(), &scope.partition())
-            .await
-        {
-            Ok(counts) => {
-                let mut value = enrichment_of(&counts);
-                if let Some(jobs) = value["jobs"].as_object_mut() {
-                    jobs.remove("succeeded");
-                }
-                value
-            }
-            Err(_) => json!({ "state": "unknown" }),
-        }
+        let (corpus, partition) = (scope.corpus(), scope.partition());
+        let has = |states| self.knowledge.has_jobs(&corpus, &partition, states);
+        let state = match has(JobState::OUTSTANDING).await {
+            Ok(true) => "pending",
+            Ok(false) => match has(&[JobState::Failed]).await {
+                Ok(true) => "failed",
+                Ok(false) => "complete",
+                Err(_) => "unknown",
+            },
+            Err(_) => "unknown",
+        };
+        json!({ "state": state })
     }
 
     pub async fn knowledge_search(
