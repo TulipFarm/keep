@@ -46,6 +46,7 @@ use crate::settings::{
 };
 use crate::telemetry::{Metered, Telemetry, ToolCall};
 
+const VECTOR_UPKEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
 const REBUILD_EXTRA_ROUNDS: usize = 50;
 
 pub const DEFAULT_INGEST_JOB_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
@@ -462,7 +463,11 @@ impl KeepService {
     ) -> tokio::task::JoinHandle<()> {
         let service = Arc::clone(self);
         tokio::spawn(async move {
-            tokio::join!(service.job_loop(every), service.summary_loop(every));
+            tokio::join!(
+                service.job_loop(every),
+                service.summary_loop(every),
+                service.vector_upkeep_loop()
+            );
         })
     }
 
@@ -481,6 +486,27 @@ impl KeepService {
                 Err(e) if !failing => {
                     failing = true;
                     eprintln!("keep: background jobs paused: {}", e.code.as_str());
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    async fn vector_upkeep_loop(&self) {
+        let mut tick = tokio::time::interval(VECTOR_UPKEEP_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut failing = false;
+        loop {
+            tick.tick().await;
+            match self.knowledge.maintain_vectors().await {
+                Ok(()) if failing => {
+                    failing = false;
+                    eprintln!("keep: vector index upkeep running again");
+                }
+                Ok(()) => {}
+                Err(_) if !failing => {
+                    failing = true;
+                    eprintln!("keep: vector index upkeep paused, searches still work");
                 }
                 Err(_) => {}
             }

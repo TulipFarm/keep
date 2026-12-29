@@ -1,14 +1,16 @@
 use std::collections::{HashMap, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_postgres::{Client, Statement};
 
-use crate::connect::{ConnectError, connect};
+use crate::connect::{ConnectError, cancel, connect};
 
 pub const DEFAULT_MAX_CONNECTIONS: usize = 16;
 pub const JOURNAL_MAX_CONNECTIONS: usize = 2;
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct PoolEntry {
     client: Client,
@@ -30,12 +32,35 @@ pub struct PgPool {
 pub struct PooledClient {
     entry: Option<PoolEntry>,
     inner: Arc<Inner>,
-    _permit: OwnedSemaphorePermit,
+    permit: Option<OwnedSemaphorePermit>,
+    cancel_if_dropped: bool,
 }
 
 impl PooledClient {
     pub fn discard(mut self) {
         self.entry = None;
+    }
+
+    pub fn cancel_if_dropped(&mut self) {
+        self.cancel_if_dropped = true;
+    }
+
+    pub fn finished(&mut self) {
+        self.cancel_if_dropped = false;
+    }
+
+    fn cancel(&mut self, entry: PoolEntry) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let inner = self.inner.clone();
+        let permit = self.permit.take();
+        handle.spawn(async move {
+            let stop = cancel(&inner.url, entry.client.cancel_token());
+            let _ = tokio::time::timeout(CANCEL_TIMEOUT, stop).await;
+            drop(entry);
+            drop(permit);
+        });
     }
 
     pub async fn prepare_cached(&mut self, sql: &str) -> Result<Statement, tokio_postgres::Error> {
@@ -65,10 +90,12 @@ impl DerefMut for PooledClient {
 
 impl Drop for PooledClient {
     fn drop(&mut self) {
-        if let Some(entry) = self.entry.take()
-            && !entry.client.is_closed()
-            && let Ok(mut idle) = self.inner.idle.lock()
-        {
+        let Some(entry) = self.entry.take().filter(|e| !e.client.is_closed()) else {
+            return;
+        };
+        if self.cancel_if_dropped {
+            self.cancel(entry);
+        } else if let Ok(mut idle) = self.inner.idle.lock() {
             idle.push_back(entry);
         }
     }
@@ -162,7 +189,8 @@ impl PgPool {
         Ok(PooledClient {
             entry: Some(entry),
             inner: self.inner.clone(),
-            _permit: permit,
+            permit: Some(permit),
+            cancel_if_dropped: false,
         })
     }
 

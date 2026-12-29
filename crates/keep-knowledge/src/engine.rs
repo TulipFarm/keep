@@ -1093,6 +1093,14 @@ impl Knowledge {
         Ok(())
     }
 
+    pub async fn maintain_vectors(&self) -> Result<()> {
+        if let Some((index, _)) = &self.vectors {
+            self.ensure_collection().await?;
+            index.maintain(&self.config.collection).await?;
+        }
+        Ok(())
+    }
+
     async fn project(&self, corpus: &str, jobs: &[Job]) -> Result<()> {
         let Some((index, _)) = &self.vectors else {
             return Ok(());

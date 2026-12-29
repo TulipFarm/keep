@@ -54,6 +54,10 @@ pub trait VectorIndex: Send + Sync {
         collection: &str,
         dimensions: usize,
     ) -> Result<(), StoreError>;
+    async fn maintain(&self, collection: &str) -> Result<(), StoreError> {
+        let _ = collection;
+        Ok(())
+    }
     async fn upsert(
         &self,
         collection: &str,
