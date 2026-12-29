@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 use tokio_postgres::config::{Host, SslMode};
-use tokio_postgres::{Client, Config, NoTls};
+use tokio_postgres::{CancelToken, Client, Config, NoTls};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 #[derive(Debug)]
@@ -87,6 +87,17 @@ pub async fn connect(url: &str) -> Result<Client, ConnectError> {
         let _ = conn.await;
     });
     Ok(client)
+}
+
+pub(crate) async fn cancel(url: &str, token: CancelToken) -> Result<(), ConnectError> {
+    let Target { tls, root_cert, .. } = target(url)?;
+    if tls == Tls::Disable {
+        token.cancel_query(NoTls).await?;
+    } else {
+        let connector = MakeRustlsConnect::new(client_config(root_cert.as_deref())?);
+        token.cancel_query(connector).await?;
+    }
+    Ok(())
 }
 
 fn client_config(root_cert: Option<&Path>) -> Result<rustls::ClientConfig, ConnectError> {

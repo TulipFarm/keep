@@ -1332,7 +1332,8 @@ impl Ledger for PgLedger {
         if q.is_empty() {
             return Ok(vec![]);
         }
-        let c = self.client().await?;
+        let mut c = self.client().await?;
+        c.cancel_if_dropped();
         let rows = c
             .query(
                 "WITH q AS (SELECT to_tsquery('english', $3) AS q)
@@ -1355,6 +1356,7 @@ impl Ledger for PgLedger {
             )
             .await
             .map_err(db)?;
+        c.finished();
         Ok(rows
             .iter()
             .map(|r| ScoredId {

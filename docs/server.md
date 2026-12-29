@@ -156,6 +156,10 @@ each agent's own settings file, not the settings of a single project.
 10,000 items uses an approximate index, so it returns as many results as asked
 but can miss some of the nearest ones. Smaller searches are exact.
 
+A project or user with more than 10,000 items and less than half of the table
+gets a vector index of its own, which Keep builds in the background. See
+[ADR 0017](adr/0017-own-vector-indexes.md).
+
 #### One file with SQLite
 
 `sqlite` needs no database server and no Docker:
