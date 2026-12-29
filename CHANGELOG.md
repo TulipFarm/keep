@@ -3,6 +3,17 @@
 All notable changes to Keep. Versions follow [Semantic Versioning](https://semver.org), and each release is
 published as `ghcr.io/tulipfarm/keep:<version>`.
 
+## [0.5.0](https://github.com/TulipFarm/keep/releases/tag/v0.5.0) - 2026-12-29
+
+### Performance
+
+- **knowledge:** Check for pending jobs without counting every job ([#58](https://github.com/TulipFarm/keep/pull/58))
+- **knowledge:** Stop counting the backlog after every ingest ([#59](https://github.com/TulipFarm/keep/pull/59))
+
+### Other changes
+
+- Graph dev mode and a Harry Potter demo graph on the home page ([#15](https://github.com/TulipFarm/keep/pull/15))
+
 ## [0.4.0](https://github.com/TulipFarm/keep/releases/tag/v0.4.0) - 2026-12-26
 
 ### Features
