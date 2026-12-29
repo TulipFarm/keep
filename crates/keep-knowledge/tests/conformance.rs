@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use keep_knowledge::engine::{EpisodeInput, ExternalClaim, SourceInput, day, namespace};
 use keep_knowledge::extract::{Claim, FactExtractor, RuleExtractor};
 use keep_knowledge::model::{
-    Episode, FactStatus, JobCounts, JobKind, JobState, Lane, NewJob, TimeBasis, digest_hex,
+    Episode, FactStatus, JobKind, JobState, Lane, NewJob, TimeBasis, digest_hex,
 };
 use keep_knowledge::summary::{StoredSummary, SummarySaved, content_digest};
 use keep_knowledge::temporal::ValidMatch;
@@ -530,7 +530,7 @@ async fn source_jobs_stay_in_their_source(env: &Env) {
     k.ingest(c, source("backlog", "hr", "docs", "Backlog"), first)
         .await
         .unwrap();
-    let backlog = k.unfinished_job_counts(c, "hr").await.unwrap();
+    let backlog = k.job_counts(c, "hr").await.unwrap();
     assert!(backlog.pending > 0, "{backlog:?}");
     k.ingest(c, source("fresh", "team", "docs", "Fresh"), second)
         .await
@@ -539,22 +539,10 @@ async fn source_jobs_stay_in_their_source(env: &Env) {
     let run = k.run_source_jobs(c, "fresh", far).await.unwrap();
     assert!(run.succeeded > 0, "{run:?}");
     assert_eq!((run.failed, run.deferred), (0, 0), "{run:?}");
-    assert_eq!(
-        k.unfinished_job_counts(c, "team")
-            .await
-            .unwrap()
-            .outstanding(),
-        0
-    );
-    assert_eq!(k.unfinished_job_counts(c, "hr").await.unwrap(), backlog);
+    assert_eq!(k.job_counts(c, "team").await.unwrap().outstanding(), 0);
+    assert_eq!(k.job_counts(c, "hr").await.unwrap(), backlog);
     k.run_jobs(c, 10).await.unwrap();
-    assert_eq!(
-        k.unfinished_job_counts(c, "hr")
-            .await
-            .unwrap()
-            .outstanding(),
-        0
-    );
+    assert_eq!(k.job_counts(c, "hr").await.unwrap().outstanding(), 0);
     k.delete_corpus(c).await.unwrap();
 }
 
@@ -587,7 +575,7 @@ async fn source_jobs_stop_at_the_deadline(env: &Env) {
         started.elapsed()
     );
     assert!(run.deferred > 0, "{run:?}");
-    let left = k.unfinished_job_counts(c, "team").await.unwrap();
+    let left = k.job_counts(c, "team").await.unwrap();
     assert!(left.pending >= run.deferred as i64, "{left:?}");
     assert_eq!(
         left.outstanding(),
@@ -2356,8 +2344,13 @@ async fn job_retries(env: Env) {
     .unwrap();
     let queued = k.job_counts(c, "team").await.unwrap();
     assert!(queued.pending >= 2, "extract and project: {queued:?}");
-    assert!(k.has_pending_jobs(c, "team").await.unwrap());
-    assert!(!k.has_pending_jobs(c, "private").await.unwrap());
+    assert!(k.has_jobs(c, "team", &[JobState::Pending]).await.unwrap());
+    assert!(!k.has_jobs(c, "team", &[JobState::Failed]).await.unwrap());
+    assert!(
+        !k.has_jobs(c, "private", JobState::OUTSTANDING)
+            .await
+            .unwrap()
+    );
     assert_eq!(
         k.job_counts(c, "private").await.unwrap().outstanding(),
         0,
@@ -2385,16 +2378,9 @@ async fn job_retries(env: Env) {
     assert_eq!(after.counts.succeeded, 0, "finished jobs are not counted");
     let waiting = k.job_counts(c, "team").await.unwrap();
     assert_eq!((waiting.retry_scheduled, waiting.outstanding()), (1, 1));
-    assert!(!k.has_pending_jobs(c, "team").await.unwrap());
+    assert!(!k.has_jobs(c, "team", &[JobState::Pending]).await.unwrap());
+    assert!(k.has_jobs(c, "team", JobState::OUTSTANDING).await.unwrap());
     assert!(waiting.succeeded >= 1, "projection finished: {waiting:?}");
-    let unfinished = k.unfinished_job_counts(c, "team").await.unwrap();
-    assert_eq!(
-        unfinished,
-        JobCounts {
-            succeeded: 0,
-            ..waiting
-        }
-    );
     assert!(!due_corpora(&k).await.contains(&c.to_string()));
     assert_eq!(k.run_jobs(c, 10).await.unwrap().retried, 0);
     env.clock.advance(chrono::Duration::minutes(5));

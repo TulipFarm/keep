@@ -64,6 +64,23 @@ struct Kept {
 }
 
 impl State {
+    fn owns(&self, job: &Job, partition: &str, ns: &str) -> bool {
+        let k = key(&job.corpus, &job.target);
+        match job.kind {
+            JobKind::Extract => self
+                .episodes
+                .get(&k)
+                .is_some_and(|e| e.partition == partition),
+            JobKind::Project => {
+                self.chunks
+                    .get(&k)
+                    .is_some_and(|c| c.partition == partition)
+                    || self.facts.get(&k).is_some_and(|f| f.partition == partition)
+            }
+            JobKind::Unproject => job.target.split('\u{1f}').next() == Some(ns),
+        }
+    }
+
     fn writable(&self, corpus: &str, operation: &OperationRef) -> Result<()> {
         let held = self.operations.get(&key(corpus, &operation.id));
         writable(held.map(|o| o.closed))
@@ -887,38 +904,28 @@ impl Ledger for MemoryLedger {
         Ok(state)
     }
 
-    async fn job_counts(
-        &self,
-        corpus: &str,
-        partition: &str,
-        ns: &str,
-        succeeded: bool,
-    ) -> Result<JobCounts> {
+    async fn job_counts(&self, corpus: &str, partition: &str, ns: &str) -> Result<JobCounts> {
         let s = self.lock();
         let mut counts = JobCounts::default();
-        for j in s
-            .jobs
-            .iter()
-            .filter(|j| j.corpus == corpus && (succeeded || j.state != JobState::Succeeded))
-        {
-            let k = key(corpus, &j.target);
-            let mine = match j.kind {
-                JobKind::Extract => s.episodes.get(&k).is_some_and(|e| e.partition == partition),
-                JobKind::Project => {
-                    s.chunks.get(&k).is_some_and(|c| c.partition == partition)
-                        || s.facts.get(&k).is_some_and(|f| f.partition == partition)
-                }
-                JobKind::Unproject => j.target.split('\u{1f}').next() == Some(ns),
-            };
-            if mine {
+        for j in s.jobs.iter().filter(|j| j.corpus == corpus) {
+            if s.owns(j, partition, ns) {
                 counts.add(j.state, 1);
             }
         }
         Ok(counts)
     }
 
-    async fn has_pending_jobs(&self, corpus: &str, partition: &str, ns: &str) -> Result<bool> {
-        Ok(self.job_counts(corpus, partition, ns, false).await?.pending > 0)
+    async fn has_jobs(
+        &self,
+        corpus: &str,
+        partition: &str,
+        ns: &str,
+        states: &[JobState],
+    ) -> Result<bool> {
+        let s = self.lock();
+        Ok(s.jobs
+            .iter()
+            .any(|j| j.corpus == corpus && states.contains(&j.state) && s.owns(j, partition, ns)))
     }
 
     async fn job_queue(&self, now: Time) -> Result<JobQueue> {

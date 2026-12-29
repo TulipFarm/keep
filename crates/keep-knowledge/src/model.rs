@@ -352,6 +352,12 @@ pub enum JobState {
 }
 
 impl JobState {
+    pub const OUTSTANDING: &[JobState] = &[
+        JobState::Pending,
+        JobState::Running,
+        JobState::RetryScheduled,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             JobState::Pending => "pending",

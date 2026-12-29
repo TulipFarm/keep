@@ -1661,18 +1661,12 @@ impl Ledger for SqliteLedger {
             .await
     }
 
-    async fn job_counts(
-        &self,
-        corpus: &str,
-        partition: &str,
-        ns: &str,
-        succeeded: bool,
-    ) -> Result<JobCounts> {
+    async fn job_counts(&self, corpus: &str, partition: &str, ns: &str) -> Result<JobCounts> {
         self.db
             .read(|c| {
                 let rows: Vec<(String, i64)> = c.all(
                     "SELECT j.state, count(*) FROM knowledge_jobs j
-                     WHERE j.corpus = ?1 AND (?4 OR j.state <> 'succeeded') AND CASE j.kind
+                     WHERE j.corpus = ?1 AND CASE j.kind
                        WHEN 'extract' THEN EXISTS (SELECT 1 FROM knowledge_episodes e
                          WHERE e.corpus = j.corpus AND e.id = j.target AND e.partition_label = ?2)
                        WHEN 'project' THEN EXISTS (SELECT 1 FROM knowledge_chunks k
@@ -1682,7 +1676,7 @@ impl Ledger for SqliteLedger {
                        WHEN 'unproject' THEN substr(j.target, 1, length(?3) + 1) = ?3 || char(31)
                        ELSE 0 END
                      GROUP BY j.state",
-                    (corpus, partition, ns, succeeded),
+                    (corpus, partition, ns),
                     pair,
                 )?;
                 let mut counts = JobCounts::default();
@@ -1694,12 +1688,19 @@ impl Ledger for SqliteLedger {
             .await
     }
 
-    async fn has_pending_jobs(&self, corpus: &str, partition: &str, ns: &str) -> Result<bool> {
+    async fn has_jobs(
+        &self,
+        corpus: &str,
+        partition: &str,
+        ns: &str,
+        states: &[JobState],
+    ) -> Result<bool> {
+        let states = list(states.iter().map(|s| s.as_str()));
         self.db
             .read(|c| {
                 let found: Vec<bool> = c.all(
                     "SELECT EXISTS (SELECT 1 FROM knowledge_jobs j
-                     WHERE j.corpus = ?1 AND j.state = 'pending' AND CASE j.kind
+                     WHERE j.corpus = ?1 AND j.state IN (SELECT value FROM json_each(?4)) AND CASE j.kind
                        WHEN 'extract' THEN EXISTS (SELECT 1 FROM knowledge_episodes e
                          WHERE e.corpus = j.corpus AND e.id = j.target AND e.partition_label = ?2)
                        WHEN 'project' THEN EXISTS (SELECT 1 FROM knowledge_chunks k
@@ -1708,7 +1709,7 @@ impl Ledger for SqliteLedger {
                          WHERE f.corpus = j.corpus AND f.id = j.target AND f.partition_label = ?2)
                        WHEN 'unproject' THEN substr(j.target, 1, length(?3) + 1) = ?3 || char(31)
                        ELSE 0 END)",
-                    (corpus, partition, ns),
+                    (corpus, partition, ns, &states),
                     |r| r.get(0),
                 )?;
                 Ok(found == [true])

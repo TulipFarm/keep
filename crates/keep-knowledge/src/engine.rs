@@ -972,19 +972,18 @@ impl Knowledge {
 
     pub async fn job_counts(&self, corpus: &str, partition: &str) -> Result<JobCounts> {
         self.ledger
-            .job_counts(corpus, partition, &namespace(corpus, partition), true)
+            .job_counts(corpus, partition, &namespace(corpus, partition))
             .await
     }
 
-    pub async fn unfinished_job_counts(&self, corpus: &str, partition: &str) -> Result<JobCounts> {
+    pub async fn has_jobs(
+        &self,
+        corpus: &str,
+        partition: &str,
+        states: &[JobState],
+    ) -> Result<bool> {
         self.ledger
-            .job_counts(corpus, partition, &namespace(corpus, partition), false)
-            .await
-    }
-
-    pub async fn has_pending_jobs(&self, corpus: &str, partition: &str) -> Result<bool> {
-        self.ledger
-            .has_pending_jobs(corpus, partition, &namespace(corpus, partition))
+            .has_jobs(corpus, partition, &namespace(corpus, partition), states)
             .await
     }
 

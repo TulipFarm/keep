@@ -781,7 +781,7 @@ are sent again.
 
 **Large imports.** Pass `"priority": "bulk"` when loading many sources that
 nobody is waiting for, such as a first sync. The call answers once the text
-is stored, with `enrichment.state` `pending` and no job counts. Word search
+is stored, with `enrichment.state` `pending`. Word search
 finds the text at once; its vectors and facts follow when the worker reaches
 them. Searches and `interactive` ingests (the default) go first. Ingesting
 the same `source_id` again without `priority` runs that source's waiting jobs
@@ -792,7 +792,8 @@ To follow the import and see which documents failed, use an operation; see
 **Enrichment.** The response's `jobs` counts this call's job run:
 `succeeded`, `retried`, `failed` and `deferred`, the jobs handed back
 unstarted at the deadline. `enrichment.state` is `complete`, `pending`
-(jobs still queued for the background worker), `failed` or `unknown`. When
+(jobs still queued for the background worker), `failed` or `unknown`. It
+covers the whole scope and has no counts; `knowledge_status` has them. When
 the job run itself fails, `jobs` is `null` and `enrichment.error` holds the
 error code; the text is still stored. `report.episodes_removed` counts the
 episodes a replace purged.
@@ -903,7 +904,7 @@ Keep never reports success for work it has not done.
   `unavailable`.
 - `enrichment.state` is `complete`, `pending` (jobs waiting or retrying),
   `failed` (jobs gave up after 3 attempts; `knowledge_rebuild_projection`
-  redoes the vector ones) or `unknown` (the job counts could not be read).
+  redoes the vector ones) or `unknown` (the jobs could not be read).
 - `keep serve` and `keep mcp` run a background worker every 5 seconds that
   runs due jobs for every user, interactive jobs before bulk ones. It logs only when its state changes.
   It also deletes finished jobs older than
